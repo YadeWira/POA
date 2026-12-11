@@ -46,5 +46,11 @@ touch .poa-tmp-99999-1
 python3 -c 'import os,time; t=time.time()-7200; os.utime(".poa-tmp-99999-1",(t,t))'
 expect 0 "--clean-temps"           "$POA" a -f --clean-temps a.ogg
 [ ! -e .poa-tmp-99999-1 ] && ok "old temporary deleted" || fail "temporary left"
+cp a.ogg s.ogg
+expect 1 "a -f s.ogg -o s.ogg: the output is the input" "$POA" a -f s.ogg -o s.ogg
+grep -q "s.ogg: is the input itself" err.txt && cmp -s a.ogg s.ogg && ok "refused, s.ogg untouched" || fail "s.ogg replaced"
+"$POA" a -q s.ogg -o s.poa; cp s.poa s.poa.ref; ln -sf s.poa sl.ogg
+expect 1 "x -f s.poa -o sl.ogg, a link to the input" "$POA" x -f s.poa -o sl.ogg
+grep -q "is the input itself (a link to it)" err.txt && cmp -s s.poa s.poa.ref && ok "refused, s.poa untouched" || fail "s.poa replaced"
 expect 0 "--version"               "$POA" --version
 echo "$n checks passed"
