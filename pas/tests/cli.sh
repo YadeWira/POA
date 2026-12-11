@@ -52,5 +52,7 @@ grep -q "s.ogg: is the input itself" err.txt && cmp -s a.ogg s.ogg && ok "refuse
 "$POA" a -q s.ogg -o s.poa; cp s.poa s.poa.ref; ln -sf s.poa sl.ogg
 expect 1 "x -f s.poa -o sl.ogg, a link to the input" "$POA" x -f s.poa -o sl.ogg
 grep -q "is the input itself (a link to it)" err.txt && cmp -s s.poa s.poa.ref && ok "refused, s.poa untouched" || fail "s.poa replaced"
+expect 2 "--threads 4 (a space): usage error" "$POA" a --threads 4 a.ogg
+grep -q 'write --threads=4' err.txt && ok "it says to write --threads=4" || fail "--threads message"
 expect 0 "--version"               "$POA" --version
 echo "$n checks passed"

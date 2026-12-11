@@ -380,6 +380,14 @@ begin
         UsageError('--max-output: a size like 256M, 1G or 0, not "' + Copy(a, 14, MaxInt) + '"');
       if maxOutput = 0 then maxOutput := High(QWord);
     end
+    { a long option given its value after a space: it exists, so "unknown
+      option" misled (Testillo, 11/12/2026): say how to write it }
+    else if (a = '--threads') or (a = '--max-output') or (a = '--output-dir') then begin
+      if (i < ArgCount) and (args[i + 1] <> '') and (args[i + 1][1] <> '-') then
+        UsageError('"' + a + ' ' + args[i + 1] + '": write ' + a + '=' + args[i + 1])
+      else
+        UsageError(a + ' needs a value: write ' + a + '=VALUE');
+    end
     { a glued value (packJPG's old spelling): say what to write instead }
     else if Copy(a, 1, 3) = '-th' then UsageError('"' + a + '": write -th ' + Copy(a, 4, MaxInt))
     else UsageError('unknown option "' + a + '"');
