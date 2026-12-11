@@ -37,7 +37,7 @@ interface
 uses SysUtils, poacm, poavorbis;
 
 const
-  VM_INPUTS = 10;
+  VM_INPUTS = 12;
   VM_TAB_BITS = 22;             { the most; smaller inputs get smaller tables (TableBits) }
   VM_HIST_BITS = 18;
 
@@ -58,7 +58,10 @@ type
     Setup: ^TVorbisSetup;
     T: array[0..VM_INPUTS - 1] of TCtxTable;
     Mx: TMixer;
-    Apm1: TApm;
+    Mx2, Mx3: TMixer;                 { more weight sets, chosen by other contexts }
+    Wf: array[0..63, 0..3] of Integer;   { second layer: the three mixers and a bias }
+    Sel2, Sel3: Integer;
+    Apm1, Apm2, Apm3: TApm;
     PrevVal: array of LongWord;       { hash(place, block size) -> value + 1 }
     CurVal: array of LongWord;        { hash(place without channel) -> value + 1, this packet }
     CurCh: array of Byte;             { which channel wrote CurVal }
@@ -73,6 +76,26 @@ type
     Mode: Integer;
     Fl: array[0..255] of TFloorTrack;
     CurvesReady: Boolean;
+    PriorSt: Integer;                 { stretched codebook probability of a 1, an input of the mixer }
+    { residue values per position of the residue's own vector domain
+      (interleaved for type 2), all passes so far, this packet and the
+      last packet of each block size }
+    Acc: array[0..255] of array of Integer;
+    AccUsed: array[0..255] of Integer;
+    PrevAcc: array[0..1, 0..255] of array of Integer;
+    { residue classes (+ 1, 0 = none) per partition: this packet, and the
+      last packet of each block size }
+    Cls: array[0..255] of array of Byte;
+    ClsUsed: array[0..255] of Integer;
+    PrevCls: array[0..1, 0..255] of array of Byte;
+    procedure CodeClasses(var ac: TArith; var ev: TVbEvent; const r: TResidue; prev, l1: LongWord);
+    function ResidueOf(const ev: TVbEvent): Integer;
+    function MagQ(m: Integer): LongWord; inline;
+    function SQ(v: Integer): LongWord; inline;
+    procedure SpanOf(const ev: TVbEvent; out j0, step, s: Integer);
+    procedure CodeDigits(var ac: TArith; var ev: TVbEvent; j0, step, s: Integer; prev, other, l1: LongWord);
+    function PriorOf(a, b: QWord): Integer;
+    procedure SavePartitions;
     procedure FloorStart(ch: Integer);
     procedure FloorAdvance(ch, upto: Integer);
     function FloorPredict(ch, i: Integer): Integer;
@@ -101,6 +124,14 @@ function TableBits(n: QWord): Integer;
 var
   { Statistics for tuning: bits spent per tag (only when VbStats is set). }
   VbStats: Boolean = False;
+  VbLimit: Integer = 60;
+  VbDigits: Boolean = True;
+  VbMix2Rate: Integer = 2;
+  VbApm: Integer = 1;
+  DigCost, DigPrior: array[0..7] of Double;
+  DigN: array[0..7] of Int64;
+  PriorP: Integer;
+  VbMixRate: Integer = 4;
   VbCost: array[TVbTag] of Double;
   VbCount: array[TVbTag] of Int64;
   CurTag: TVbTag;
@@ -124,7 +155,7 @@ end;
 
 constructor TVbModel.Create(tabBits: Integer);
 var
-  i: Integer;
+  i, k: Integer;
 begin
   inherited Create;
   if tabBits > VM_TAB_BITS then tabBits := VM_TAB_BITS;
@@ -135,8 +166,23 @@ begin
     T[i].Init(tabBits);
     TabPtr[i] := @T[i].S[0];
   end;
-  Mx.Init(VM_INPUTS + 1, 16 * 24);
+  Mx.Init(VM_INPUTS + 2, 16 * 24);
+  Mx2.Init(VM_INPUTS + 2, 1024);
+  Mx3.Init(VM_INPUTS + 2, 1024);
+  for i := 0 to 63 do
+  begin
+    for k := 0 to 2 do Wf[i, k] := 65536 div 3;
+    Wf[i, 3] := 0;
+  end;
+  { the digit sets start from the codebook's own probability }
+  for i := 13 * 16 to 16 * 24 - 1 do
+  begin
+    for k := 0 to VM_INPUTS + 1 do Mx.W[i * Mx.NIn + k] := 65536 div 32;
+    Mx.W[i * Mx.NIn + VM_INPUTS] := 65536;
+  end;
   Apm1.Init(16 * 64);
+  Apm2.Init(1 shl 14);
+  Apm3.Init(1 shl 13);
   SetLength(PrevVal, 1 shl VM_HIST_BITS);
   SetLength(CurVal, 1 shl VM_HIST_BITS);
   SetLength(CurCh, 1 shl VM_HIST_BITS);
@@ -156,6 +202,7 @@ procedure TVbModel.StartPacket;
 var
   c: Integer;
 begin
+  SavePartitions;
   Inc(Stamp);
   BlockFlag := 0;
   Mode := -1;
@@ -163,6 +210,418 @@ begin
   for c := 0 to 255 do Fl[c].Used := False;
   FillChar(Last1, SizeOf(Last1), 0);
   FillChar(Last2, SizeOf(Last2), 0);
+end;
+
+{ At the end of a packet: its partition magnitudes become the previous
+  ones for its block size, and the per-packet ones are cleared. }
+procedure TVbModel.SavePartitions;
+var
+  c, n: Integer;
+begin
+  for c := 0 to 255 do
+  begin
+    n := AccUsed[c];
+    if n = 0 then Continue;
+    if Length(PrevAcc[BlockFlag, c]) < n then SetLength(PrevAcc[BlockFlag, c], n);
+    Move(Acc[c][0], PrevAcc[BlockFlag, c][0], n * SizeOf(Integer));
+    if Length(PrevAcc[BlockFlag, c]) > n then
+      FillChar(PrevAcc[BlockFlag, c][n], (Length(PrevAcc[BlockFlag, c]) - n) * SizeOf(Integer), 0);
+    FillChar(Acc[c][0], n * SizeOf(Integer), 0);
+    AccUsed[c] := 0;
+  end;
+  for c := 0 to 255 do
+  begin
+    n := ClsUsed[c];
+    if n = 0 then Continue;
+    if Length(PrevCls[BlockFlag, c]) < n then SetLength(PrevCls[BlockFlag, c], n);
+    Move(Cls[c][0], PrevCls[BlockFlag, c][0], n);
+    if Length(PrevCls[BlockFlag, c]) > n then
+      FillChar(PrevCls[BlockFlag, c][n], Length(PrevCls[BlockFlag, c]) - n, 0);
+    FillChar(Cls[c][0], n, 0);
+    ClsUsed[c] := 0;
+  end;
+end;
+
+{ The residue of the submap of a channel in the current mode, -1 if none. }
+function TVbModel.ResidueOf(const ev: TVbEvent): Integer;
+var
+  m: ^TMapping;
+begin
+  Result := -1;
+  if (Mode < 0) or (ev.Ch >= Setup^.Channels) then Exit;
+  m := @Setup^.Mappings[Setup^.Modes[Mode].Mapping];
+  Result := m^.SubResidue[m^.Mux[ev.Ch]];
+end;
+
+{ A class codeword, coded one class (partition) at a time, each class by
+  its bits with the codebook's probability as an input, and the classes
+  around it (last packet, lower partitions, the other channel) and the
+  last packet's energy there as contexts. }
+procedure TVbModel.CodeClasses(var ac: TArith; var ev: TVbEvent; const r: TResidue;
+  prev, l1: LongWord);
+var
+  cpc, ncls, k, q, part, c, oc, nb, b, node, hv, x, sel, pe, j, jn, lvl, pc1, pc2, pp, pn, ocl: Integer;
+  e, rest, base: LongWord;
+  w: array[0..63] of QWord;
+  w1, w0: QWord;
+  pw: Int64;
+  bf: Integer;
+  bk: ^TVorbisBook;
+
+  function PrevC(i: Integer): Integer; inline;
+  begin
+    if (i >= 0) and (i < Length(PrevCls[bf, c])) then Result := PrevCls[bf, c][i] else Result := 0;
+  end;
+
+  function CurC(ch, i: Integer): Integer; inline;
+  begin
+    if (i >= 0) and (i < Length(Cls[ch])) then Result := Cls[ch][i] else Result := 0;
+  end;
+
+begin
+  bk := @Setup^.Books[r.ClassBook];
+  cpc := bk^.Dims;
+  ncls := r.Classes;
+  bf := BlockFlag;
+  c := ev.Ch;
+  { the channel coded before this one in the same partitions, if any }
+  oc := -1;
+  if c > 0 then oc := c - 1;
+  nb := 0;
+  while (1 shl nb) < ncls do Inc(nb);
+  pw := 1;
+  for k := 1 to cpc - 1 do pw := pw * ncls;
+  if ac.Encoding then rest := ev.Val else rest := 0;
+  e := 0;
+  if Length(Cls[c]) < Integer(ev.Pos) + cpc + 2 then SetLength(Cls[c], 2 * (Integer(ev.Pos) + cpc) + 64);
+  if not CurvesReady then BuildCurves;
+  for k := 0 to cpc - 1 do
+  begin
+    part := Integer(ev.Pos) + k;
+    { what the codebook says: mass of each class given those before }
+    for x := 0 to ncls - 1 do
+      w[x] := r.ClassMass[k][e * LongWord(ncls) + LongWord(x)];
+    { last packet's energy in this partition }
+    pe := 0;
+    j := r.RBegin + part * r.PartSize;
+    jn := j + r.PartSize;
+    if jn > Length(PrevAcc[bf, c]) then jn := Length(PrevAcc[bf, c]);
+    while j < jn do begin pe := pe + Abs(PrevAcc[bf, c][j]); Inc(j); end;
+    lvl := 0;
+    if Fl[c].Used and (Length(Fl[c].Curve) > 0) then
+    begin
+      j := (r.RBegin + part * r.PartSize + r.PartSize div 2);
+      if r.RType = 2 then j := j div Setup^.Channels;
+      if j < Length(Fl[c].Curve) then lvl := Fl[c].Curve[j];
+    end;
+    pc1 := CurC(c, part - 1);
+    pc2 := CurC(c, part - 2);
+    pp := PrevC(part);
+    pn := PrevC(part - 1) + 64 * PrevC(part + 1);
+    if oc >= 0 then ocl := CurC(oc, part) else ocl := 0;
+    base := Hash3(LongWord(r.ClassBook) or (LongWord(bf) shl 8), 55, 21);
+    Ctx[0] := Hash3(base, LongWord(pp), 1);
+    Ctx[1] := Hash3(base, LongWord(pp) or (LongWord(pc1) shl 8), 2);
+    Ctx[2] := Hash3(base, LongWord(pc1) or (LongWord(pc2) shl 8), 3);
+    Ctx[3] := Hash3(base, LongWord(pp) or (LongWord(pn) shl 8), 4);
+    Ctx[4] := Hash3(base, LongWord(ocl) or (LongWord(pp) shl 8), 5);
+    Ctx[5] := Hash3(base, MagQ(pe) or (LongWord(pp) shl 8), 6);
+    Ctx[6] := Hash3(base, MagQ(pe) or (LongWord(lvl shr 3) shl 8), 7);
+    Ctx[7] := Hash3(base, LongWord(part) or (LongWord(pp) shl 16), 8);
+    Ctx[8] := Hash3(base, LongWord(lvl shr 2) or (LongWord(pc1) shl 8), 9);
+    Ctx[9] := Hash3(base, LongWord(ocl) or (LongWord(pc1) shl 8) or (MagQ(pe) shl 16), 10);
+    Ctx[10] := Hash3(base, LongWord(k) or (e shl 4), l1 + 11);
+    Ctx[11] := Hash3(base, LongWord(k) or (e shl 4), prev + 12);
+    for x := 0 to VM_INPUTS - 1 do
+      SlotBase[x] := T[x].Slot(Hash3(Ctx[x], LongWord(x), 7));
+    if ac.Encoding then q := (rest div LongWord(pw)) mod LongWord(ncls) else q := 0;
+    { the class, high bit first, skipping what the codebook rules out }
+    hv := 0;
+    node := 1;
+    for b := nb - 1 downto 0 do
+    begin
+      w0 := 0; w1 := 0;
+      for x := 0 to ncls - 1 do
+        if (x shr (b + 1)) = hv then
+        begin
+          if ((x shr b) and 1) <> 0 then w1 := w1 + w[x] else w0 := w0 + w[x];
+        end;
+      if (w0 = 0) and (w1 = 0) then
+      begin
+        { damaged input: take the lower half if it holds a class }
+        x := 0;
+        if (hv * 2) * (1 shl b) >= ncls then x := 1;
+      end
+      else if w1 = 0 then x := 0
+      else if w0 = 0 then x := 1
+      else
+      begin
+        x := (q shr b) and 1;
+        PriorSt := PriorOf(w1, w0);
+        sel := 256 + (node and 15) + 16 * Integer(MagQ(pe) shr 2);
+        if sel > 16 * 24 - 1 then sel := 16 * 24 - 1;
+        Sel2 := 768 + ((r.ClassBook and 15) * 16 + (node and 15)) and 255;
+        Sel3 := 768 + (pp * 16 + (node and 15)) and 255;
+        x := CodeBit(ac, x, node, sel);
+      end;
+      hv := hv * 2 + x;
+      node := node * 2 + x;
+    end;
+    if hv >= ncls then hv := ncls - 1;
+    q := hv;
+    e := e * LongWord(ncls) + LongWord(q);
+    pw := pw div ncls;
+    if pw < 1 then pw := 1;
+    if ac.Encoding then rest := rest mod LongWord(pw * ncls);
+    Cls[c][part] := q + 1;
+    if ClsUsed[c] <= part then ClsUsed[c] := part + 1;
+  end;
+  PriorSt := 0;
+  ev.Val := e;
+end;
+
+{ A signed value (1/16 units) as a small level with its sign. }
+function TVbModel.SQ(v: Integer): LongWord;
+begin
+  if v < 0 then Result := MagQ(-v) or 32 else Result := MagQ(v);
+end;
+
+{ Where a residue vector lies in its residue's vector domain
+  (interleaved for type 2): first position, stride between its values. }
+procedure TVbModel.SpanOf(const ev: TVbEvent; out j0, step, s: Integer);
+var
+  m: ^TMapping;
+  r: ^TResidue;
+  sm, c, nch: Integer;
+begin
+  m := @Setup^.Mappings[Setup^.Modes[Mode].Mapping];
+  sm := m^.Mux[ev.Ch];
+  r := @Setup^.Residues[m^.SubResidue[sm]];
+  s := 1;
+  if r^.RType = 2 then
+  begin
+    nch := 0;
+    for c := 0 to Setup^.Channels - 1 do
+      if m^.Mux[c] = sm then Inc(nch);
+    if nch > 0 then s := nch;
+  end;
+  if r^.RType = 0 then
+  begin
+    step := r^.PartSize div Setup^.Books[ev.Book].Dims;
+    j0 := r^.RBegin + Integer(ev.Pos) * r^.PartSize + ev.Sub;
+  end
+  else
+  begin
+    step := 1;
+    j0 := r^.RBegin + Integer(ev.Pos) * r^.PartSize + Integer(ev.Sub) * Setup^.Books[ev.Book].Dims;
+  end;
+end;
+
+{ The codebook's probability that a decision is 1: a against b (masses). }
+function TVbModel.PriorOf(a, b: QWord): Integer;
+var
+  p: QWord;
+begin
+  p := (a shl 12) div (a + b);
+  if p < 1 then p := 1;
+  if p > 4095 then p := 4095;
+  PriorP := p;
+  Result := StretchTab[p];
+end;
+
+{ A residue vector of a grid book, coded one value (digit) at a time:
+  zero or not, sign, then how far from zero. Each decision has the
+  codebook's own probability for it (from the lengths of the entries
+  still possible) as an input of the mixer, and the values around it
+  (lower bins, the other channel, earlier passes, the last packet, the
+  floor) as contexts. The entry is the digits, so this is exact. }
+procedure TVbModel.CodeDigits(var ac: TArith; var ev: TVbEvent; j0, step, s: Integer;
+  prev, other, l1: LongWord);
+var
+  bk: ^TVorbisBook;
+  m: ^TMapping;
+  sm, c, nch, ci, j, k, lv, z, d, rest, bit, b2, tv, mg, sel, bin, flv, i, x, dd, nv: Integer;
+  chs: array[0..255] of Integer;
+  w: array[0..63] of QWord;
+  a1, a2, ap, e0, e1, pv, pvn, prevd: Integer;
+  base, e, pw: LongWord;
+  bf: Integer;
+  wz, wnz, wup, wdn, wthis, wfar: QWord;
+
+  function AccAt(i: Integer): Integer; inline;
+  begin
+    if (i >= 0) and (i < Length(Acc[ev.Ch])) then Result := Acc[ev.Ch][i] else Result := 0;
+  end;
+
+  function PrevAt(i: Integer): Integer; inline;
+  begin
+    if (i >= 0) and (i < Length(PrevAcc[bf, ev.Ch])) then Result := PrevAcc[bf, ev.Ch][i] else Result := 0;
+  end;
+
+begin
+  bk := @Setup^.Books[ev.Book];
+  m := @Setup^.Mappings[Setup^.Modes[Mode].Mapping];
+  sm := m^.Mux[ev.Ch];
+  bf := BlockFlag;
+  lv := bk^.LookupValues;
+  nch := 0;
+  if s > 1 then
+    for c := 0 to Setup^.Channels - 1 do
+      if m^.Mux[c] = sm then begin chs[nch] := c; Inc(nch); end;
+  if nch = 0 then begin nch := 1; chs[0] := ev.Ch; s := 1; end;
+  if Length(Acc[ev.Ch]) < j0 + step * bk^.Dims + 2 * s + 2 then
+    SetLength(Acc[ev.Ch], 2 * (j0 + step * bk^.Dims) + 64);
+  { z: the rank of the value nearest to zero }
+  z := 0;
+  for d := 1 to lv - 1 do
+    if Abs(bk^.ValQ[bk^.ByRank[d]]) < Abs(bk^.ValQ[bk^.ByRank[z]]) then z := d;
+  if not CurvesReady then BuildCurves;
+  if ac.Encoding then rest := ev.Val else rest := 0;
+  e := 0;
+  pw := 1;
+  prevd := 0;
+  for k := 0 to bk^.Dims - 1 do
+  begin
+    j := j0 + k * step;
+    if s > 1 then begin ci := j mod nch; bin := j div nch; end
+    else begin ci := 0; bin := j; end;
+    c := chs[ci];
+    if Fl[c].Used and (bin < Length(Fl[c].Curve)) then flv := Fl[c].Curve[bin] else flv := 0;
+    { what the codebook says about this digit }
+    for d := 0 to lv - 1 do
+      w[d] := bk^.Mass[k][e + LongWord(bk^.ByRank[d]) * pw];
+    wz := w[z];
+    wnz := 0;
+    for d := 0 to lv - 1 do if d <> z then wnz := wnz + w[d];
+    if wz + wnz = 0 then begin w[z] := 1; wz := 1; end;   { damaged input: anything decodes }
+    nv := 0;
+    for d := 0 to lv - 1 do if w[d] <> 0 then begin Inc(nv); x := d; end;
+    if nv <= 1 then
+    begin
+      { forced by the codebook: nothing to code }
+      if nv = 0 then x := z;
+      d := x;
+      if ac.Encoding then rest := rest div lv;
+    end
+    else
+    begin
+    a1 := AccAt(j - s);
+    a2 := AccAt(j - 2 * s);
+    if nch > 1 then
+    begin
+      if ci > 0 then ap := AccAt(j - 1) else ap := AccAt(j + 1);
+    end
+    else ap := 0;
+    e0 := Acc[ev.Ch][j];
+    e1 := AccAt(j + s);
+    pv := PrevAt(j);
+    pvn := Abs(PrevAt(j - s)) + Abs(PrevAt(j + s));
+    i := PriorOf(wnz, wz) + 2048;
+    base := Hash3(LongWord(ev.Book) or (LongWord(ci) shl 16) or (LongWord(ev.Pass and 7) shl 20), 77, 13);
+    Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), 1);
+    Ctx[1] := Hash3(base, e or (LongWord(k) shl 24), l1 + 2);
+    Ctx[2] := Hash3(base, e or (LongWord(k) shl 24), prev * 3 + 3);
+    Ctx[3] := Hash3(base, LongWord(bin shr 1) or (LongWord(Ord(e = 0)) shl 20), 4);
+    Ctx[4] := Hash3(base, SQ(a1) or (SQ(a2) shl 6) or (SQ(AccAt(j - 3 * s)) shl 12), 5);
+    Ctx[5] := Hash3(base, SQ(e0) or (SQ(e1) shl 6), 6);
+    Ctx[6] := Hash3(base, SQ(pv) or (MagQ(pvn) shl 6), 7);
+    Ctx[7] := Hash3(base, SQ(ap) or (SQ(a1) shl 6), 8);
+    Ctx[8] := Hash3(base, LongWord(flv shr 2) or (MagQ(Abs(a1)) shl 8), 9);
+    Ctx[9] := Hash3(base, LongWord(flv shr 2) or (MagQ(Abs(pv)) shl 8) or (SQ(prevd) shl 14), 10);
+    Ctx[10] := Hash3(base, MagQ(Abs(a1) + Abs(a2)) or (MagQ(Abs(pv)) shl 6) or (MagQ(Abs(e0)) shl 12) or
+      (LongWord(k) shl 18), 11);
+    Ctx[11] := Hash3(base, LongWord(i shr 7) or (SQ(a1) shl 6) or (SQ(ap) shl 12), 12);
+    Ctx[11] := Hash3(base, LongWord(bin shr 3), SQ(pv) + 64 * SQ(a1) + 99);
+    Ctx[1] := Hash3(base, LongWord(bin shr 2), SQ(e0) + 64 * SQ(ap) + 98);
+    Ctx[9] := Hash3(base, LongWord(flv) or (LongWord(bin shr 4) shl 8), 96);
+    Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), LongWord(bin shr 5) + 1);
+    for i := 0 to VM_INPUTS - 1 do
+      SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
+    mg := MagQ(Abs(a1) + Abs(ap) + Abs(pv));
+    if mg > 15 then mg := 15;
+    x := MagQ(Abs(e0) + Abs(pv)); if x > 31 then x := 31;
+    Sel3 := ((PriorOf(wnz, wz) + 2048) shr 7) * 32 + x;
+    if ac.Encoding then
+    begin
+      x := rest mod lv;
+      rest := rest div lv;
+      d := 0;
+      while bk^.ByRank[d] <> x do Inc(d);
+    end
+    else d := z;
+    { zero or not }
+    sel := 13 * 16 + mg;
+    if wz = 0 then bit := 1
+    else if wnz = 0 then bit := 0
+    else
+    begin
+      bit := Ord(d <> z);
+      PriorSt := PriorOf(wnz, wz);
+      Sel2 := (ev.Book and 31) * 32;
+      bit := CodeBit(ac, bit, 0, sel);
+    end;
+    if bit = 0 then d := z
+    else
+    begin
+      wup := 0; wdn := 0;
+      for x := 0 to lv - 1 do
+        if x > z then wup := wup + w[x] else if x < z then wdn := wdn + w[x];
+      sel := 13 * 16 + 16 + mg;
+      if wdn = 0 then bit := 1
+      else if wup = 0 then bit := 0
+      else
+      begin
+        bit := Ord(d > z);
+        PriorSt := PriorOf(wup, wdn);
+        Sel2 := (ev.Book and 31) * 32 + 1 + Ord(ap > 0) + 2 * Ord(ap < 0);
+        bit := CodeBit(ac, bit, 1, sel);
+      end;
+      sel := 13 * 16 + 32 + mg;
+      if bit <> 0 then begin tv := d - z - 1; wfar := wup; end
+      else begin tv := z - d - 1; wfar := wdn; end;
+      { unary over the distances, skipping those the codebook rules out }
+      i := 0;
+      repeat
+        if bit <> 0 then dd := z + 1 + i else dd := z - 1 - i;
+        wthis := w[dd];
+        wfar := wfar - wthis;
+        if wfar = 0 then Break;
+        if wthis <> 0 then
+        begin
+          if ac.Encoding then b2 := Ord(tv > i) else b2 := 0;
+          PriorSt := PriorOf(wfar, wthis);
+          Sel2 := (ev.Book and 31) * 32 + 4 + 2 * (i and 7) + bit + 16 * Ord(i > 7);
+          if i < 12 then b2 := CodeBit(ac, b2, 2 + 2 * i + bit, sel)
+          else b2 := CodeBit(ac, b2, 2 + 24 + bit, sel);
+          if b2 = 0 then Break;
+        end;
+        Inc(i);
+      until False;
+      if bit <> 0 then d := z + 1 + i else d := z - 1 - i;
+    end;
+    end;
+    d := bk^.ByRank[d];
+    e := e + LongWord(d) * pw;
+    pw := pw * LongWord(lv);
+    prevd := bk^.ValQ[d];
+    Acc[ev.Ch][j] := Acc[ev.Ch][j] + bk^.ValQ[d];
+    if Abs(Acc[ev.Ch][j]) > 1 shl 24 then Acc[ev.Ch][j] := 0;
+    if AccUsed[ev.Ch] <= j then AccUsed[ev.Ch] := j + 1;
+  end;
+  PriorSt := 0;
+  ev.Val := e;
+end;
+
+{ A magnitude (1/16 units) as a small level: about two steps per octave. }
+function TVbModel.MagQ(m: Integer): LongWord;
+var
+  l: LongWord;
+begin
+  if m <= 0 then Exit(0);
+  if m <= 3 then Exit(LongWord(m and 1) + 1);
+  l := BsrDWord(LongWord(m)) - 1;      { the l with 2 <= m shr l <= 3 }
+  Result := 2 * l + LongWord((m shr l) and 1) + 1;
+  if Result > 31 then Result := 31;
 end;
 
 function TVbModel.PlaceKey(const ev: TVbEvent; withCh: Boolean): LongWord;
@@ -333,34 +792,73 @@ end;
   the loops) because this is where the time goes. }
 function TVbModel.CodeBit(var ac: TArith; bit, node, sel: Integer): Integer;
 var
-  i, pr, pa, p, n, err, q: Integer;
-  st: array[0..VM_INPUTS] of Integer;
+  i, pr, pa, pa2, pa3, p, n, err, q, p1, p2, p3, s1, s2, s3, fs: Integer;
+  st: array[0..VM_INPUTS + 1] of Integer;
   sp: array[0..VM_INPUTS - 1] of PLongWord;
-  dot: Int64;
-  w: PInteger;
+  dot, dot2, dot3: Int64;
+  w, w2, w3, wl: PInteger;
   v: LongWord;
+  dc: Double;
 begin
-  dot := 0;
+  dot := 0; dot2 := 0; dot3 := 0;
   w := @Mx.W[sel * Mx.NIn];
+  w2 := @Mx2.W[(Sel2 and 1023) * Mx2.NIn];
+  w3 := @Mx3.W[(Sel3 and 1023) * Mx3.NIn];
   for i := 0 to VM_INPUTS - 1 do
   begin
     sp[i] := @TabPtr[i][(SlotBase[i] + node) and TabMask];
     q := StretchTab[(sp[i]^ and $FFFF) shr 4];
     st[i] := q;
     dot := dot + Int64(q) * w[i];
+    dot2 := dot2 + Int64(q) * w2[i];
+    dot3 := dot3 + Int64(q) * w3[i];
   end;
-  st[VM_INPUTS] := 256;
-  dot := dot + Int64(256) * w[VM_INPUTS];
-  dot := SarInt64(dot, 16);
-  if dot > 2047 then dot := 2047;
-  if dot < -2047 then dot := -2047;
-  pr := SquashTab[Integer(dot)];
+  st[VM_INPUTS] := PriorSt;
+  st[VM_INPUTS + 1] := 256;
+  for i := VM_INPUTS to VM_INPUTS + 1 do
+  begin
+    dot := dot + Int64(st[i]) * w[i];
+    dot2 := dot2 + Int64(st[i]) * w2[i];
+    dot3 := dot3 + Int64(st[i]) * w3[i];
+  end;
+  s1 := SarInt64(dot, 16); if s1 > 2047 then s1 := 2047; if s1 < -2047 then s1 := -2047;
+  s2 := SarInt64(dot2, 16); if s2 > 2047 then s2 := 2047; if s2 < -2047 then s2 := -2047;
+  s3 := SarInt64(dot3, 16); if s3 > 2047 then s3 := 2047; if s3 < -2047 then s3 := -2047;
+  p1 := SquashTab[s1]; p2 := SquashTab[s2]; p3 := SquashTab[s3];
+  { second layer }
+  wl := @Wf[(sel shr 4) and 63, 0];
+  fs := Integer(SarInt64(Int64(s1) * wl[0] + Int64(s2) * wl[1] + Int64(s3) * wl[2] + Int64(256) * wl[3], 16));
+  if fs > 2047 then fs := 2047;
+  if fs < -2047 then fs := -2047;
+  pr := SquashTab[fs];
   pa := Apm1.Refine(pr, (sel * 4 + (node and 3)) and (16 * 64 - 1));
-  q := (pr + 3 * pa) div 4;
+  if VbApm = 0 then q := (pr + 3 * pa) div 4
+  else
+  begin
+    i := node; if i > 15 then i := 15;
+    pa2 := Apm2.Refine(pr, ((Sel2 and 1023) * 16 + i) and (1 shl 14 - 1));
+    pa3 := Apm3.Refine(pr, ((Sel3 and 1023) * 8 + (node and 7)) and (1 shl 13 - 1));
+    case VbApm of
+      1: q := (2 * pr + 2 * pa + 2 * pa2 + 2 * pa3) div 8;
+      2: q := (pr + 3 * pa + 2 * pa2 + 2 * pa3) div 8;
+      3: q := (2 * pr + 2 * pa + 3 * pa2 + pa3) div 8;
+    else q := (pr + pa + pa2 + pa3) div 4;
+    end;
+  end;
   Result := ac.Code(bit, q * 16);
   if VbStats then
-    if Result <> 0 then VbCost[CurTag] := VbCost[CurTag] - Ln(q / 4096) / Ln(2)
-    else VbCost[CurTag] := VbCost[CurTag] - Ln(1 - q / 4096) / Ln(2);
+  begin
+    if Result <> 0 then dc := - Ln(q / 4096) / Ln(2) else dc := - Ln(1 - q / 4096) / Ln(2);
+    VbCost[CurTag] := VbCost[CurTag] + dc;
+    if sel >= 13 * 16 then
+    begin
+      i := (sel - 13 * 16) div 16;
+      DigCost[i] := DigCost[i] + dc;
+      if Result <> 0 then dc := - Ln(PriorP / 4096) / Ln(2) else dc := - Ln(1 - PriorP / 4096) / Ln(2);
+      DigPrior[i] := DigPrior[i] + dc;
+      Inc(DigN[i]);
+    end;
+  end;
   { tables }
   for i := 0 to VM_INPUTS - 1 do
   begin
@@ -373,14 +871,26 @@ begin
       p := p - ((p * RateTab[n]) shr 16);
     if p < 32 then p := 32;
     if p > 65503 then p := 65503;
-    if n < 127 then Inc(n);
+    if n < VbLimit then Inc(n);
     sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
   end;
-  { mixer }
-  err := ((Result shl 12) - pr) * MIX_RATE;
-  for i := 0 to VM_INPUTS do
+  { mixers }
+  err := ((Result shl 12) - p1) * VbMixRate;
+  for i := 0 to VM_INPUTS + 1 do
     w[i] := w[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
+  err := ((Result shl 12) - p2) * VbMixRate;
+  for i := 0 to VM_INPUTS + 1 do
+    w2[i] := w2[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
+  err := ((Result shl 12) - p3) * VbMixRate;
+  for i := 0 to VM_INPUTS + 1 do
+    w3[i] := w3[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
+  err := ((Result shl 12) - pr) * VbMix2Rate;
+  wl[0] := wl[0] + Integer(SarInt64(Int64(s1) * err, 14));
+  wl[1] := wl[1] + Integer(SarInt64(Int64(s2) * err, 14));
+  wl[2] := wl[2] + Integer(SarInt64(Int64(s3) * err, 14));
+  wl[3] := wl[3] + Integer(SarInt64(Int64(256) * err, 14));
   Apm1.Update(Result);
+  if VbApm <> 0 then begin Apm2.Update(Result); Apm3.Update(Result); end;
 end;
 
 procedure TVbModel.CodeEvent(var ac: TArith; var ev: TVbEvent);
@@ -391,6 +901,8 @@ var
   fctx: LongWord;
   bk: ^TVorbisBook;
   v: LongWord;
+  c, j0, step, s, ri: Integer;
+  digit: Boolean;
 begin
   kp := PlaceKey(ev, True);
   kc := PlaceKey(ev, False);
@@ -405,6 +917,35 @@ begin
   l2 := Last2[ev.Ch, ev.Pass and 7];
   base := LongWord(Ord(ev.Tag)) or (LongWord(ev.Book and $FFFF) shl 8) or
           (LongWord(Ord(ev.IsCode)) shl 24);
+  digit := False;
+  c := ev.Ch;
+  if VbDigits and (ev.Tag = vtResVec) and ev.IsCode and (Mode >= 0) and
+     Setup^.Books[ev.Book].Grid and (Setup^.Books[ev.Book].LookupValues <= 64) then
+  begin
+    SpanOf(ev, j0, step, s);
+    if (j0 >= 0) and (j0 < 1 shl 20) then digit := True;
+  end;
+  ri := -1;
+  if VbDigits and not digit and (ev.Tag = vtResClass) and ev.IsCode then
+  begin
+    ri := ResidueOf(ev);
+    if (ri >= 0) and ((Length(Setup^.Residues[ri].ClassMass) = 0) or
+       (Setup^.Residues[ri].ClassBook <> ev.Book) or (Setup^.Residues[ri].Classes > 64)) then ri := -1;
+  end;
+  if digit then
+  begin
+    if VbStats then begin Inc(VbCount[ev.Tag]); CurTag := ev.Tag; end;
+    CodeDigits(ac, ev, j0, step, s, prev, other, l1);
+    v := ev.Val;
+  end
+  else if ri >= 0 then
+  begin
+    if VbStats then begin Inc(VbCount[ev.Tag]); CurTag := ev.Tag; end;
+    CodeClasses(ac, ev, Setup^.Residues[ri], prev, l1);
+    v := ev.Val;
+  end
+  else
+  begin
 
   Ctx[0] := Hash3(base, LongWord(ev.Pos) or (LongWord(ev.Sub) shl 16), LongWord(ev.Pass) + 100);
   Ctx[1] := Hash3(base, l1, 200);
@@ -414,7 +955,7 @@ begin
   Ctx[5] := Hash3(base, prev or (other shl 16), 600);
   Ctx[6] := Hash3(base, prev or (l1 shl 16), 700);
   Ctx[7] := Hash3(base, LongWord(ev.Pos) or (LongWord(ev.Sub) shl 12) or (LongWord(ev.Pass) shl 20), prev + 800 * 65536);
-  if VbStats then Inc(VbCount[ev.Tag]);
+  if VbStats then begin Inc(VbCount[ev.Tag]); CurTag := ev.Tag; end;
   { what the floor says }
   fctx := 0;
   case ev.Tag of
@@ -429,6 +970,8 @@ begin
   end;
   Ctx[8] := Hash3(base, fctx, 900);
   Ctx[9] := Hash3(base, fctx xor (prev shl 18), 1000 + l1);
+  Ctx[10] := Hash3(base, l1, 1100);
+  Ctx[11] := Hash3(base, fctx, 1200);
   sel := Ord(ev.Tag) * 16;
   for i := 0 to VM_INPUTS - 1 do
     SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
@@ -450,6 +993,8 @@ begin
       else
       begin
         if depth < 15 then i := depth else i := 15;
+        Sel2 := (ev.Book and 31) * 32 + i * 2 + Ord(l1 <> 0);
+        Sel3 := Ord(ev.Tag) * 64 + i * 4 + Ord(prev <> 0) + 2 * Ord(other <> 0);
         bit := CodeBit(ac, bit, node, sel + i);
       end;
       nx := bk^.Tree[node][bit];
@@ -470,6 +1015,8 @@ begin
     begin
       if ac.Encoding then bit := (ev.Val shr depth) and 1 else bit := 0;
       if depth < 15 then i := depth else i := 15;
+      Sel2 := 512 + Ord(ev.Tag) * 32 + i * 2 + Ord(l1 <> 0);
+      Sel3 := Ord(ev.Tag) * 64 + 32 + i * 2 + Ord(prev <> 0);
       bit := CodeBit(ac, bit, node, sel + i);
       v := v or (LongWord(bit) shl depth);
       node := (node shl 1) or bit;
@@ -477,6 +1024,7 @@ begin
     end;
   end;
   ev.Val := v;
+  end;
 
   { history }
   PrevVal[hp] := v + 1;

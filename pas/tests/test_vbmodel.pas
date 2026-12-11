@@ -66,12 +66,18 @@ var
   src: TVbModelSource;
   bw: TBitWriter;
   audio, totA, totC: Int64;
+  totBad: Integer;
   bad: Integer;
   t0: QWord;
   tg: TVbTag;
 begin
   VbStats := GetEnvironmentVariable('VBSTATS') <> '';
-  totA := 0; totC := 0;
+  VbDigits := GetEnvironmentVariable('VBNODIG') = '';
+  if GetEnvironmentVariable('VBLIMIT') <> '' then VbLimit := StrToInt(GetEnvironmentVariable('VBLIMIT'));
+  if GetEnvironmentVariable('VBAPM') <> '' then VbApm := StrToInt(GetEnvironmentVariable('VBAPM'));
+  if GetEnvironmentVariable('VBMIX2') <> '' then VbMix2Rate := StrToInt(GetEnvironmentVariable('VBMIX2'));
+  if GetEnvironmentVariable('VBMIX') <> '' then VbMixRate := StrToInt(GetEnvironmentVariable('VBMIX'));
+  totA := 0; totC := 0; totBad := 0;
   vp := Default(TVbPacket);
   vq := Default(TVbPacket);
   for fi := 1 to ParamCount do
@@ -133,6 +139,13 @@ begin
     Write(Format('%9d -> %9d  %6.2f%%  enc %5.2fs', [audio, Length(outb), 100.0 * Length(outb) / audio,
       (GetTickCount64 - t0) / 1000]));
 
+    if GetEnvironmentVariable('NODEC') <> '' then
+    begin
+      WriteLn('  ', ExtractFileName(ParamStr(fi)));
+      Inc(totA, audio);
+      Inc(totC, Length(outb));
+      Continue;
+    end;
     { decode }
     t0 := GetTickCount64;
     ac.InitDecode(outb, 0);
@@ -171,11 +184,19 @@ begin
       BoolToStr(bad = 0, 'ok', 'MISMATCH at ' + IntToStr(j)), ExtractFileName(ParamStr(fi))]));
     Inc(totA, audio);
     Inc(totC, Length(outb));
+    if bad <> 0 then Inc(totBad);
   end;
-  WriteLn(Format('total %d -> %d  %.2f%%', [totA, totC, 100.0 * totC / totA]));
+  if totA > 0 then
+    WriteLn(Format('total %d -> %d  %.2f%%', [totA, totC, 100.0 * totC / totA]))
+  else
+    WriteLn('total: no Vorbis audio');
+  if VbStats then
+    for i := 0 to 2 do
+      WriteLn(Format('  digit decision %d: %d  model %.0f bytes  prior alone %.0f bytes', [i, DigN[i], DigCost[i] / 8, DigPrior[i] / 8]));
   if VbStats then
     for tg := Low(TVbTag) to High(TVbTag) do
       if VbCount[tg] > 0 then
         WriteLn(Format('  tag %2d: %9d events  %10.0f bytes  %.3f bits/event', [Ord(tg), VbCount[tg] div 2,
           VbCost[tg] / 16, VbCost[tg] / VbCount[tg]]));
+  if totBad > 0 then Halt(1);
 end.

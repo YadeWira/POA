@@ -26,6 +26,7 @@ const
 
 type
   TIntArray = array of Integer;
+  TQWordGrid = array of array of QWord;
 
   { A codebook. Codewords are canonical: they follow from the lengths in
     entry order, as the specification assigns them. Decoding walks a
@@ -43,6 +44,9 @@ type
     Mult: array of Integer;       { multiplicands }
     Grid: Boolean;                { type 1 and Entries = LookupValues^Dims: an entry is its digits }
     ValQ: array of Integer;       { type 1: value of each digit, in 1/16 (deterministic, clamped) }
+    ByRank: array of Integer;     { Grid books: the digits in order of value }
+    Mass: array of array of QWord;    { Grid books: [k][e mod LookupValues^(k+1)]: sum of 2^(32 - length)
+                                        over the used entries that start so (their codebook probability) }
     function Decode(var br: TBitReader): Integer;   { -1: invalid codeword or end of packet }
     procedure Encode(var bw: TBitWriter; e: Integer);
   end;
@@ -74,6 +78,11 @@ type
     RType: Integer;
     RBegin, REnd, PartSize, Classes, ClassBook: Integer;
     Books: array of array[0..7] of Integer;   { -1 = none }
+    { a class codeword as its classes, first partition first: [k][e div
+      Classes^(Dims-1-k)] is the codebook probability (sum of 2^(32 -
+      length)) of the used entries that start so; nil if the entries are
+      not exactly such digits }
+    ClassMass: TQWordGrid;
   end;
 
   TMapping = record
@@ -319,11 +328,13 @@ end;
   exactly LookupValues^Dims), and the value of each digit. }
 procedure BookGrid(var bk: TVorbisBook);
 var
-  i: Integer;
+  i, k: Integer;
   p: Int64;
   mn, dl, v: Int64;
 begin
   bk.Grid := False;
+  bk.Mass := nil;
+  bk.ByRank := nil;
   if (bk.LookupType <> 1) or (bk.LookupValues < 2) or bk.SeqP then Exit;
   p := 1;
   for i := 1 to bk.Dims do
@@ -337,10 +348,31 @@ begin
   SetLength(bk.ValQ, bk.LookupValues);
   for i := 0 to bk.LookupValues - 1 do
   begin
-    v := mn + (dl * bk.Mult[i]) div 16;
+    v := mn + dl * bk.Mult[i];
     if v > 1 shl 20 then v := 1 shl 20;
     if v < -(1 shl 20) then v := -(1 shl 20);
     bk.ValQ[i] := v;
+  end;
+  SetLength(bk.ByRank, bk.LookupValues);
+  for i := 0 to bk.LookupValues - 1 do
+  begin
+    k := i;
+    while (k > 0) and (bk.ValQ[bk.ByRank[k - 1]] > bk.ValQ[i]) do
+    begin
+      bk.ByRank[k] := bk.ByRank[k - 1];
+      Dec(k);
+    end;
+    bk.ByRank[k] := i;
+  end;
+  SetLength(bk.Mass, bk.Dims);
+  p := 1;
+  for k := 0 to bk.Dims - 1 do
+  begin
+    p := p * bk.LookupValues;
+    SetLength(bk.Mass[k], p);
+    for i := 0 to bk.Entries - 1 do
+      if bk.Lengths[i] > 0 then
+        bk.Mass[k][i mod p] := bk.Mass[k][i mod p] + (QWord(1) shl (32 - bk.Lengths[i]));
   end;
   bk.Grid := True;
 end;
@@ -498,6 +530,34 @@ begin
   Result := True;
 end;
 
+{ See TResidue.ClassMass. }
+procedure ClassMassOf(const bk: TVorbisBook; classes: Integer; out m: TQWordGrid);
+var
+  k, e, cpc: Integer;
+  p, q: Int64;
+begin
+  m := nil;
+  cpc := bk.Dims;
+  if (cpc < 1) or (cpc > 8) or (classes < 1) then Exit;
+  p := 1;
+  for k := 1 to cpc do
+  begin
+    p := p * classes;
+    if p > 1 shl 20 then Exit;
+  end;
+  if bk.Entries > p then Exit;
+  SetLength(m, cpc);
+  q := p;
+  for k := 0 to cpc - 1 do
+  begin
+    q := q div classes;                  { classes^(cpc-1-k) }
+    SetLength(m[k], p div q);
+    for e := 0 to bk.Entries - 1 do
+      if bk.Lengths[e] > 0 then
+        m[k][e div q] := m[k][e div q] + (QWord(1) shl (32 - bk.Lengths[e]));
+  end;
+end;
+
 function VorbisReadSetup(const a: TBytes; first, len: SizeInt; var s: TVorbisSetup): Boolean;
 var
   br: TBitReader;
@@ -628,6 +688,7 @@ begin
           else
             Books[j][k] := -1;
       if br.Eop then Exit;
+      ClassMassOf(s.Books[ClassBook], Classes, ClassMass);
     end;
 
   n := br.Read(6) + 1;
