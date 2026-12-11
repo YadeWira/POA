@@ -22,16 +22,22 @@ still changes. What works today:
   7-Zip plugin: the method `POA` (`7z a -m0=POA -m1=LZMA2 music.7z music/`),
   see [doc/LIBRARY.md](doc/LIBRARY.md).
 
-Vorbis, measured on 11/11/2026 against balrogg 1.3 (`-4`, the default) on
-the 45 Vorbis files both take from our test sets (9,867,467 bytes):
+Vorbis, measured on 11/12/2026 against balrogg 1.7.4 (f7f2ca7) at several
+effort levels, on the 45 Vorbis files of our test sets that both take
+(9,867,467 bytes), one file at a time on one thread:
 
-| Tool | Output | Of the input |
-|---|---|---|
-| balrogg 1.3 | 8,410,830 | 85.24% |
-| POA (main) | 8,214,122 | 83.24% |
+| Tool | Output | Of the input | Time |
+|---|---|---|---|
+| balrogg `-1` | 8,402,298 | 85.15% | 3.0 s |
+| balrogg `-8` (its default) | 8,220,626 | 83.31% | 8.6 s |
+| balrogg `-14` | 8,167,382 | 82.77% | 10.9 s |
+| balrogg `-20` | 7,859,100 | **79.65%** | 220.8 s |
+| POA `a --no-verify` | 8,228,743 | 83.39% | 31.8 s |
+| POA `a` (verifies before writing) | 8,228,743 | 83.39% | 66.0 s |
 
-balrogg refuses 4 more files of the set (old 2001 encoders); POA takes
-them (70-89%). POA is about 10x slower than balrogg for now.
+POA is about where balrogg's default is in size, and 3.7 times slower;
+balrogg's highest effort is 4.4% smaller than POA. balrogg refuses 4 more
+files of the set (old 2001 encoders); POA takes them (70-89%).
 
 | Sibling | Formats | Successor of |
 |---|---|---|
