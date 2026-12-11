@@ -1,0 +1,15 @@
+PPA 0.7.3 (tag v0.7.3, commit 7f4d371), https://github.com/YadeWira/PPA,
+from the vendor tarball ppa-v0.7.3-zpaqstd.tar.gz of its release (sha256
+0a17da44638ebc2da4fc3d39de13a3502037ebf0d41945b77b9c1d385a7629dd, as its
+SHA256SUMS says), copied unmodified, its own vendor/ folder included.
+
+POA uses it for the PNG pictures of Ogg comment headers (cover art in
+METADATA_BLOCK_PICTURE): ppacodec.Compress (verifying) and
+ppacodec.Decompress. Its C part is built by vendor/ppa/pas/build_c.sh
+(its models, vendor/libdeflate and vendor/zopfli). PPA 0.7.3 vendors PJA
+0.9.13; POA builds it against its own vendor/pja (0.9.15), whose units it
+calls are the same sources but for PJA_VERSION. MIT (LICENSE); NOTICE has
+PPA's third-party notes (libdeflate, zopfli, zlib's choices, PJA).
+
+Do not patch these files here: changes go to the PPA repository, and a new
+release tag comes in whole, replacing this directory.

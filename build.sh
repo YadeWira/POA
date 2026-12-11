@@ -20,11 +20,14 @@ mkdir -p "$OUT/rel" "$OUT/tests/u" "$OUT/c"
 # needs its own folder on PATH for its DLLs and its cc1/as; without it, it
 # fails without a word (from PJA's test.sh)
 case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
-# the vendored PJA's C part (the covers' JPEGs), objects found through -Fo
-sh vendor/pja/pas/build_c.sh "$OUT/c" > "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
-V="-Fuvendor/pja/pas -Fivendor/pja/pas -Fo$OUT/c"
+# the vendored PPA's C part (the covers' PNGs: its models, libdeflate and
+# zopfli; its own PJA's C too), then the vendored PJA's (the covers' JPEGs),
+# which replaces those PJA objects with POA's PJA: objects found through -Fo
+sh vendor/ppa/pas/build_c.sh "$OUT/c" > "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
+sh vendor/pja/pas/build_c.sh "$OUT/c" >> "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
+V="-Fuvendor/pja/pas -Fivendor/pja/pas -Fuvendor/ppa/pas -Fivendor/ppa/pas -Fo$OUT/c"
 # -B: the program is rebuilt every time, so that it takes the commit and the date
-$FPC -B -O3 -dPOA_FAST -dPJA_FAST $V -Fu"$HERE/pas" -FU"$OUT/rel" -o"$OUT/poa$EXE" "$HERE/pas/poa.pas" > "$OUT/fpc.log" 2>&1 \
+$FPC -B -O3 -dPOA_FAST -dPJA_FAST -dPPA_FAST $V -Fu"$HERE/pas" -FU"$OUT/rel" -o"$OUT/poa$EXE" "$HERE/pas/poa.pas" > "$OUT/fpc.log" 2>&1 \
   || { cat "$OUT/fpc.log"; exit 1; }
 cp "$OUT/fpc.log" "$OUT/fpc-poa.log"
 for t in test_ogg test_vorbis test_vbmodel test_side test_blake3; do

@@ -28,7 +28,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poablake3, poacover, pjacodec, pjav7;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   POA_FORMAT = 1;
@@ -43,7 +43,7 @@ type
   TPoaStats = record
     Streams, Pages, Gaps: SizeInt;
     VorbisEvents, VorbisRaw, OtherPackets: SizeInt;
-    Covers: SizeInt;              { pictures in comment headers coded through PJA }
+    Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
 
 { The .poa bytes for a file. Does not verify: the caller decodes and
@@ -173,10 +173,13 @@ procedure TCoder.CodeCovers(const pk: TPacket; var c: TCovers);
 const
   IMG_BYTES = 0;
   IMG_PJA = 1;
+  IMG_PPA = 2;
 var
   i, m, mode, prevEnd, hl, il: SizeInt;
   hdr, img, st, back: TBytes;
   r: TCodecResult;
+  why: string;
+  pst: TCodecStats;
 begin
   if Ac.Encoding then c := CoverFind(pk);
   m := Side.CodeNum(Ac, Length(c), 60);
@@ -207,9 +210,18 @@ begin
         r := pjacodec.Compress(img, st, True, 1, False, True, True);
         { a JPEG that PJA takes as bytes (asBytes) stays bytes here: it seldom shrinks }
         if r.Ok and not r.asBytes and (Length(st) < Length(img)) then mode := IMG_PJA;
+      end
+      else if (Length(img) > 8) and (img[0] = $89) and (img[1] = Ord('P')) and (img[2] = Ord('N')) and
+              (img[3] = Ord('G')) then
+      begin
+        { a PNG through PPA (verified); one PPA does not take or shrink stays bytes }
+        if ppacodec.Compress(img, st, why, pst, True, 1) and (Length(st) < Length(img)) then
+          mode := IMG_PPA;
       end;
     end;
-    mode := Side.CodeFlag(Ac, mode, 64);
+    { the image's way: JPEG through PJA, PNG through PPA, or bytes }
+    mode := Side.CodeNum(Ac, mode, 64);
+    if mode > IMG_PPA then raise EPoaFormat.Create('damaged stream (cover kind)');
     if mode = IMG_PJA then
     begin
       il := Side.CodeNum(Ac, Length(st), 63);
@@ -220,6 +232,16 @@ begin
         r := pjacodec.Decompress(st, img, 1 shl 28, 1, 0);
         if not r.Ok then raise EPoaFormat.Create('damaged stream (cover JPEG)');
       end;
+      Inc(Stats.Covers);
+    end
+    else if mode = IMG_PPA then
+    begin
+      il := Side.CodeNum(Ac, Length(st), 66);
+      if not Ac.Encoding and (QWord(il) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
+      Side.CodeBytes(Ac, st, il, 1203);
+      if not Ac.Encoding then
+        if not ppacodec.Decompress(st, Int64(Budget), img, why, 1) then
+          raise EPoaFormat.Create('damaged stream (cover PNG)');
       Inc(Stats.Covers);
     end
     else

@@ -11,6 +11,11 @@ PJA (vendor/pja, https://github.com/YadeWira/PJA, 0.9.15, MIT, same
 author) recompresses the JPEG cover art of comment headers; its own
 third-party notes are in vendor/pja/NOTICE.
 
+PPA (vendor/ppa, https://github.com/YadeWira/PPA, 0.7.3, MIT, same
+author) recompresses the PNG cover art; it carries libdeflate (MIT) and
+zopfli (Apache-2.0) in vendor/ppa/vendor, and its own third-party notes are
+in vendor/ppa/NOTICE.
+
 balrogg (https://github.com/iczelia/balrogg, GPL-3.0) was studied as a
 reference for what lossless Vorbis/Opus recompression can achieve. No code
 from it is used, copied or translated in POA.
