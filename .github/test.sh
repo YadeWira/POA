@@ -11,14 +11,20 @@ case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 OUT=$HERE/build/ci
 FPC=${FPC:-fpc}
 T=$OUT/tests
-"$T/test_blake3" pas/tests/kat.txt | tail -1
-"$T/test_side" | tail -1
-"$T/test_ogg" tests/ogg/* | tail -1
-"$T/test_vorbis" tests/ogg/*.og? | tail -1
-"$T/test_vbmodel" tests/ogg/*.og? | tail -1
-POA=$OUT/poa pas/tests/cli.sh | tail -1
-"$OUT/poa" selftest | tail -1
-POA=$OUT/poa LC_ALL=C pas/tests/corpus.sh tests/ogg/* | tail -1
+# each step: its last line, and the whole output if it fails (a pipe
+# into tail would hide the exit code)
+step() {
+  "$@" > "$OUT/step.txt" 2>&1 || { cat "$OUT/step.txt"; echo "FAIL: $*"; exit 1; }
+  tail -1 "$OUT/step.txt"
+}
+step "$T/test_blake3" pas/tests/kat.txt
+step "$T/test_side"
+step "$T/test_ogg" tests/ogg/*
+step "$T/test_vorbis" tests/ogg/*.og?
+step "$T/test_vbmodel" tests/ogg/*.og?
+step env POA="$OUT/poa" pas/tests/cli.sh
+step "$OUT/poa" selftest
+step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
 echo "== libpoa"
 # a C compiler given by its full path (MSYS2's MinGW-w64 gcc on Windows)
