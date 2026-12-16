@@ -37,7 +37,7 @@ interface
 uses SysUtils, poacm, poavorbis;
 
 const
-  VM_INPUTS = 12;
+  VM_INPUTS = 16;
   VM_TAB_BITS = 22;             { the most; smaller inputs get smaller tables (TableBits) }
   VM_HIST_BITS = 18;
 
@@ -82,7 +82,9 @@ type
       last packet of each block size }
     Acc: array[0..255] of array of Integer;
     AccUsed: array[0..255] of Integer;
-    PrevAcc: array[0..1, 0..255] of array of Integer;
+    PrevAcc, PrevAcc2: array[0..1, 0..255] of array of Integer;
+    { final floor values of the last packet of each block size (+ 1, 0 = none) }
+    PrevFin: array[0..1, 0..255] of array of SmallInt;
     { residue classes (+ 1, 0 = none) per partition: this packet, and the
       last packet of each block size }
     Cls: array[0..255] of array of Byte;
@@ -90,6 +92,8 @@ type
     PrevCls: array[0..1, 0..255] of array of Byte;
     procedure CodeClasses(var ac: TArith; var ev: TVbEvent; const r: TResidue; prev, l1: LongWord);
     function ResidueOf(const ev: TVbEvent): Integer;
+    function FoldOf(ch, i, fin: Integer): Integer;
+    function FloorExpect(ch, i, bf: Integer): Integer;
     function MagQ(m: Integer): LongWord; inline;
     function SQ(v: Integer): LongWord; inline;
     procedure SpanOf(const ev: TVbEvent; out j0, step, s: Integer);
@@ -216,12 +220,26 @@ end;
   ones for its block size, and the per-packet ones are cleared. }
 procedure TVbModel.SavePartitions;
 var
-  c, n: Integer;
+  c, n, i: Integer;
 begin
+  if Mode >= 0 then
+    for c := 0 to Setup^.Channels - 1 do
+    begin
+      if Fl[c].Used then
+      begin
+        n := Length(Fl[c].Fl^.X);
+        FloorAdvance(c, n);
+        SetLength(PrevFin[BlockFlag, c], n);
+        for i := 0 to n - 1 do PrevFin[BlockFlag, c][i] := Fl[c].Fin[i] + 1;
+      end
+      else
+        PrevFin[BlockFlag, c] := nil;
+    end;
   for c := 0 to 255 do
   begin
     n := AccUsed[c];
     if n = 0 then Continue;
+    PrevAcc2[BlockFlag, c] := Copy(PrevAcc[BlockFlag, c]);
     if Length(PrevAcc[BlockFlag, c]) < n then SetLength(PrevAcc[BlockFlag, c], n);
     Move(Acc[c][0], PrevAcc[BlockFlag, c][0], n * SizeOf(Integer));
     if Length(PrevAcc[BlockFlag, c]) > n then
@@ -332,6 +350,10 @@ begin
     Ctx[9] := Hash3(base, LongWord(ocl) or (LongWord(pc1) shl 8) or (MagQ(pe) shl 16), 10);
     Ctx[10] := Hash3(base, LongWord(k) or (e shl 4), l1 + 11);
     Ctx[11] := Hash3(base, LongWord(k) or (e shl 4), prev + 12);
+    Ctx[12] := Hash3(base, LongWord(pp) or (LongWord(pc1) shl 8) or (LongWord(ocl) shl 16), 13);
+    Ctx[13] := Hash3(base, LongWord(lvl shr 4) or (LongWord(pp) shl 8) or (LongWord(pc1) shl 16), 14);
+    Ctx[14] := Hash3(base, MagQ(pe) or (LongWord(pc1) shl 8), 15);
+    Ctx[15] := Hash3(base, 0, 16);
     for x := 0 to VM_INPUTS - 1 do
       SlotBase[x] := T[x].Slot(Hash3(Ctx[x], LongWord(x), 7));
     if ac.Encoding then q := (rest div LongWord(pw)) mod LongWord(ncls) else q := 0;
@@ -440,7 +462,7 @@ procedure TVbModel.CodeDigits(var ac: TArith; var ev: TVbEvent; j0, step, s: Int
 var
   bk: ^TVorbisBook;
   m: ^TMapping;
-  sm, c, nch, ci, j, k, lv, z, d, rest, bit, b2, tv, mg, sel, bin, flv, i, x, dd, nv: Integer;
+  sm, c, nch, ci, j, k, lv, z, d, rest, bit, b2, tv, mg, sel, bin, flv, i, x, dd, nv, nzc: Integer;
   chs: array[0..255] of Integer;
   w: array[0..63] of QWord;
   a1, a2, ap, e0, e1, pv, pvn, prevd: Integer;
@@ -480,6 +502,7 @@ begin
   e := 0;
   pw := 1;
   prevd := 0;
+  nzc := 0;
   for k := 0 to bk^.Dims - 1 do
   begin
     j := j0 + k * step;
@@ -532,6 +555,12 @@ begin
       (LongWord(k) shl 18), 11);
     Ctx[11] := Hash3(base, LongWord(i shr 7) or (SQ(a1) shl 6) or (SQ(ap) shl 12), 12);
     Ctx[11] := Hash3(base, LongWord(bin shr 3), SQ(pv) + 64 * SQ(a1) + 99);
+    Ctx[12] := Hash3(base, SQ(a1) or (SQ(ap) shl 6) or (SQ(pv) shl 12), 13);
+    Ctx[13] := Hash3(base, LongWord(nzc) or (LongWord(k) shl 4) or (SQ(pv) shl 8), 14);
+    if (j < Length(PrevAcc2[bf, ev.Ch])) then x := PrevAcc2[bf, ev.Ch][j] else x := 0;
+    Ctx[14] := Hash3(base, SQ(x) or (SQ(pv) shl 6) or (SQ(a1) shl 12), 15);
+    Ctx[15] := Hash3(base, MagQ(Abs(a1) + Abs(a2) + Abs(AccAt(j - 3 * s)) + Abs(ap)) or
+      (LongWord(flv shr 3) shl 6) or (MagQ(pvn) shl 11), 16);
     Ctx[1] := Hash3(base, LongWord(bin shr 2), SQ(e0) + 64 * SQ(ap) + 98);
     Ctx[9] := Hash3(base, LongWord(flv) or (LongWord(bin shr 4) shl 8), 96);
     Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), LongWord(bin shr 5) + 1);
@@ -557,7 +586,7 @@ begin
     begin
       bit := Ord(d <> z);
       PriorSt := PriorOf(wnz, wz);
-      Sel2 := (ev.Book and 31) * 32;
+      Sel2 := (ev.Book and 15) * 64 + (bin shr 4) and 63;
       bit := CodeBit(ac, bit, 0, sel);
     end;
     if bit = 0 then d := z
@@ -604,6 +633,7 @@ begin
     e := e + LongWord(d) * pw;
     pw := pw * LongWord(lv);
     prevd := bk^.ValQ[d];
+    if (prevd <> 0) and (nzc < 15) then Inc(nzc);
     Acc[ev.Ch][j] := Acc[ev.Ch][j] + bk^.ValQ[d];
     if Abs(Acc[ev.Ch][j]) > 1 shl 24 then Acc[ev.Ch][j] := 0;
     if AccUsed[ev.Ch] <= j then AccUsed[ev.Ch] := j + 1;
@@ -674,6 +704,38 @@ begin
   f := Fl[ch].Fl;
   Result := RenderPoint(f^.X[f^.LowN[i]], Fl[ch].Fin[f^.LowN[i]],
                         f^.X[f^.HighN[i]], Fl[ch].Fin[f^.HighN[i]], f^.X[i]);
+end;
+
+{ The value that would code final value fin at post i (i >= 2) given
+  what is known now: the inverse of step 2 of the floor. }
+function TVbModel.FoldOf(ch, i, fin: Integer): Integer;
+var
+  f: ^TFloor1;
+  pred, hiroom, loroom, room, d: Integer;
+begin
+  f := Fl[ch].Fl;
+  pred := FloorPredict(ch, i);
+  hiroom := f^.Range - pred;
+  loroom := pred;
+  if hiroom < loroom then room := hiroom * 2 else room := loroom * 2;
+  d := fin - pred;
+  if d = 0 then Result := 0
+  else if (d > 0) and (2 * d < room) then Result := 2 * d
+  else if (d < 0) and (-2 * d - 1 < room) then Result := -2 * d - 1
+  else if hiroom > loroom then Result := fin - pred + loroom
+  else Result := pred - fin + hiroom - 1;
+  if Result < 0 then Result := 0;
+  if Result > 1023 then Result := 1023;
+end;
+
+{ FoldOf the final value the last packet of block size bf had at post i
+  of channel ch, + 1; 0 if none. }
+function TVbModel.FloorExpect(ch, i, bf: Integer): Integer;
+begin
+  Result := 0;
+  if (i < Length(PrevFin[bf, ch])) and (PrevFin[bf, ch][i] > 0) and
+     (Length(PrevFin[bf, ch]) = Length(Fl[ch].Fl^.X)) then
+    Result := FoldOf(ch, i, PrevFin[bf, ch][i] - 1) + 1;
 end;
 
 { Final values for posts Done+1 .. upto-1 (posts never coded count as 0). }
@@ -901,7 +963,7 @@ var
   fctx: LongWord;
   bk: ^TVorbisBook;
   v: LongWord;
-  c, j0, step, s, ri: Integer;
+  c, j0, step, s, ri, fp, fo, fc: Integer;
   digit: Boolean;
 begin
   kp := PlaceKey(ev, True);
@@ -972,6 +1034,30 @@ begin
   Ctx[9] := Hash3(base, fctx xor (prev shl 18), 1000 + l1);
   Ctx[10] := Hash3(base, l1, 1100);
   Ctx[11] := Hash3(base, fctx, 1200);
+  if (ev.Tag = vtFloorY) and (fctx <> 0) then
+  begin
+    { what the last packet (each block size) and the other channel had here }
+    fp := FloorExpect(ev.Ch, ev.Pos, BlockFlag);
+    fo := FloorExpect(ev.Ch, ev.Pos, 1 - BlockFlag);
+    if (ev.Ch > 0) and Fl[ev.Ch - 1].Used and (ev.Pos < Length(Fl[ev.Ch - 1].Fl^.X)) and
+       (Length(Fl[ev.Ch - 1].Fl^.X) = Length(Fl[ev.Ch].Fl^.X)) then
+    begin
+      FloorAdvance(ev.Ch - 1, ev.Pos + 1);
+      fc := FoldOf(ev.Ch, ev.Pos, Fl[ev.Ch - 1].Fin[ev.Pos]) + 1;
+    end
+    else fc := 0;
+    Ctx[12] := Hash3(base, LongWord(fp), 1300);
+    Ctx[13] := Hash3(base, LongWord(fc) or (LongWord(fp) shl 11), 1400);
+    Ctx[14] := Hash3(base, LongWord(fo) or (LongWord(fp) shl 11), 1500);
+    Ctx[15] := Hash3(base, LongWord(fp) or (LongWord(fc) shl 11), l1 + 1600);
+  end
+  else
+  begin
+    Ctx[12] := Hash3(base, fctx, prev + 1300);
+    Ctx[13] := Hash3(base, l1 or (other shl 16), 1400);
+    Ctx[14] := Hash3(base, LongWord(ev.Pos), fctx + 1500);
+    Ctx[15] := Hash3(base, 0, 1600);
+  end;
   sel := Ord(ev.Tag) * 16;
   for i := 0 to VM_INPUTS - 1 do
     SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
