@@ -79,6 +79,33 @@ int POA_CALL poa_decompress(const void *in, size_t in_size, void **out, size_t *
 
 void POA_CALL poa_free(void *p);
 
+/* Vorbis packets without Ogg: the audio of FMOD's FSB5 banks (and of other
+   game containers), where each sound is its packets alone and names its
+   setup header by a CRC32.
+
+   poa_vorbis_compress: count packets, one after another in packets, their
+   sizes in sizes -> a .poa. The setup header: setup (setup_size bytes, the
+   whole packet), or, when setup_size is 0, the one of POA's dictionary
+   whose CRC32 (zlib's, over the whole packet) is setup_crc32: the setups
+   libvorbis writes, FMOD's among them. block0 and block1: the stream's
+   block sizes, 0 for FMOD's (256 and 2048). POA_E_NOT_TAKEN: a setup POA
+   does not know or read, or packets it does not make smaller (keep them
+   as they are). The .poa is checked before it is given: decoded back, the
+   same packets. It is an ordinary .poa: `poa x` turns it into an Ogg
+   Vorbis file of these packets, which plays.
+
+   poa_vorbis_decompress: that .poa -> the packets, one after another in
+   *packets (*packets_size bytes), their sizes in *sizes (*count of them);
+   both freed with poa_free(). max_size caps the packets' total size (0:
+   the library's own cap). POA_E_DATA: damaged, or not a .poa of
+   poa_vorbis_compress. */
+int POA_CALL poa_vorbis_compress(int channels, uint32_t rate, uint32_t setup_crc32,
+                                 const void *setup, size_t setup_size, int block0, int block1,
+                                 const void *packets, const uint32_t *sizes, size_t count,
+                                 void **out, size_t *out_size, int threads);
+int POA_CALL poa_vorbis_decompress(const void *in, size_t in_size, void **packets, size_t *packets_size,
+                                   uint32_t **sizes, size_t *count, size_t max_size, int threads);
+
 /* The filter's callbacks. read: up to size bytes into buf; returns how
    many (0 at the end), or -1 on an error. write: all size bytes; returns 0,
    or -1 on an error. */

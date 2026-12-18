@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poacpu, poaformat, poasysinfo, pjamodel;
+  Classes, SysUtils, poacpu, poaformat, poasysinfo, pjamodel, poaogg, poavpk;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -395,6 +395,121 @@ begin
   end;
 end;
 
+{ Vorbis packets without Ogg (FMOD's FSB5): the packets go in an Ogg of
+  poavpk's, and that Ogg through POA. The .poa is compared before it is
+  given: decoded back, the same packets. }
+function poa_vorbis_compress(channels: LongInt; rate, setupCrc: LongWord; setup: PByte; setupSize: SizeUInt;
+                             block0, block1: LongInt; packets: PByte; sizes: PLongWord; count: SizeUInt;
+                             output: PPByte; outSize: PSizeUInt; threads: LongInt): LongInt; cdecl;
+var su, ogg, c: TBytes; pk, pkBack: TPacketList; i: SizeUInt; pos, total: QWord;
+begin
+  if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
+  output^ := nil; outSize^ := 0;
+  if ((setup = nil) and (setupSize > 0)) or ((sizes = nil) and (count > 0)) then Exit(POA_E_ARG);
+  if (count > 0) and (packets = nil) then
+  begin
+    for i := 0 to count - 1 do if sizes[i] > 0 then Exit(POA_E_ARG);
+  end;
+  if (channels < 1) or (channels > 255) or (rate = 0) then Exit(POA_E_ARG);
+  if count > MAX_ORIGINAL then Exit(POA_E_MEMORY);
+  if block0 = 0 then block0 := 256;
+  if block1 = 0 then block1 := 2048;
+  try
+    try
+      if setupSize > 0 then
+        su := InBytes(setup, setupSize)
+      else if not PoaDictSetup(setupCrc, su) then
+        Exit(POA_E_NOT_TAKEN);
+      if count = 0 then Exit(POA_E_NOT_TAKEN);
+      total := 0;
+      for i := 0 to count - 1 do total := total + sizes[i];
+      if total > MAX_ORIGINAL then Exit(POA_E_MEMORY);
+      SetLength(pk, count);
+      pos := 0;
+      for i := 0 to count - 1 do
+      begin
+        SetLength(pk[i], sizes[i]);
+        if sizes[i] > 0 then Move(packets[pos], pk[i][0], sizes[i]);
+        pos := pos + sizes[i];
+      end;
+      if not VpkToOgg(channels, rate, block0, block1, su, pk, ogg) then Exit(POA_E_NOT_TAKEN);
+      { the Ogg holds these packets (a bug here would lose them), and the
+        .poa gives that Ogg back byte for byte (EncodeVerified): so it
+        gives these packets back }
+      if not VpkFromOgg(ogg, pkBack) or (Length(pkBack) <> Length(pk)) then Exit(POA_E_NOT_TAKEN);
+      for i := 0 to count - 1 do
+        if (Length(pkBack[i]) <> Length(pk[i]))
+          or ((Length(pk[i]) > 0) and not CompareMem(@pkBack[i][0], @pk[i][0], Length(pk[i]))) then
+          Exit(POA_E_NOT_TAKEN);
+      if not EncodeVerified(ogg, c) then Exit(POA_E_NOT_TAKEN);
+      { no larger than the packets themselves }
+      if QWord(Length(c)) >= total then Exit(POA_E_NOT_TAKEN);
+      if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
+    finally
+      GiveBackModels;
+    end;
+  except
+    on EPoaFormat do Result := POA_E_NOT_TAKEN;
+    else Result := POA_E_MEMORY;
+  end;
+end;
+
+function poa_vorbis_decompress(input: PByte; size: SizeUInt; packets: PPByte; packetsSize: PSizeUInt;
+                               sizes: Pointer; count: PSizeUInt; maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+var c, original, flat: TBytes; cap, declared: QWord; i: Integer; pk: TPacketList; j, pos: SizeUInt;
+    sz: PLongWord;
+begin
+  if (packets = nil) or (packetsSize = nil) or (sizes = nil) or (count = nil) then Exit(POA_E_ARG);
+  packets^ := nil; packetsSize^ := 0; PPointer(sizes)^ := nil; count^ := 0;
+  if (input = nil) and (size > 0) then Exit(POA_E_ARG);
+  { the Ogg around the packets is larger than they are: the cap is on it }
+  cap := MAX_ORIGINAL;
+  if (maxSize > 0) and (maxSize < cap) then cap := maxSize + maxSize div 8 + 65536;
+  try
+    c := InBytes(input, size);
+    if not PoaIsPoa(c) then Exit(POA_E_DATA);
+    if c[4] > POA_FORMAT then Exit(POA_E_VERSION);
+    declared := 0;
+    for i := 7 downto 0 do declared := (declared shl 8) or c[6 + i];
+    if declared > cap then Exit(POA_E_MEMORY);
+    try
+      try
+        original := PoaDecode(c);
+      except
+        on EPoaFormat do Exit(POA_E_DATA);
+      end;
+    finally
+      GiveBackModels;
+    end;
+    if not VpkFromOgg(original, pk) then Exit(POA_E_DATA);
+    original := nil;
+    pos := 0;
+    for j := 0 to High(pk) do pos := pos + SizeUInt(Length(pk[j]));
+    if (maxSize > 0) and (pos > maxSize) then Exit(POA_E_MEMORY);
+    flat := nil;
+    SetLength(flat, pos);
+    pos := 0;
+    for j := 0 to High(pk) do
+    begin
+      if Length(pk[j]) > 0 then Move(pk[j][0], flat[pos], Length(pk[j]));
+      pos := pos + SizeUInt(Length(pk[j]));
+    end;
+    sz := HostAlloc(SizeUInt(Length(pk)) * 4 + 4);
+    if sz = nil then Exit(POA_E_MEMORY);
+    for j := 0 to High(pk) do sz[j] := Length(pk[j]);
+    if not Hand(flat, packets^, packetsSize^) then
+    begin
+      HostRelease(sz);
+      Exit(POA_E_MEMORY);
+    end;
+    PPointer(sizes)^ := sz;
+    count^ := Length(pk);
+    Result := POA_OK;
+  except
+    Result := POA_E_MEMORY;
+  end;
+end;
+
 procedure poa_free(p: Pointer); cdecl;
 begin
   FreeMem(p);
@@ -455,6 +570,7 @@ var host: THost; host7z: THost7z;
 
 exports
   poa_version, poa_compress, poa_decompress, poa_free, poa_filter_encode, poa_filter_decode,
+  poa_vorbis_compress, poa_vorbis_decompress,
   GetNumberOfMethods, GetMethodProperty, CreateDecoder, CreateEncoder, CreateObject, GetModuleProp;
 
 begin

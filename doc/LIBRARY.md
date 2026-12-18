@@ -33,6 +33,8 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 | `poa_decompress(in, size, &out, &out_size, max_size, threads)` | a `.poa` -> the original, checked against its size and BLAKE3-128. `max_size` caps the original (0: the library's own cap, 2 GiB) |
 | `poa_filter_encode(read, ctx, write, ctx, threads)` | the filter (below) over a stream given by callbacks |
 | `poa_filter_decode(...)` | its stream back |
+| `poa_vorbis_compress(channels, rate, setup_crc32, setup, setup_size, block0, block1, packets, sizes, count, &out, &out_size, threads)` | Vorbis packets without Ogg (FMOD's FSB5, below) -> a `.poa` |
+| `poa_vorbis_decompress(in, size, &packets, &packets_size, &sizes, &count, max_size, threads)` | that `.poa` -> the packets and their sizes |
 | `poa_free(p)` | frees what the library returned (never `free()`) |
 
 Errors: `POA_E_DATA` (damaged, or not POA's), `POA_E_MEMORY` (out of memory
@@ -40,6 +42,36 @@ or over a cap), `POA_E_READ`/`POA_E_WRITE` (a callback failed),
 `POA_E_ARG` (a null pointer), `POA_E_VERSION` (a newer POA wrote it). Every
 function may be called from several threads at once; no exception leaves
 the library.
+
+## Vorbis packets without Ogg (FMOD's FSB5)
+
+Games keep Vorbis audio in their own containers: FMOD's FSB5 banks hold,
+for each sound, its packets alone (each with a 16-bit length), with no
+pages and no header packets, and name the setup header the sound was made
+with by its CRC32. `poa_vorbis_compress` takes one sound that way:
+
+- the packets one after another, and their sizes;
+- the channels and the rate (FSB5's sample header);
+- the setup: its bytes, or, with `setup_size` 0, its CRC32 (zlib's, over
+  the whole packet, as in FSB5's `VORBISDATA` chunk), looked up in POA's
+  dictionary of the setups libvorbis writes. A CRC32 it does not know is
+  `POA_E_NOT_TAKEN`: the caller keeps the sound as it is;
+- the block sizes, 0 for FMOD's (256 and 2048).
+
+Inside, the packets go in an Ogg Vorbis stream (`pas/poavpk.pas`: an
+identification header from those values, an empty comment header, the
+setup, and pages with the granule positions POA predicts, so they cost
+almost nothing), and that Ogg through POA. The result is an ordinary
+`.poa`: `poa x` gives that Ogg, which plays. It is checked before it is
+given: the Ogg holds the packets, and the `.poa` gives the Ogg back byte
+for byte. `poa_vorbis_decompress` gives the packets and their sizes back;
+the container (the sample headers, the 16-bit lengths, the names) stays
+the caller's.
+
+One call is one sound: each starts with an empty model, so many short
+sounds gain less than one long one. Measured on five banks of a game
+(452 sounds, 22.9 MB of Vorbis data, every sound back): 87 to 94 % of the
+data, 89.1 % in all.
 
 ## The filter
 

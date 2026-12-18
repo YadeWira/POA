@@ -68,6 +68,10 @@ function PoaIsPoa(const c: TBytes): Boolean;
   or an output that would pass cap bytes. Stored: the payload as it is. }
 function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
 
+{ A setup header of POA's dictionary by its CRC32 (zlib's, over the whole
+  packet): the key FMOD's FSB5 files give for each sound. }
+function PoaDictSetup(crc: LongWord; out setup: TBytes): Boolean;
+
 implementation
 
 {$I poadict.inc}
@@ -890,6 +894,52 @@ var
 begin
   Result := 0;
   for i := 7 downto 0 do Result := (Result shl 8) or b[p + i];
+end;
+
+{$push}{$R-}{$Q-}
+function Crc32Zlib(const a: array of Byte; first, len: SizeInt): LongWord;
+var i, j: SizeInt; c: LongWord;
+begin
+  c := $FFFFFFFF;
+  for i := first to first + len - 1 do
+  begin
+    c := c xor a[i];
+    for j := 0 to 7 do
+      if c and 1 <> 0 then c := (c shr 1) xor $EDB88320 else c := c shr 1;
+  end;
+  Result := not c;
+end;
+{$pop}
+
+{ The setups are the dictionary's last part, one after another: each runs
+  to the next one's signature. }
+function PoaDictSetup(crc: LongWord; out setup: TBytes): Boolean;
+var i, s, e: SizeInt;
+  function SigAt(p: SizeInt): Boolean;
+  begin
+    Result := (p + 7 <= Length(VORBIS_DICT)) and (VORBIS_DICT[p] = 5) and (VORBIS_DICT[p + 1] = Ord('v')) and
+      (VORBIS_DICT[p + 2] = Ord('o')) and (VORBIS_DICT[p + 3] = Ord('r')) and (VORBIS_DICT[p + 4] = Ord('b')) and
+      (VORBIS_DICT[p + 5] = Ord('i')) and (VORBIS_DICT[p + 6] = Ord('s'));
+  end;
+begin
+  setup := nil;
+  Result := False;
+  s := -1;
+  for i := 0 to Length(VORBIS_DICT) do
+    if (i = Length(VORBIS_DICT)) or SigAt(i) then
+    begin
+      if s >= 0 then
+      begin
+        e := i;
+        if Crc32Zlib(VORBIS_DICT, s, e - s) = crc then
+        begin
+          SetLength(setup, e - s);
+          Move(VORBIS_DICT[s], setup[0], e - s);
+          Exit(True);
+        end;
+      end;
+      s := i;
+    end;
 end;
 
 function PoaIsPoa(const c: TBytes): Boolean;

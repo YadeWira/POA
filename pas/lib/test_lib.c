@@ -172,6 +172,115 @@ static void threads_test(const unsigned char *d, size_t n, const void *want, siz
   printf("threads (%s): 4 at once, 3 rounds, and 40 one after another: %s\n", name, bad ? "FAILED" : "the same bytes");
 }
 
+/* The packets of the first logical stream of an Ogg file (no CRC check,
+   pages in order): enough to take a Vorbis file apart for poa_vorbis_*. */
+static size_t ogg_packets(const unsigned char *d, size_t n, unsigned char **pk, uint32_t **sz) {
+  size_t cnt = 0, cap = 0, pos = 0, len = 0, have = 0;
+  unsigned char *cur = 0;
+  uint32_t serial = 0;
+  int first = 1;
+  *pk = 0; *sz = 0;
+  size_t pkn = 0;
+  while (pos + 27 <= n && memcmp(d + pos, "OggS", 4) == 0) {
+    uint32_t s = d[pos + 14] | d[pos + 15] << 8 | d[pos + 16] << 16 | (uint32_t)d[pos + 17] << 24;
+    int nseg = d[pos + 26];
+    size_t data = pos + 27 + nseg, k = data;
+    if (first) { serial = s; first = 0; }
+    for (int i = 0; i < nseg && s == serial; i++) {
+      int l = d[pos + 27 + i];
+      if (have + l > cap) { cap = (have + l) * 2 + 64; cur = realloc(cur, cap); }
+      memcpy(cur + have, d + k, l); have += l; k += l;
+      if (l < 255) {
+        *pk = realloc(*pk, pkn + have + 1); memcpy(*pk + pkn, cur, have); pkn += have;
+        *sz = realloc(*sz, (cnt + 1) * sizeof **sz); (*sz)[cnt++] = (uint32_t)have;
+        have = 0;
+      }
+    }
+    for (int i = 0; i < nseg; i++) len += d[pos + 27 + i];
+    pos = data + len;
+    len = 0;
+  }
+  free(cur);
+  return cnt;
+}
+
+static uint32_t crc32z(const unsigned char *p, size_t n) {
+  uint32_t c = 0xFFFFFFFFu;
+  for (size_t i = 0; i < n; i++) {
+    c ^= p[i];
+    for (int j = 0; j < 8; j++) c = c & 1 ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+  }
+  return ~c;
+}
+
+/* poa_vorbis_*: a Vorbis file's audio packets, without its pages and
+   headers, with the setup given and by its CRC32; then back */
+static void vorbis_packets(const char *name) {
+  size_t n;
+  unsigned char *d = slurp(name, &n), *pk = 0;
+  uint32_t *sz = 0;
+  if (!d) { check(0, "read", name); return; }
+  size_t cnt = ogg_packets(d, n, &pk, &sz);
+  check(cnt > 3 && pk[0] == 1 && sz[0] == 30, "a Vorbis file for poa_vorbis_*", name);
+  if (cnt <= 3) { free(d); free(pk); free(sz); return; }
+  int ch = pk[11], b0 = 1 << (pk[28] & 15), b1 = 1 << (pk[28] >> 4);
+  uint32_t rate = pk[12] | pk[13] << 8 | pk[14] << 16 | (uint32_t)pk[15] << 24;
+  const unsigned char *setup = pk + sz[0] + sz[1], *audio = setup + sz[2];
+  size_t total = 0;
+  for (size_t i = 3; i < cnt; i++) total += sz[i];
+  for (int bycrc = 0; bycrc < 2; bycrc++) {
+    void *c = 0, *bp = 0;
+    size_t cn = 0, bn = 0, bc = 0;
+    uint32_t *bs = 0;
+    int r = poa_vorbis_compress(ch, rate, crc32z(setup, sz[2]), bycrc ? 0 : setup, bycrc ? 0 : sz[2], b0, b1,
+                                audio, sz + 3, cnt - 3, &c, &cn, 1);
+    if (bycrc && r == POA_E_NOT_TAKEN) { printf("poa_vorbis: %s's setup is not in the dictionary\n", name); continue; }
+    check(r == POA_OK && cn < total, bycrc ? "poa_vorbis_compress, setup by CRC32" : "poa_vorbis_compress", name);
+    if (r != POA_OK) continue;
+    r = poa_vorbis_decompress(c, cn, &bp, &bn, &bs, &bc, 0, 1);
+    check(r == POA_OK && bc == cnt - 3 && bn == total && memcmp(bp, audio, total) == 0
+          && memcmp(bs, sz + 3, bc * sizeof *bs) == 0, "poa_vorbis_decompress: the same packets", name);
+    poa_free(bp); poa_free(bs); bp = 0; bs = 0;
+    r = poa_vorbis_decompress(c, cn, &bp, &bn, &bs, &bc, total - 1, 1);
+    check(r == POA_E_MEMORY, "poa_vorbis_decompress, max_size below the packets: POA_E_MEMORY", name);
+    poa_free(bp); poa_free(bs); bp = 0; bs = 0;
+    /* a plain .poa of an Ogg file is not one of these */
+    void *q = 0; size_t qn = 0;
+    if (poa_compress(d, n, &q, &qn, 1) == POA_OK) {
+      r = poa_vorbis_decompress(q, qn, &bp, &bn, &bs, &bc, 0, 1);
+      check(r == POA_E_DATA, "poa_vorbis_decompress of another .poa: POA_E_DATA", name);
+      poa_free(bp); poa_free(bs); bp = 0; bs = 0;
+    }
+    poa_free(q);
+    int refused = 0;
+    for (int k = 0; k < 200; k++) {                /* damaged: refused or other packets, no crash */
+      unsigned char *e = malloc(cn);
+      memcpy(e, c, cn);
+      e[(k * 7919u + 13) % cn] ^= (unsigned char)(1 + k % 255);
+      r = poa_vorbis_decompress(e, cn, &bp, &bn, &bs, &bc, 0, 1);
+      refused += r != POA_OK;
+      poa_free(bp); poa_free(bs); bp = 0; bs = 0;
+      free(e);
+    }
+    printf("poa_vorbis%s: %zu packets, %zu -> %zu bytes, back; %d of 200 damaged refused\n",
+           bycrc ? " (setup by CRC32)" : "", cnt - 3, total, cn, refused);
+    poa_free(c);
+  }
+  {                                                /* bad arguments, an unknown setup */
+    void *c = 0; size_t cn = 0;
+    check(poa_vorbis_compress(0, rate, 0, setup, sz[2], b0, b1, audio, sz + 3, cnt - 3, &c, &cn, 1) == POA_E_ARG,
+          "poa_vorbis_compress, 0 channels: POA_E_ARG", name);
+    check(poa_vorbis_compress(ch, rate, 0, setup, sz[2], b0, b1, audio, sz + 3, cnt - 3, 0, &cn, 1) == POA_E_ARG,
+          "poa_vorbis_compress, null out: POA_E_ARG", name);
+    check(poa_vorbis_compress(ch, rate, 0x12345678u, 0, 0, b0, b1, audio, sz + 3, cnt - 3, &c, &cn, 1) == POA_E_NOT_TAKEN,
+          "poa_vorbis_compress, an unknown setup CRC32: POA_E_NOT_TAKEN", name);
+    check(poa_vorbis_compress(ch, rate, 0, setup, sz[2], 300, b1, audio, sz + 3, cnt - 3, &c, &cn, 1) == POA_E_NOT_TAKEN,
+          "poa_vorbis_compress, a block size not a power of two: POA_E_NOT_TAKEN", name);
+    check(poa_vorbis_decompress(0, 5, 0, 0, 0, 0, 0, 1) == POA_E_ARG, "poa_vorbis_decompress, null: POA_E_ARG", name);
+  }
+  free(d); free(pk); free(sz);
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);   /* every line out at once, even if a check hangs */
   printf("%s\n", poa_version());
@@ -288,6 +397,8 @@ int main(int argc, char **argv) {
          bad, same);
   free(enc.d);
   free(all);
+  for (int a = 1; a < argc; a++)
+    if (strstr(argv[a], "vorbis_click.ogg")) vorbis_packets(argv[a]);
   printf("%d checks, %d failures\n", checks, failures);
   return failures != 0;
 }
