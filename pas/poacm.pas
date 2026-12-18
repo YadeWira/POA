@@ -186,10 +186,15 @@ end;
 function TArith.Code(bit: Integer; p16: Integer): Integer;
 var
   xmid: LongWord;
+  w: QWord;
 begin
   if p16 < 1 then p16 := 1;
   if p16 > 65535 then p16 := 65535;
-  xmid := X1 + LongWord((QWord(X2 - X1) * LongWord(p16)) shr 16);
+  { in a QWord first: LongWord() around a 64-bit expression may make FPC
+    work it out in 32 bits (the family's template, from PEA) }
+  w := QWord(X2 - X1) * QWord(p16);
+  w := w shr 16;
+  xmid := X1 + LongWord(w);
   if Encoding then
     Result := bit
   else if X <= xmid then
