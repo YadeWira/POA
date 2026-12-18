@@ -9,10 +9,21 @@
   Pulse vectors are coded one coefficient at a time: the magnitude as a
   run of "more than m" decisions, then the sign. One input of the mixer is
   the probability the original coder gave that decision (every vector with
-  the same N and K equally likely), worked out from V(N,K). }
+  the same N and K equally likely), worked out from V(N,K); for the other
+  symbols, the pdf the original coder used.
+
+  The contexts of a symbol are hashed once; its successive decisions use
+  neighbouring slots of each table (node or count added to the slot), so a
+  symbol touches one cache line per table. }
 unit poaopmodel;
 
 {$I poa.inc}
+{ POA_FAST: the release build of the model, without range and overflow
+  checks (every table index here is masked to the table's size). The test
+  builds keep them. }
+{$ifdef POA_FAST}
+  {$R-}{$Q-}
+{$endif}
 
 interface
 
@@ -36,8 +47,9 @@ type
     procedure StartFrame(Coder: TOpCoder);
   private
     T: array[0..OM_INPUTS - 1] of TCtxTable;
+    TabMask: SizeInt;
     Ctx: array[0..OM_INPUTS - 1] of LongWord;
-    Slots: array[0..OM_INPUTS - 1] of SizeInt;
+    SlotBase: array[0..OM_INPUTS - 1] of SizeInt;
     Mx: TMixer;
     Ap1, Ap2: TApm;
     Prior: Integer;                  { stretched; 0 = none }
@@ -45,7 +57,12 @@ type
     LastInFrame: array[TOpElem] of LongInt;   { previous symbol of the element in this frame }
     PrevMag: array[0..CELT_NB - 1, 0..15, 0..OP_MAX_N - 1] of Byte;
     PrevN: array[0..CELT_NB - 1, 0..15] of SmallInt;
-    function CodeBit(Bit: Integer; MixSel, ApCtx: Integer): Integer;
+    PrevTheta: array[0..CELT_NB - 1, 0..31] of LongInt;  { last angle, in 1/64 of a quarter turn }
+    Mx2, Mx3: TMixer;
+    Wf: array[0..255, 0..3] of Integer;   { second layer: the three mixers }   { coarse energy symbol of each band this frame (channel 0) }
+    Sel2, Sel3: Integer;             { second and third mixers' weight sets }
+    procedure SetSlots;
+    function CodeBit(Bit, Sub, MixSel, ApCtx: Integer): Integer;
     function SymKey(El: TOpElem; Band, Info: Integer): Integer;
   end;
 
@@ -100,7 +117,15 @@ var
 begin
   inherited Create;
   for i := 0 to OM_INPUTS - 1 do T[i].Init(TabBits);
+  TabMask := (SizeInt(1) shl TabBits) - 1;
   Mx.Init(OM_INPUTS + 2, 64 * 4);
+  Mx2.Init(OM_INPUTS + 2, 4096);
+  Mx3.Init(OM_INPUTS + 2, 4096);
+  for i := 0 to 255 do
+  begin
+    Wf[i, 0] := 65536 * 4 div 10; Wf[i, 1] := 65536 * 3 div 10; Wf[i, 2] := 65536 * 3 div 10; Wf[i, 3] := 0;
+  end;
+  FillChar(PrevTheta, SizeOf(PrevTheta), 0);
   Ap1.Init(1024);
   Ap2.Init(4096);
   FillChar(PrevSym, SizeOf(PrevSym), 0);
@@ -113,6 +138,114 @@ var
   e: TOpElem;
 begin
   for e := Low(TOpElem) to High(TOpElem) do LastInFrame[e] := 0;
+end;
+
+function TOpModel.SymKey(El: TOpElem; Band, Info: Integer): Integer;
+begin
+  Result := (Ord(El) * 32 + (Band + 1)) * 8 + (Info and 7);
+  Result := Result and 4095;
+end;
+
+procedure TOpModel.SetSlots;
+var
+  i: Integer;
+begin
+  for i := 0 to OM_INPUTS - 1 do
+    SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 11)) and not SizeInt(15);
+end;
+
+{ Codes one decision in slot Sub (0..15) after SlotBase of every table;
+  Prior (stretched) is the extra input. Encoding when Ac^.Encoding. }
+function TOpModel.CodeBit(Bit, Sub, MixSel, ApCtx: Integer): Integer;
+var
+  i, pm, p1, p2, p, q, n, err, s1, s2, s3, fs, pr1, pr2, pr3, e1, e2, e3: Integer;
+  st: array[0..OM_INPUTS + 1] of Integer;
+  sp: array[0..OM_INPUTS - 1] of PLongWord;
+  dot, dot2, dot3: Int64;
+  w, w2, w3, wl: PInteger;
+  v: LongWord;
+begin
+  w := @Mx.W[MixSel * Mx.NIn];
+  w2 := @Mx2.W[(Sel2 and 4095) * Mx2.NIn];
+  w3 := @Mx3.W[(Sel3 and 4095) * Mx3.NIn];
+  dot := 0; dot2 := 0; dot3 := 0;
+  for i := 0 to OM_INPUTS - 1 do
+  begin
+    sp[i] := @T[i].S[(SlotBase[i] + Sub) and TabMask];
+    q := StretchTab[(sp[i]^ and $FFFF) shr 4];
+    st[i] := q;
+    dot := dot + Int64(q) * w[i];
+    dot2 := dot2 + Int64(q) * w2[i];
+    dot3 := dot3 + Int64(q) * w3[i];
+  end;
+  st[OM_INPUTS] := Prior;
+  st[OM_INPUTS + 1] := 256;
+  for i := OM_INPUTS to OM_INPUTS + 1 do
+  begin
+    dot := dot + Int64(st[i]) * w[i];
+    dot2 := dot2 + Int64(st[i]) * w2[i];
+    dot3 := dot3 + Int64(st[i]) * w3[i];
+  end;
+  s1 := SarInt64(dot, 16); if s1 > 2047 then s1 := 2047; if s1 < -2047 then s1 := -2047;
+  s2 := SarInt64(dot2, 16); if s2 > 2047 then s2 := 2047; if s2 < -2047 then s2 := -2047;
+  s3 := SarInt64(dot3, 16); if s3 > 2047 then s3 := 2047; if s3 < -2047 then s3 := -2047;
+  pr1 := SquashTab[s1]; pr2 := SquashTab[s2]; pr3 := SquashTab[s3];
+  { second layer }
+  wl := @Wf[MixSel and 255, 0];
+  fs := Integer(SarInt64(Int64(s1) * wl[0] + Int64(s2) * wl[1] + Int64(s3) * wl[2] + Int64(256) * wl[3], 16));
+  if fs > 2047 then fs := 2047;
+  if fs < -2047 then fs := -2047;
+  pm := SquashTab[fs];
+  p1 := Ap1.Refine(pm, ApCtx and 1023);
+  p2 := Ap2.Refine(pm, (ApCtx * 7 + MixSel) and 4095);
+  p := (2 * pm + p1 + p2) shr 2;
+  if p < 1 then p := 1;
+  if p > 4095 then p := 4095;
+  Bit := Ac^.Code(Bit, p shl 4);
+  if Stat then
+    if Bit <> 0 then Cost[StatEl] := Cost[StatEl] - Ln(p / 4096) / Ln(2)
+    else Cost[StatEl] := Cost[StatEl] - Ln(1 - p / 4096) / Ln(2);
+  if Bit <> 0 then
+    for i := 0 to OM_INPUTS - 1 do
+    begin
+      v := sp[i]^;
+      p := v and $FFFF;
+      n := v shr 16;
+      p := p + (((65535 - p) * RateTab[n]) shr 16);
+      if p > 65503 then p := 65503;
+      if n < 127 then Inc(n);
+      sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
+    end
+  else
+    for i := 0 to OM_INPUTS - 1 do
+    begin
+      v := sp[i]^;
+      p := v and $FFFF;
+      n := v shr 16;
+      p := p - ((p * RateTab[n]) shr 16);
+      if p < 32 then p := 32;
+      if n < 127 then Inc(n);
+      sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
+    end;
+  { |st| <= 2047, |err| <= 4095 * 10: the products fit in 32 bits }
+  e1 := ((Bit shl 12) - pr1) * MIX_RATE;
+  e2 := ((Bit shl 12) - pr2) * MIX_RATE;
+  e3 := ((Bit shl 12) - pr3) * MIX_RATE;
+  for i := 0 to OM_INPUTS + 1 do
+  begin
+    q := st[i];
+    w[i] := w[i] + SarLongint(q * e1, 14);
+    w2[i] := w2[i] + SarLongint(q * e2, 14);
+    w3[i] := w3[i] + SarLongint(q * e3, 14);
+  end;
+  err := ((Bit shl 12) - pm) * 2;
+  wl[0] := wl[0] + Integer(SarInt64(Int64(s1) * err, 14));
+  wl[1] := wl[1] + Integer(SarInt64(Int64(s2) * err, 14));
+  wl[2] := wl[2] + Integer(SarInt64(Int64(s3) * err, 14));
+  wl[3] := wl[3] + Integer(SarInt64(Int64(256) * err, 14));
+  Ap1.Update(Bit);
+  Ap2.Update(Bit);
+  Result := Bit;
 end;
 
 { Weight the original coder gave value X. }
@@ -135,47 +268,11 @@ begin
   end;
 end;
 
-function TOpModel.SymKey(El: TOpElem; Band, Info: Integer): Integer;
-begin
-  Result := (Ord(El) * 32 + (Band + 1)) * 8 + (Info and 7);
-  Result := Result and 4095;
-end;
-
-{ Codes one decision. Ctx[] must hold the context hashes; Prior (stretched)
-  is the extra input. Encoding when Ar.Encoding. }
-function TOpModel.CodeBit(Bit: Integer; MixSel, ApCtx: Integer): Integer;
-var
-  i, pm, p1, p2, p: Integer;
-begin
-  for i := 0 to OM_INPUTS - 1 do
-  begin
-    Slots[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 11));
-    Mx.Add(Stretch(T[i].P(Slots[i]) shr 4));
-  end;
-  Mx.Add(Prior);
-  Mx.Add(256);
-  pm := Mx.Mix(MixSel);
-  p1 := Ap1.Refine(pm, ApCtx and 1023);
-  p2 := Ap2.Refine(pm, (ApCtx * 7 + MixSel) and 4095);
-  p := (2 * pm + p1 + p2) shr 2;
-  if p < 1 then p := 1;
-  if p > 4095 then p := 4095;
-  Bit := Ac^.Code(Bit, p shl 4);
-  if Stat then
-    if Bit <> 0 then Cost[StatEl] := Cost[StatEl] - Ln(p / 4096) / Ln(2)
-    else Cost[StatEl] := Cost[StatEl] - Ln(1 - p / 4096) / Ln(2);
-  Mx.Update(Bit);
-  Ap1.Update(Bit);
-  Ap2.Update(Bit);
-  for i := 0 to OM_INPUTS - 1 do T[i].Update(Slots[i], Bit);
-  Result := Bit;
-end;
-
 procedure TOpModel.Sym(Coder: TOpCoder; El: TOpElem; Band, Info: Integer;
   Range: LongWord; var V: LongInt);
 var
-  enc: Boolean;
-  key, nb, i, bit, node, prev, last, u, th, lo, x: LongInt;
+  enc, small: Boolean;
+  key, nb, i, bit, node, prev, last, u, th, lo, x, j: LongInt;
   w0, w1: Int64;
   base, bnd: LongWord;
 begin
@@ -187,28 +284,31 @@ begin
   last := LastInFrame[El];
   base := LongWord(Ord(El)) * 65599 + LongWord(Coder.LM) * 7 + LongWord(Coder.Chans);
   Prior := 0;
+  Sel2 := 3000 + (Ord(El) * 32 + (Band + 1)) mod 1000;
+  Sel3 := 4100 + Ord(El) * 4 + Coder.LM;
   if El = oeCoarse then
   begin
-    { zigzag, then "more than th" up to 15, then 8 raw-ish bits }
+    { zigzag, then "more than t" up to 15, then 8 bits }
     if enc then
     begin
       if V >= 0 then u := 2 * V else u := -2 * V - 1;
       if u > 15 + 255 then raise EOpus.Create('coarse energy out of range');
     end
     else u := 0;
+    Ctx[0] := Hash3(base, bnd + 64 * LongWord(Info), 0);
+    Ctx[1] := Hash3(base + 1, 0, LongWord(prev + 1000));
+    Ctx[2] := Hash3(base + 2, 0, LongWord(last + 1000));
+    Ctx[3] := Hash3(base + 3, bnd * 64, LongWord(Info));
+    Ctx[4] := Hash3(base + 4, 0, LongWord(prev + 1000) * 64 + LongWord(last + 1000));
+    Ctx[5] := Hash3(base + 5, bnd * 64, LongWord(Info) + LongWord(prev + 1000) * 4);
+    Ctx[6] := Hash3(base + 6, 0, LongWord(Coder.Storage div 16));
+    Ctx[7] := Hash3(base + 7, 0, 0);
+    SetSlots;
     th := 0;
     while th < 15 do
     begin
-      Ctx[0] := Hash3(base, bnd + 64 * LongWord(Info), th);
-      Ctx[1] := Hash3(base + 1, th, LongWord(prev + 1000));
-      Ctx[2] := Hash3(base + 2, th, LongWord(last + 1000));
-      Ctx[3] := Hash3(base + 3, bnd * 64 + th, LongWord(Info));
-      Ctx[4] := Hash3(base + 4, th, LongWord(prev + 1000) * 64 + LongWord(last + 1000));
-      Ctx[5] := Hash3(base + 5, bnd * 64 + th, LongWord(Info));
-      Ctx[6] := Hash3(base + 6, th, LongWord(Coder.Storage div 16));
-      Ctx[7] := Hash3(base + 7, th, 0);
       if enc then bit := Ord(u > th) else bit := 0;
-      bit := CodeBit(bit, th * 4 + IMinI(3, Abs(last)), th * 32 + bnd);
+      bit := CodeBit(bit, th, th * 4 + IMinI(3, Abs(last)), th * 32 + LongInt(bnd));
       if bit = 0 then Break;
       Inc(th);
     end;
@@ -218,10 +318,10 @@ begin
       node := 1;
       for i := 7 downto 0 do
       begin
-        Ctx[0] := Hash3(base + 9, node, 0);
-        for nb := 1 to OM_INPUTS - 1 do Ctx[nb] := Hash3(base + 9 + nb, node, nb);
+        for j := 0 to OM_INPUTS - 1 do Ctx[j] := Hash3(base + 9 + LongWord(j), LongWord(node), LongWord(j));
+        SetSlots;
         if enc then bit := ((u - 15) shr i) and 1 else bit := 0;
-        bit := CodeBit(bit, 63 * 4, 1000 + i);
+        bit := CodeBit(bit, 0, 63 * 4, 1000 + i);
         node := node * 2 + bit;
       end;
       if not enc then u := 15 + (node - 256);
@@ -236,9 +336,28 @@ begin
     if Range < 2 then raise EOpus.Create('symbol range');
     nb := 0;
     while (LongWord(1) shl nb) < Range do Inc(nb);
+    small := nb <= 4;
     node := 1;
     for i := nb - 1 downto 0 do
     begin
+      if (small and (i = nb - 1)) or not small then
+      begin
+        { small alphabets: one hash per symbol, the node picks the slot;
+          larger ones: hashed again at every node }
+        if small then x := 0 else x := node;
+        Ctx[0] := Hash3(base, bnd + 64 * LongWord(Info), LongWord(x));
+        Ctx[1] := Hash3(base + 1, LongWord(x), LongWord(prev));
+        Ctx[2] := Hash3(base + 2, LongWord(x), LongWord(last));
+        Ctx[3] := Hash3(base + 3, bnd * 4096 + LongWord(x), LongWord(prev));
+        Ctx[4] := Hash3(base + 4, LongWord(x), LongWord(Info) * 4096 + Range);
+        Ctx[5] := Hash3(base + 5, bnd * 4096 + LongWord(x), LongWord(Info) * 1024 + LongWord(last and 1023));
+        Ctx[6] := Hash3(base + 6, LongWord(x), LongWord(Coder.Storage div 16));
+        if El = oeTheta then
+          Ctx[7] := Hash3(base + 7, LongWord(x) * 64 + LongWord(PrevTheta[Band mod CELT_NB, Info and 31]), Range * 64 + bnd)
+        else
+          Ctx[7] := Hash3(base + 7, LongWord(x), Range);
+        SetSlots;
+      end;
       { prior: the original pdf over the values under this node }
       Prior := 0;
       if (Coder.PdfKind <> pkUniform) or (Range and (Range - 1) <> 0) then
@@ -255,28 +374,23 @@ begin
           Prior := Stretch(IMaxI(1, IMinI(4095, Integer((Int64(w1) * 4096) div (w0 + w1)))));
         if w1 = 0 then Prior := -2047;
       end;
-      Ctx[0] := Hash3(base, bnd + 64 * LongWord(Info), node);
-      Ctx[1] := Hash3(base + 1, node, LongWord(prev));
-      Ctx[2] := Hash3(base + 2, node, LongWord(last));
-      Ctx[3] := Hash3(base + 3, bnd * 4096 + node, LongWord(prev));
-      Ctx[4] := Hash3(base + 4, node, LongWord(Info) * 4096 + Range);
-      Ctx[5] := Hash3(base + 5, bnd * 4096 + node, LongWord(Info) * 1024 + LongWord(last and 1023));
-      Ctx[6] := Hash3(base + 6, node, LongWord(Coder.Storage div 16));
-      Ctx[7] := Hash3(base + 7, node, Range);
       if enc then bit := (V shr i) and 1 else bit := 0;
-      bit := CodeBit(bit, 128 + (Ord(El) and 31) * 4 + IMinI(3, nb - 1 - i), Ord(El) * 32 + (node and 31));
+      if small then x := node else x := 0;
+      bit := CodeBit(bit, x, 128 + (Ord(El) and 31) * 4 + IMinI(3, nb - 1 - i), Ord(El) * 32 + (node and 31));
       node := node * 2 + bit;
     end;
     if not enc then V := node - (1 shl nb);
   end;
   PrevSym[key] := V;
   LastInFrame[El] := V;
+  if (El = oeTheta) and (Band >= 0) and (Range > 1) then
+    PrevTheta[Band mod CELT_NB, Info and 31] := (V * 64) div LongInt(Range - 1);
 end;
 
 procedure TOpModel.Pulses(Coder: TOpCoder; Band, Depth, N, K: Integer; var Y: array of LongInt);
 var
   enc: Boolean;
-  j, r, nn, m, mag, bit, a1, a2, a3, pm, dslot, dens, jb: LongInt;
+  j, r, nn, m, mag, bit, a1, a2, a3, pm, dslot, dens, jb, pr: LongInt;
   sge, w: QWord;
   base: LongWord;
   usePrev: Boolean;
@@ -304,22 +418,27 @@ begin
       if enc then mag := Abs(Y[j]) else mag := 0;
       if usePrev then pm := PrevMag[Band, dslot, j] else pm := 7;
       jb := (j * 16) div N;
+      Ctx[0] := Hash3(base, LongWord(IMinI(r, 31)) * 64 + LongWord(IMinI(nn, 63)), 0);
+      Ctx[1] := Hash3(base + 1, LongWord(Band) * 256 + LongWord(jb) * 16 + LongWord(dens), 0);
+      Ctx[2] := Hash3(base + 2, LongWord(IMinI(a1, 7)) * 64 + LongWord(IMinI(a2, 7)) * 8, LongWord(IMinI(r, 15)));
+      Ctx[3] := Hash3(base + 3, LongWord(pm) * 64 + LongWord(IMinI(a1, 7)) * 8, LongWord(dens));
+      Ctx[4] := Hash3(base + 4, LongWord(IMinI(a1, 3)) * 256 + LongWord(IMinI(a2, 3)) * 64 + LongWord(IMinI(a3, 3)) * 16,
+        LongWord(IMinI(r, 15)) * 64 + LongWord(IMinI(nn, 63)));
+      Ctx[5] := Hash3(base + 5, LongWord(Band) * 64 + LongWord(j and 63), LongWord(pm));
+      Ctx[6] := Hash3(base + 6, LongWord(N) * 256 + LongWord(IMinI(K, 255)), LongWord(IMinI(j, 255)));
+      Ctx[7] := Hash3(base + 7, LongWord(Depth) * 64 + LongWord(Band), LongWord(dens));
+      SetSlots;
+      Sel2 := (Band * 16 + IMinI(dens, 15)) * 8 + IMinI(a1, 7);
+      Sel3 := (IMinI(r, 31) * 64 + IMinI(nn, 63)) * 2 + Ord(pm < 7);
       sge := VTab[nn, r];
       m := 0;
       while m < r do
       begin
         if m = 0 then w := VTab[nn - 1, r] else w := 2 * VTab[nn - 1, r - m];
-        Prior := Stretch(Ratio12(sge - w, sge));
-        Ctx[0] := Hash3(base, LongWord(IMinI(r, 31)) * 64 + LongWord(IMinI(nn, 63)), m);
-        Ctx[1] := Hash3(base + 1, LongWord(Band) * 256 + LongWord(jb) * 16 + LongWord(dens), m);
-        Ctx[2] := Hash3(base + 2, LongWord(IMinI(a1, 7)) * 64 + LongWord(IMinI(a2, 7)) * 8 + LongWord(IMinI(m, 7)), LongWord(IMinI(r, 15)));
-        Ctx[3] := Hash3(base + 3, LongWord(pm) * 64 + LongWord(IMinI(m, 7)) * 8 + LongWord(IMinI(a1, 7)), LongWord(dens));
-        Ctx[4] := Hash3(base + 4, LongWord(IMinI(a1, 3)) * 256 + LongWord(IMinI(a2, 3)) * 64 + LongWord(IMinI(a3, 3)) * 16 + LongWord(IMinI(m, 15)), LongWord(IMinI(r, 15)) * 64 + LongWord(IMinI(nn, 63)));
-        Ctx[5] := Hash3(base + 5, LongWord(Band) * 64 + LongWord(j and 63), LongWord(IMinI(m, 7)) * 16 + LongWord(pm));
-        Ctx[6] := Hash3(base + 6, LongWord(N) * 256 + LongWord(IMinI(K, 255)), LongWord(m) * 256 + LongWord(IMinI(j, 255)));
-        Ctx[7] := Hash3(base + 7, LongWord(Depth) * 64 + LongWord(Band), LongWord(IMinI(m, 7)) * 16 + LongWord(dens));
+        pr := Ratio12(sge - w, sge);
+        Prior := StretchTab[pr];
         if enc then bit := Ord(mag > m) else bit := 0;
-        bit := CodeBit(bit, IMinI(m, 3) * 64 + IMinI(15, Ratio12(sge - w, sge) shr 8) * 4 + IMinI(a1, 3),
+        bit := CodeBit(bit, IMinI(m, 15), IMinI(m, 3) * 64 + IMinI(15, pr shr 8) * 4 + IMinI(a1, 3),
           IMinI(m, 7) * 128 + IMinI(r, 15) * 8 + IMinI(pm, 7));
         if bit = 0 then Break;
         sge := sge - w;
@@ -339,12 +458,15 @@ begin
       Ctx[5] := Hash3(base + 25, 0, 1);
       Ctx[6] := Hash3(base + 26, 0, 2);
       Ctx[7] := Hash3(base + 27, 0, 3);
+      SetSlots;
+      Sel2 := 4000 + IMinI(mag, 7);
+      Sel3 := 4000 + IMinI(j, 63);
       if enc then bit := Ord(Y[j] < 0) else bit := 0;
-      bit := CodeBit(bit, 255, 4000 + IMinI(mag, 7));
+      bit := CodeBit(bit, 0, 255, 4000 + IMinI(mag, 7));
       if bit <> 0 then Y[j] := -mag else Y[j] := mag;
+      StatEl := oePulses;
     end
     else Y[j] := 0;
-    StatEl := oePulses;
     r := r - mag;
     a3 := a2; a2 := a1; a1 := mag;
   end;
