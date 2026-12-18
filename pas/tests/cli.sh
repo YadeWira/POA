@@ -50,8 +50,13 @@ cp a.ogg s.ogg
 expect 1 "a -f s.ogg -o s.ogg: the output is the input" "$POA" a -f s.ogg -o s.ogg
 grep -q "s.ogg: is the input itself" err.txt && cmp -s a.ogg s.ogg && ok "refused, s.ogg untouched" || fail "s.ogg replaced"
 "$POA" a -q s.ogg -o s.poa; cp s.poa s.poa.ref; ln -sf s.poa sl.ogg
-expect 1 "x -f s.poa -o sl.ogg, a link to the input" "$POA" x -f s.poa -o sl.ogg
-grep -q "is the input itself (a link to it)" err.txt && cmp -s s.poa s.poa.ref && ok "refused, s.poa untouched" || fail "s.poa replaced"
+# (Git Bash on Windows makes a copy, not a link: nothing to check there)
+if [ -L sl.ogg ]; then
+  expect 1 "x -f s.poa -o sl.ogg, a link to the input" "$POA" x -f s.poa -o sl.ogg
+  grep -q "is the input itself (a link to it)" err.txt && cmp -s s.poa s.poa.ref && ok "refused, s.poa untouched" || fail "s.poa replaced"
+else
+  echo "  x -f s.poa -o sl.ogg, a link to the input: skipped (no symbolic links here)"
+fi
 expect 2 "--threads 4 (a space): usage error" "$POA" a --threads 4 a.ogg
 grep -q 'write --threads=4' err.txt && ok "it says to write --threads=4" || fail "--threads message"
 expect 0 "--version"               "$POA" --version
