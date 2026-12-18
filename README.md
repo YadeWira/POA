@@ -37,7 +37,7 @@ comes back byte for byte, and nothing is written unless it verified.
 | **POA** | Ogg (Vorbis, Opus, FLAC, Speex, Theora) | (new) |
 | [PDA](https://github.com/YadeWira/PDA) | documents (PDF, Office, OpenDocument, EPUB, CHM, ...) | (new) |
 | [PZA](https://github.com/YadeWira/PZA) | deflate streams: zip, gzip, zlib | packZIP |
-| [PEA](https://github.com/YadeWira/PEA) | UPX-packed executables (PE, ELF, Mach-O) | (new) |
+| [PEA](https://github.com/YadeWira/PEA) | executables (PE, ELF, Mach-O), UPX-packed or not | (new) |
 
 | Cousin | What it does | Why a cousin |
 |---|---|---|
@@ -69,7 +69,8 @@ file ([details][wHandles]).
 ## Install
 
 From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34
-or later), macOS (Apple silicon) or Windows (x64, x86); a `.poa` made on
+or later), macOS (Apple silicon) or Windows (x64 on 7 and later, x86 on
+XP and later, checked in VMs); a `.poa` made on
 one opens on any other ([installing][wInstall], [platforms][wPlat], [the
 manual](doc/CLI.md)).
 
