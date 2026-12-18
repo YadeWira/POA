@@ -70,11 +70,11 @@ type
     T: array of Word;
     Idx: SizeInt;
     procedure Init(n: Integer);
-    function Refine(pr12, ctx: Integer): Integer;
-    procedure Update(bit: Integer);
+    function Refine(pr12, ctx: Integer): Integer; inline;
+    procedure Update(bit: Integer); inline;
   end;
 
-function Stretch(p12: Integer): Integer;     { ln(p/(1-p)), scaled by 256, p in 12 bits }
+function Stretch(p12: Integer): Integer; inline;     { ln(p/(1-p)), scaled by 256, p in 12 bits }
 function Squash(d: Integer): Integer;        { inverse; returns 12 bits }
 function Hash3(a, b, c: LongWord): LongWord;
 

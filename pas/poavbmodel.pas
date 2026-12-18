@@ -37,7 +37,7 @@ interface
 uses SysUtils, poacm, poavorbis;
 
 const
-  VM_INPUTS = 16;
+  VM_INPUTS = 12;
   VM_TAB_BITS = 20;             { the most; smaller inputs get smaller tables (TableBits) }
   VM_HIST_BITS = 18;
 
@@ -348,14 +348,10 @@ begin
     Ctx[5] := Hash3(base, MagQ(pe) or (LongWord(pp) shl 8), 6);
     Ctx[6] := Hash3(base, MagQ(pe) or (LongWord(lvl shr 3) shl 8), 7);
     Ctx[7] := Hash3(base, LongWord(part) or (LongWord(pp) shl 16), 8);
-    Ctx[8] := Hash3(base, LongWord(lvl shr 2) or (LongWord(pc1) shl 8), 9);
-    Ctx[9] := Hash3(base, LongWord(ocl) or (LongWord(pc1) shl 8) or (MagQ(pe) shl 16), 10);
-    Ctx[10] := Hash3(base, LongWord(k) or (e shl 4), l1 + 11);
-    Ctx[11] := Hash3(base, LongWord(k) or (e shl 4), prev + 12);
-    Ctx[12] := Hash3(base, LongWord(pp) or (LongWord(pc1) shl 8) or (LongWord(ocl) shl 16), 13);
-    Ctx[13] := Hash3(base, LongWord(lvl shr 4) or (LongWord(pp) shl 8) or (LongWord(pc1) shl 16), 14);
-    Ctx[14] := Hash3(base, MagQ(pe) or (LongWord(pc1) shl 8), 15);
-    Ctx[15] := Hash3(base, 0, 16);
+    Ctx[8] := Hash3(base, LongWord(k) or (e shl 4), prev + 12);
+    Ctx[9] := Hash3(base, LongWord(lvl shr 4) or (LongWord(pp) shl 8) or (LongWord(pc1) shl 16), 14);
+    Ctx[10] := Hash3(base, MagQ(pe) or (LongWord(pc1) shl 8), 15);
+    Ctx[11] := Hash3(base, 0, 16);
     SetSlots;
     if ac.Encoding then q := (rest div LongWord(pw)) mod LongWord(ncls) else q := 0;
     { the class, high bit first, skipping what the codebook rules out }
@@ -470,6 +466,7 @@ var
   base, e, pw: LongWord;
   bf: Integer;
   wz, wnz, wup, wdn, wthis, wfar: QWord;
+  pz, pzP: Integer;
 
   function AccAt(i: Integer): Integer; inline;
   begin
@@ -540,36 +537,28 @@ begin
     e1 := AccAt(j + s);
     pv := PrevAt(j);
     pvn := Abs(PrevAt(j - s)) + Abs(PrevAt(j + s));
-    i := PriorOf(wnz, wz) + 2048;
+    pz := PriorOf(wnz, wz);
+    pzP := PriorP;
     base := Hash3(LongWord(ev.Book) or (LongWord(ci) shl 16) or (LongWord(ev.Pass and 7) shl 20), 77, 13);
-    Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), 1);
-    Ctx[1] := Hash3(base, e or (LongWord(k) shl 24), l1 + 2);
     Ctx[2] := Hash3(base, e or (LongWord(k) shl 24), prev * 3 + 3);
     Ctx[3] := Hash3(base, LongWord(bin shr 1) or (LongWord(Ord(e = 0)) shl 20), 4);
     Ctx[4] := Hash3(base, SQ(a1) or (SQ(a2) shl 6) or (SQ(AccAt(j - 3 * s)) shl 12), 5);
     Ctx[5] := Hash3(base, SQ(e0) or (SQ(e1) shl 6), 6);
     Ctx[6] := Hash3(base, SQ(pv) or (MagQ(pvn) shl 6), 7);
     Ctx[7] := Hash3(base, SQ(ap) or (SQ(a1) shl 6), 8);
-    Ctx[8] := Hash3(base, LongWord(flv shr 2) or (MagQ(Abs(a1)) shl 8), 9);
-    Ctx[9] := Hash3(base, LongWord(flv shr 2) or (MagQ(Abs(pv)) shl 8) or (SQ(prevd) shl 14), 10);
-    Ctx[10] := Hash3(base, MagQ(Abs(a1) + Abs(a2)) or (MagQ(Abs(pv)) shl 6) or (MagQ(Abs(e0)) shl 12) or
-      (LongWord(k) shl 18), 11);
-    Ctx[11] := Hash3(base, LongWord(i shr 7) or (SQ(a1) shl 6) or (SQ(ap) shl 12), 12);
-    Ctx[11] := Hash3(base, LongWord(bin shr 3), SQ(pv) + 64 * SQ(a1) + 99);
-    Ctx[12] := Hash3(base, SQ(a1) or (SQ(ap) shl 6) or (SQ(pv) shl 12), 13);
-    Ctx[13] := Hash3(base, LongWord(nzc) or (LongWord(k) shl 4) or (SQ(pv) shl 8), 14);
+    Ctx[8] := Hash3(base, LongWord(bin shr 3), SQ(pv) + 64 * SQ(a1) + 99);
+    Ctx[9] := Hash3(base, LongWord(nzc) or (LongWord(k) shl 4) or (SQ(pv) shl 8), 14);
     if (j < Length(PrevAcc2[bf, ev.Ch])) then x := PrevAcc2[bf, ev.Ch][j] else x := 0;
-    Ctx[14] := Hash3(base, SQ(x) or (SQ(pv) shl 6) or (SQ(a1) shl 12), 15);
-    Ctx[15] := Hash3(base, MagQ(Abs(a1) + Abs(a2) + Abs(AccAt(j - 3 * s)) + Abs(ap)) or
+    Ctx[10] := Hash3(base, SQ(x) or (SQ(pv) shl 6) or (SQ(a1) shl 12), 15);
+    Ctx[11] := Hash3(base, MagQ(Abs(a1) + Abs(a2) + Abs(AccAt(j - 3 * s)) + Abs(ap)) or
       (LongWord(flv shr 3) shl 6) or (MagQ(pvn) shl 11), 16);
     Ctx[1] := Hash3(base, LongWord(bin shr 2), SQ(e0) + 64 * SQ(ap) + 98);
-    Ctx[9] := Hash3(base, LongWord(flv) or (LongWord(bin shr 4) shl 8), 96);
     Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), LongWord(bin shr 5) + 1);
     SetSlots;
     mg := MagQ(Abs(a1) + Abs(ap) + Abs(pv));
     if mg > 15 then mg := 15;
     x := MagQ(Abs(e0) + Abs(pv)); if x > 31 then x := 31;
-    Sel3 := ((PriorOf(wnz, wz) + 2048) shr 7) * 32 + x;
+    Sel3 := ((pz + 2048) shr 7) * 32 + x;
     if ac.Encoding then
     begin
       x := rest mod lv;
@@ -585,7 +574,8 @@ begin
     else
     begin
       bit := Ord(d <> z);
-      PriorSt := PriorOf(wnz, wz);
+      PriorSt := pz;
+      PriorP := pzP;
       Sel2 := (ev.Book and 15) * 64 + (bin shr 4) and 63;
       bit := CodeBit(ac, bit, 0, sel);
     end;
@@ -931,20 +921,28 @@ begin
     end;
   end;
   { tables }
-  for i := 0 to VM_INPUTS - 1 do
-  begin
-    v := sp[i]^;
-    p := v and $FFFF;
-    n := v shr 16;
-    if Result <> 0 then
-      p := p + (((65535 - p) * RateTab[n]) shr 16)
-    else
+  if Result <> 0 then
+    for i := 0 to VM_INPUTS - 1 do
+    begin
+      v := sp[i]^;
+      p := v and $FFFF;
+      n := v shr 16;
+      p := p + (((65535 - p) * RateTab[n]) shr 16);
+      if p > 65503 then p := 65503;
+      if n < VbLimit then Inc(n);
+      sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
+    end
+  else
+    for i := 0 to VM_INPUTS - 1 do
+    begin
+      v := sp[i]^;
+      p := v and $FFFF;
+      n := v shr 16;
       p := p - ((p * RateTab[n]) shr 16);
-    if p < 32 then p := 32;
-    if p > 65503 then p := 65503;
-    if n < VbLimit then Inc(n);
-    sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
-  end;
+      if p < 32 then p := 32;
+      if n < VbLimit then Inc(n);
+      sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
+    end;
   { mixers: |st| <= 2047 and |err| <= 4095 * rate, so for rates up to 16
     the product fits in 32 bits, and the three weight sets go in one pass }
   e1 := ((Result shl 12) - p1) * VbMixRate;
@@ -1050,10 +1048,7 @@ begin
     vtResClass, vtResVec:
       fctx := LongWord(ResidueLevel(ev) shr 2) or (LongWord(ev.Pass) shl 8) or $20000;
   end;
-  Ctx[8] := Hash3(base, fctx, 900);
-  Ctx[9] := Hash3(base, fctx xor (prev shl 18), 1000 + l1);
-  Ctx[10] := Hash3(base, l1, 1100);
-  Ctx[11] := Hash3(base, fctx, 1200);
+  Ctx[8] := Hash3(base, fctx, 1200);
   if (ev.Tag = vtFloorY) and (fctx <> 0) then
   begin
     { what the last packet (each block size) and the other channel had here }
@@ -1066,17 +1061,15 @@ begin
       fc := FoldOf(ev.Ch, ev.Pos, Fl[ev.Ch - 1].Fin[ev.Pos]) + 1;
     end
     else fc := 0;
-    Ctx[12] := Hash3(base, LongWord(fp), 1300);
-    Ctx[13] := Hash3(base, LongWord(fc) or (LongWord(fp) shl 11), 1400);
-    Ctx[14] := Hash3(base, LongWord(fo) or (LongWord(fp) shl 11), 1500);
-    Ctx[15] := Hash3(base, LongWord(fp) or (LongWord(fc) shl 11), l1 + 1600);
+    Ctx[9] := Hash3(base, LongWord(fc) or (LongWord(fp) shl 11), 1400);
+    Ctx[10] := Hash3(base, LongWord(fo) or (LongWord(fp) shl 11), 1500);
+    Ctx[11] := Hash3(base, LongWord(fp) or (LongWord(fc) shl 11), l1 + 1600);
   end
   else
   begin
-    Ctx[12] := Hash3(base, fctx, prev + 1300);
-    Ctx[13] := Hash3(base, l1 or (other shl 16), 1400);
-    Ctx[14] := Hash3(base, LongWord(ev.Pos), fctx + 1500);
-    Ctx[15] := Hash3(base, 0, 1600);
+    Ctx[9] := Hash3(base, l1 or (other shl 16), 1400);
+    Ctx[10] := Hash3(base, LongWord(ev.Pos), fctx + 1500);
+    Ctx[11] := Hash3(base, 0, 1600);
   end;
   sel := Ord(ev.Tag) * 16;
   SetSlots;
