@@ -28,6 +28,22 @@ step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
 step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
+echo "== a name in UTF-8, in what the command writes to a file"
+# --json and list, to a file, carry the name as UTF-8 on every system
+# (on Windows the console's code page would turn it into "?": poaconsole)
+U="$OUT/u8"; rm -rf "$U"; mkdir -p "$U"
+name='señal 動画.ogg'
+cp tests/ogg/vorbis_click.ogg "$U/$name"
+"$OUT/poa$EXE" a -q --json --output-dir="$U" "$U/$name" > "$U/a.json" || { echo "FAIL: a on a UTF-8 name"; exit 1; }
+"$OUT/poa$EXE" list "$U/$name.poa" > "$U/list.txt" || { echo "FAIL: list on a UTF-8 name"; exit 1; }
+"$OUT/poa$EXE" info "$U/$name" > "$U/info.txt" || { echo "FAIL: info on a UTF-8 name"; exit 1; }
+for f in a.json list.txt info.txt; do
+  LC_ALL=C grep -q "$(printf 'se\303\261al \345\213\225\347\224\273')" "$U/$f" \
+    || { echo "FAIL: $f does not carry the name in UTF-8"; cat "$U/$f"; exit 1; }
+done
+"$OUT/poa$EXE" x -q -f -o "$U/back.ogg" "$U/$name.poa" && cmp -s tests/ogg/vorbis_click.ogg "$U/back.ogg" \
+  || { echo "FAIL: the UTF-8 name does not come back"; exit 1; }
+echo "a.json, list and info: the name in UTF-8"
 echo "== libpoa"
 # a C compiler given by its full path (MSYS2's MinGW-w64 gcc on Windows)
 # needs its own folder on PATH for its DLLs and its cc1/as; without it, it

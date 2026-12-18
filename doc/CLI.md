@@ -95,3 +95,15 @@ All warnings and errors go to stderr.
   input through a link (the same device and inode). A temporary left by `kill -9` or a
   power cut is named by the next run that writes there, and deleted only
   with `--clean-temps`.
+
+## Names on Windows
+
+- **The arguments are read in UTF-16 and kept in UTF-8**, so a name such
+  as `canción.ogg` opens the right file. cmd passes a pattern such as
+  `*.ogg` as it is: POA expands it to every file that matches, in order of
+  name, folders left out; a pattern that matches nothing fails as such.
+- **What `poa` prints is UTF-8, and every character shows on a Windows
+  console.** To a console it writes UTF-16 (`WriteConsoleW`), without
+  changing the console's code page; to a file or a pipe, UTF-8, so
+  `--json` reads the same on every system. Standard output and error are
+  decided apart. (PJA's `pjaconsole`, from PAIA; `pas/poaconsole.pas`.)
