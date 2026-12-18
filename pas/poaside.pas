@@ -36,6 +36,10 @@ type
     NB: SizeInt;                    { bytes of this packet so far }
     MatchT: TCtxTable;
     UseMatch: Boolean;
+    { decoding: the most bytes one CodeBytes may give (the output's room);
+      a larger count read from a damaged stream is refused before it is
+      allocated }
+    MaxBytes: QWord;
     constructor Create(tabBits: Integer = 20);
     procedure SetDict(p: PByte; n: SizeInt);
     function CodeFlag(var ac: TArith; bit, ctx: Integer): Integer;
@@ -61,6 +65,7 @@ var
   i: Integer;
 begin
   inherited Create;
+  MaxBytes := High(QWord);
   Num.Init(16);
   Flag.Init(12);
   if tabBits > 20 then tabBits := 20;
@@ -250,6 +255,7 @@ var
 begin
   if not ac.Encoding then
   begin
+    if (n < 0) or (QWord(n) > MaxBytes) then raise EPoaFormat.Create('damaged stream (length)');
     d := nil;
     SetLength(d, n);
   end;

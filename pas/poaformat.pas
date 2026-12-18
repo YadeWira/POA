@@ -811,6 +811,7 @@ begin
   try
     cd.OutCap := cap;
     cd.Budget := cap;
+    cd.Side.MaxBytes := cap;
     cd.Ac.InitDecode(c, POA_HEADER);
     cd.CodeStreams;
     CodePages(cd, nil, sc, ps, Result, outLen);
