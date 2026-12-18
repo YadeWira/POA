@@ -20,6 +20,14 @@ balrogg (https://github.com/iczelia/balrogg, GPL-3.0) was studied as a
 reference for what lossless Vorbis/Opus recompression can achieve. No code
 from it is used, copied or translated in POA.
 
+The Opus range coder, the CELT bit allocation and the CELT band splitting
+in pas/poaopus.pas follow libopus 1.5.2 (https://opus-codec.org, celt/),
+and pas/poaceltab.inc holds its CELT tables (made by tools/gen_celttab.py).
+libopus is Copyright (c) 2001-2023 Xiph.Org Foundation, Skype Limited,
+Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon, distributed under
+the BSD license in doc/opus-COPYING.
+
 The Vorbis header dictionary (pas/poadict.inc, made by scripts/mkdict.py)
 holds setup headers written by libvorbis 1.3.7 (through ffmpeg), which is
 distributed under this license:

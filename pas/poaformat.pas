@@ -11,8 +11,12 @@
     1. the logical streams: count, then for each its serial, packet count
        and whether its last packet is left open (a cut stream);
     2. every stream's packets, stream after stream. Vorbis audio packets go
-       through the Vorbis model (poavbmodel); everything else is coded as
-       bytes, with its length;
+       through the Vorbis model (poavbmodel). Opus audio packets of CELT
+       frames keep their framing bytes as bytes and send each frame that
+       comes back exact through the Opus model (poaopmodel); an Opus
+       packet equal to an earlier one of its stream is coded as how far
+       back that one is. Everything
+       else is coded as bytes, with its length;
     3. the file's items in order: gaps (bytes between pages) and pages.
        A page is rebuilt from the packets: only its stream, segment count,
        flags, granule position, sequence number and CRC state are coded,
@@ -28,7 +32,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poaopmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   POA_FORMAT = 1;
@@ -43,6 +47,8 @@ type
   TPoaStats = record
     Streams, Pages, Gaps: SizeInt;
     VorbisEvents, VorbisRaw, OtherPackets: SizeInt;
+    OpusFrames, OpusRawFrames: SizeInt;   { CELT frames through the model, and kept as bytes }
+    OpusRepeats: SizeInt;                 { Opus packets equal to an earlier one }
     Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
 
@@ -86,6 +92,7 @@ type
   TCodecState = record
     Vs: TVorbisSetup;
     PrevBlock: Integer;         { block size of the previous audio packet, 0 = none }
+    Seen: array of SizeInt;     { Opus: the last packet with each content hash, -1 none }
   end;
 
   TCoder = class
@@ -93,6 +100,8 @@ type
     Side: TSideModels;
     Vm: TVbModel;
     VmSrc: TVbModelSource;
+    Om: TOpModel;
+    Oc: TOpCoder;
     Streams: array of TStreamInfo;
     States: array of TCodecState;
     Stats: TPoaStats;
@@ -105,8 +114,11 @@ type
     destructor Destroy; override;
     procedure CodeStreams;
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
+    procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeCovers(const pk: TPacket; var c: TCovers);
+    procedure CodeOpus(var pk: TPacket);
+    procedure CodeSome(var pk: TPacket; off, n, salt: SizeInt);
   end;
 
 { ---- the coder ---- }
@@ -128,6 +140,8 @@ begin
   Side.Free;
   Vm.Free;
   VmSrc.Free;
+  Om.Free;
+  Oc.Free;
   inherited Destroy;
 end;
 
@@ -279,8 +293,144 @@ end;
 const
   KIND_RAW = 0;
   KIND_VORBIS = 1;
+  KIND_OPUS = 2;
+  OPUS_MAX_PACKET = 1 shl 20;
 
+{ pk[off..off+n-1] as bytes (decoding: pk is already its full length). }
+procedure TCoder.CodeSome(var pk: TPacket; off, n, salt: SizeInt);
+var
+  d: TBytes;
+begin
+  if n <= 0 then Exit;
+  d := nil;
+  SetLength(d, n);
+  if Ac.Encoding then Move(pk[off], d[0], n);
+  Side.CodeBytes(Ac, d, n, salt);
+  if not Ac.Encoding then Move(d[0], pk[off], n);
+end;
+
+{ An Opus audio packet: length, the framing bytes, then each frame (through
+  the model when it comes back exact, else as bytes), then the padding. }
+procedure TCoder.CodeOpus(var pk: TPacket);
+var
+  n, head, f, ok: SizeInt;
+  fr: TOpFrames;
+begin
+  fr := Default(TOpFrames);
+  n := Side.CodeNum(Ac, Length(pk), 201);
+  if not Ac.Encoding then
+  begin
+    if (n < 1) or (n > OPUS_MAX_PACKET) or (QWord(n) > Budget) then
+      raise EPoaFormat.Create('damaged stream (Opus length)');
+    Dec(Budget, n);
+    pk := nil;
+    SetLength(pk, n);
+    FillChar(pk[0], n, 0);
+  end
+  else if not OpusFrames(pk, n, fr) then
+    raise EPoaFormat.Create('Opus framing');
+  head := Side.CodeNum(Ac, fr.HeadLen, 202);
+  if not Ac.Encoding and ((head < 1) or (head > n)) then
+    raise EPoaFormat.Create('damaged stream (Opus framing)');
+  CodeSome(pk, 0, head, 1100);
+  if not Ac.Encoding then
+    if not OpusFrames(pk, n, fr) or (fr.HeadLen <> head) or not OpusIsCelt(fr.Toc) then
+      raise EPoaFormat.Create('damaged stream (Opus framing)');
+  if Om = nil then
+  begin
+    if TabBits < 20 then Om := TOpModel.Create(TabBits) else Om := TOpModel.Create(20);
+    Om.Ac := @Ac;
+    Oc := TOpCoder.Create;
+  end;
+  for f := 0 to fr.Count - 1 do
+  begin
+    if fr.Lens[f] <= 1 then
+    begin
+      CodeSome(pk, fr.Offs[f], fr.Lens[f], 1101);
+      Continue;
+    end;
+    if Ac.Encoding then ok := Ord(CeltRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc)) else ok := 0;
+    ok := Side.CodeFlag(Ac, ok, 203);
+    if ok = 0 then
+    begin
+      CodeSome(pk, fr.Offs[f], fr.Lens[f], 1102);
+      Inc(Stats.OpusRawFrames);
+      Continue;
+    end;
+    Oc.Hook := Om;
+    try
+      if Ac.Encoding then Oc.InitDecode(pk[fr.Offs[f]], fr.Lens[f])
+      else Oc.InitEncode(fr.Lens[f]);
+      CeltSetup(Oc, fr.Toc);
+      Om.StartFrame(Oc);
+      CeltFrame(Oc);
+      if not Ac.Encoding then
+      begin
+        Oc.Done;
+        if Oc.Err then raise EOpus.Create('frame does not fit');
+        Move(Oc.Buf[0], pk[fr.Offs[f]], fr.Lens[f]);
+      end;
+    except
+      on e: EOpus do raise EPoaFormat.Create('damaged stream (Opus frame: ' + e.Message + ')');
+    end;
+    Inc(Stats.OpusFrames);
+  end;
+  CodeSome(pk, n - fr.PadLen, fr.PadLen, 1103);
+end;
+
+const
+  OPUS_SEEN = 4096;
+
+function PacketHash(const pk: TPacket): LongWord;
+var
+  i: SizeInt;
+begin
+  {$push}{$R-}{$Q-}
+  Result := 2166136261;
+  for i := 0 to High(pk) do Result := (Result xor pk[i]) * 16777619;
+  {$pop}
+end;
+
+{ An Opus packet equal to an earlier one of its stream is coded as the
+  distance back to it; any other packet goes to CodePacketBody. }
 procedure TCoder.CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
+var
+  back, j: SizeInt;
+begin
+  if (Streams[k].Codec <> ocOpus) or (idx < 2) then
+  begin
+    CodePacketBody(k, pk, idx);
+    Exit;
+  end;
+  if Length(States[k].Seen) = 0 then
+  begin
+    SetLength(States[k].Seen, OPUS_SEEN);
+    for j := 0 to OPUS_SEEN - 1 do States[k].Seen[j] := -1;
+  end;
+  back := 0;
+  if Ac.Encoding and (Length(pk) > 0) then
+  begin
+    j := States[k].Seen[PacketHash(pk) and (OPUS_SEEN - 1)];
+    if (j >= 0) and (Length(Streams[k].Pk[j]) = Length(pk)) and
+       CompareMem(@Streams[k].Pk[j][0], @pk[0], Length(pk)) then back := idx - j;
+  end;
+  if Side.CodeFlag(Ac, Ord(back > 0), 204) <> 0 then
+  begin
+    back := Side.CodeNum(Ac, back, 205);
+    if not Ac.Encoding then
+    begin
+      if (back < 1) or (back > idx - 2) then raise EPoaFormat.Create('damaged stream (Opus repeat)');
+      pk := Copy(Streams[k].Pk[idx - back]);
+      if QWord(Length(pk)) > Budget then raise EPoaFormat.Create('damaged stream (Opus repeat)');
+      Dec(Budget, Length(pk));
+    end;
+    Inc(Stats.OpusRepeats);
+  end
+  else CodePacketBody(k, pk, idx);
+  if Length(pk) > 0 then States[k].Seen[PacketHash(pk) and (OPUS_SEEN - 1)] := idx;
+end;
+
+procedure TCoder.CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
 var
   kind, salt: Integer;
   covers: TCovers;
@@ -291,10 +441,21 @@ var
   br: TBitReader;
   bw: TBitWriter;
   s: ^TVorbisSetup;
+  fr: TOpFrames;
 begin
   s := @States[k].Vs;
   kind := KIND_RAW;
   vp := Default(TVbPacket);
+  if (Streams[k].Codec = ocOpus) and (idx >= 2) then
+  begin
+    if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= OPUS_MAX_PACKET) then
+      if OpusIsCelt(pk[0]) and OpusFrames(pk, Length(pk), fr) then kind := KIND_OPUS;
+    if Side.CodeFlag(Ac, Ord(kind = KIND_OPUS), 200) <> 0 then
+    begin
+      CodeOpus(pk);
+      Exit;
+    end;
+  end;
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
     if Ac.Encoding then
