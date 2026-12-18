@@ -38,7 +38,7 @@ uses SysUtils, poacm, poavorbis;
 
 const
   VM_INPUTS = 16;
-  VM_TAB_BITS = 22;             { the most; smaller inputs get smaller tables (TableBits) }
+  VM_TAB_BITS = 20;             { the most; smaller inputs get smaller tables (TableBits) }
   VM_HIST_BITS = 18;
 
 type
@@ -111,6 +111,7 @@ type
     TabMask: SizeInt;
     TabPtr: array[0..VM_INPUTS - 1] of PLongWord;
     { tabBits: log2 of each context table's slots (TableBits of the input size) }
+    procedure SetSlots;
     constructor Create(tabBits: Integer = VM_TAB_BITS);
     procedure SetSetup(const s: TVorbisSetup);
     procedure StartPacket;
@@ -150,6 +151,7 @@ type
   end;
 
 implementation
+
 
 function TableBits(n: QWord): Integer;
 begin
@@ -354,8 +356,7 @@ begin
     Ctx[13] := Hash3(base, LongWord(lvl shr 4) or (LongWord(pp) shl 8) or (LongWord(pc1) shl 16), 14);
     Ctx[14] := Hash3(base, MagQ(pe) or (LongWord(pc1) shl 8), 15);
     Ctx[15] := Hash3(base, 0, 16);
-    for x := 0 to VM_INPUTS - 1 do
-      SlotBase[x] := T[x].Slot(Hash3(Ctx[x], LongWord(x), 7));
+    SetSlots;
     if ac.Encoding then q := (rest div LongWord(pw)) mod LongWord(ncls) else q := 0;
     { the class, high bit first, skipping what the codebook rules out }
     hv := 0;
@@ -564,8 +565,7 @@ begin
     Ctx[1] := Hash3(base, LongWord(bin shr 2), SQ(e0) + 64 * SQ(ap) + 98);
     Ctx[9] := Hash3(base, LongWord(flv) or (LongWord(bin shr 4) shl 8), 96);
     Ctx[0] := Hash3(base, e or (LongWord(k) shl 24), LongWord(bin shr 5) + 1);
-    for i := 0 to VM_INPUTS - 1 do
-      SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
+    SetSlots;
     mg := MagQ(Abs(a1) + Abs(ap) + Abs(pv));
     if mg > 15 then mg := 15;
     x := MagQ(Abs(e0) + Abs(pv)); if x > 31 then x := 31;
@@ -852,9 +852,18 @@ end;
 { One bit: every table's prediction, mixed, refined by the APM, coded,
   then everything updated. Written out in full (no calls into poacm in
   the loops) because this is where the time goes. }
+{ SlotBase from Ctx }
+procedure TVbModel.SetSlots;
+var
+  i: Integer;
+begin
+  for i := 0 to VM_INPUTS - 1 do
+    SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
+end;
+
 function TVbModel.CodeBit(var ac: TArith; bit, node, sel: Integer): Integer;
 var
-  i, pr, pa, pa2, pa3, p, n, err, q, p1, p2, p3, s1, s2, s3, fs: Integer;
+  i, pr, pa, pa2, pa3, p, n, err, q, p1, p2, p3, s1, s2, s3, fs, e1, e2, e3: Integer;
   st: array[0..VM_INPUTS + 1] of Integer;
   sp: array[0..VM_INPUTS - 1] of PLongWord;
   dot, dot2, dot3: Int64;
@@ -936,16 +945,26 @@ begin
     if n < VbLimit then Inc(n);
     sp[i]^ := LongWord(p) or (LongWord(n) shl 16);
   end;
-  { mixers }
-  err := ((Result shl 12) - p1) * VbMixRate;
-  for i := 0 to VM_INPUTS + 1 do
-    w[i] := w[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
-  err := ((Result shl 12) - p2) * VbMixRate;
-  for i := 0 to VM_INPUTS + 1 do
-    w2[i] := w2[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
-  err := ((Result shl 12) - p3) * VbMixRate;
-  for i := 0 to VM_INPUTS + 1 do
-    w3[i] := w3[i] + Integer(SarInt64(Int64(st[i]) * err, 14));
+  { mixers: |st| <= 2047 and |err| <= 4095 * rate, so for rates up to 16
+    the product fits in 32 bits, and the three weight sets go in one pass }
+  e1 := ((Result shl 12) - p1) * VbMixRate;
+  e2 := ((Result shl 12) - p2) * VbMixRate;
+  e3 := ((Result shl 12) - p3) * VbMixRate;
+  if VbMixRate <= 16 then
+    for i := 0 to VM_INPUTS + 1 do
+    begin
+      q := st[i];
+      w[i] := w[i] + SarLongint(q * e1, 14);
+      w2[i] := w2[i] + SarLongint(q * e2, 14);
+      w3[i] := w3[i] + SarLongint(q * e3, 14);
+    end
+  else
+    for i := 0 to VM_INPUTS + 1 do
+    begin
+      w[i] := w[i] + Integer(SarInt64(Int64(st[i]) * e1, 14));
+      w2[i] := w2[i] + Integer(SarInt64(Int64(st[i]) * e2, 14));
+      w3[i] := w3[i] + Integer(SarInt64(Int64(st[i]) * e3, 14));
+    end;
   err := ((Result shl 12) - pr) * VbMix2Rate;
   wl[0] := wl[0] + Integer(SarInt64(Int64(s1) * err, 14));
   wl[1] := wl[1] + Integer(SarInt64(Int64(s2) * err, 14));
@@ -1060,8 +1079,7 @@ begin
     Ctx[15] := Hash3(base, 0, 1600);
   end;
   sel := Ord(ev.Tag) * 16;
-  for i := 0 to VM_INPUTS - 1 do
-    SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
+  SetSlots;
 
   if ev.IsCode then
   begin
