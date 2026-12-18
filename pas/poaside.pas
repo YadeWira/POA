@@ -36,6 +36,13 @@ type
     NB: SizeInt;                    { bytes of this packet so far }
     MatchT: TCtxTable;
     UseMatch: Boolean;
+    { the history: every byte CodeBytes coded without the dictionary, in
+      order, so that a packet coded as bytes is predicted from the earlier
+      ones (Theora, FLAC, Speex: their packets repeat a lot) }
+    Hist: TBytes;
+    HistLen: SizeInt;
+    HistHash: array of LongInt;     { hash of 4 bytes -> position after them + 1 }
+    InHist: Boolean;
     { decoding: the most bytes one CodeBytes may give (the output's room);
       a larger count read from a damaged stream is refused before it is
       allocated }
@@ -153,6 +160,14 @@ begin
   Result := Hash3(v, 0, 99) shr 16;
 end;
 
+const
+  HIST_HASH_BITS = 20;
+
+function HashH(v: LongWord): LongWord;
+begin
+  Result := Hash3(v, 0, 98) shr (32 - HIST_HASH_BITS);
+end;
+
 procedure TSideModels.SetDict(p: PByte; n: SizeInt);
 var
   i: SizeInt;
@@ -239,7 +254,8 @@ begin
     end;
     if (MPtr < 0) and (NB >= 4) and (DictLen > 0) then
     begin
-      cand := SizeInt(DictHash[Hash4(H4)]) - 1;
+      if InHist then cand := SizeInt(HistHash[HashH(H4)]) - 1
+      else cand := SizeInt(DictHash[Hash4(H4)]) - 1;
       if (cand >= 4) and (cand <= DictLen) and
          (((LongWord(Dict[cand - 4]) shl 24) or (LongWord(Dict[cand - 3]) shl 16) or
            (LongWord(Dict[cand - 2]) shl 8) or Dict[cand - 1]) = H4) then
@@ -251,7 +267,8 @@ end;
 procedure TSideModels.CodeBytes(var ac: TArith; var d: TBytes; n: SizeInt; salt: Integer;
   withDict: Boolean);
 var
-  i: SizeInt;
+  i, sl: SizeInt;
+  sd: PByte;
 begin
   if not ac.Encoding then
   begin
@@ -260,14 +277,46 @@ begin
     SetLength(d, n);
   end;
   C1 := 0; C2 := 0; C3 := 0;
-  UseMatch := withDict and (DictLen > 0);
   MPtr := -1;
   MLen := 0;
   H4 := 0;
   NB := 0;
+  if withDict then
+  begin
+    UseMatch := DictLen > 0;
+    for i := 0 to n - 1 do
+      d[i] := CodeByte(ac, d[i], salt);
+    UseMatch := False;
+    Exit;
+  end;
+  { from the history: room for this packet first, so that Dict does not
+    move while it is coded }
+  if HistHash = nil then
+  begin
+    SetLength(HistHash, SizeInt(1) shl HIST_HASH_BITS);
+    FillChar(HistHash[0], Length(HistHash) * SizeOf(LongInt), 0);
+  end;
+  if HistLen + n > Length(Hist) then
+  begin
+    if HistLen + n > 2 * Length(Hist) then SetLength(Hist, HistLen + n + 4096)
+    else SetLength(Hist, 2 * Length(Hist));
+  end;
+  sd := Dict; sl := DictLen;
+  if Length(Hist) > 0 then Dict := @Hist[0] else Dict := nil;
+  DictLen := HistLen;
+  InHist := True;
+  UseMatch := True;
   for i := 0 to n - 1 do
+  begin
     d[i] := CodeByte(ac, d[i], salt);
+    Hist[HistLen] := d[i];
+    Inc(HistLen);
+    DictLen := HistLen;
+    if (NB >= 4) and (HistLen < High(LongInt) - 1) then HistHash[HashH(H4)] := LongInt(HistLen + 1);
+  end;
   UseMatch := False;
+  InHist := False;
+  Dict := sd; DictLen := sl;
 end;
 
 end.

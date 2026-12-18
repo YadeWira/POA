@@ -800,7 +800,7 @@ const
   SELFTEST_POA_HASH: array[0..SELFTEST_COUNT - 1, 0..15] of Byte = (
     ($C0, $0F, $0A, $31, $C9, $ED, $1B, $2E, $07, $E2, $91, $73, $95, $E3, $11, $E1),
     ($3E, $DA, $59, $61, $89, $64, $41, $9C, $B2, $D7, $21, $19, $58, $17, $D8, $55),
-    ($68, $33, $C6, $AE, $C0, $D4, $00, $24, $5C, $D1, $31, $12, $71, $04, $2B, $01)
+    ($D8, $FF, $D8, $B1, $2A, $A8, $8C, $28, $BA, $57, $D8, $3A, $A5, $80, $16, $B3)
   );
 
 { sample k, and the BLAKE3-128 its .poa has to have }
