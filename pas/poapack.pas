@@ -121,9 +121,9 @@ begin
   for i := 0 to 15 do h.hash[i] := c[14 + i];
   h.stored := (h.flags and POA_FLAG_STORED) <> 0;
   h.payloadSize := Length(c) - POA_HEADER;
-  if h.format <> POA_FORMAT then begin
+  if (h.format < POA_FORMAT_MIN) or (h.format > POA_FORMAT) then begin
     why := 'a .poa of format ' + IntToStr(h.format) + ', which this version does not read (it reads ' +
-           IntToStr(POA_FORMAT) + ')';
+           IntToStr(POA_FORMAT_MIN) + ' to ' + IntToStr(POA_FORMAT) + ')';
     Exit;
   end;
   if (h.flags and not POA_FLAG_STORED) <> 0 then begin why := 'damaged header (flags)'; Exit; end;

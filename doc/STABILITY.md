@@ -15,7 +15,7 @@ What may always change: speed, the encoder's choices, and the files POA
 takes (more, never fewer). For the same file a later release may write
 other bytes, in a format every later release reads. A release that meets a
 version it does not know refuses it cleanly: `poa x` says "a .poa of
-format 2, which this version does not read (it reads 1)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
+format 3, which this version does not read (it reads 1 to 2)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
 it never reads it as something else.
 
 ## The `.poa` file
@@ -29,6 +29,7 @@ reader's is a newer POA's.
 | format | written by | read by | what it holds |
 |---|---|---|---|
 | 1 | 0.1.0 | every release | the Ogg pages rebuilt from their packets; Vorbis audio packets through the Vorbis model (12 inputs, tables of 2^20); Vorbis headers against the dictionary `pas/poadict.inc`; Opus CELT frames through the Opus model, a repeated Opus packet as a reference; JPEG covers through PJA 0.9.15's stream 7 and PNG covers through PPA 0.7.3's stream; everything else as bytes |
+| 2 | 0.2.0 | 0.2.0 and later | format 1, and SILK-only and hybrid Opus frames through the Opus model (their SILK layer read to its symbols, the CELT layer of a hybrid frame from band 17; a redundant CELT frame as bytes) where format 1 kept them as bytes |
 
 Format 1's dictionary (`pas/poadict.inc`), its models (contexts, tables,
 mixers, APMs and their constants, bit for bit) and the vendored PJA and

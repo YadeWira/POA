@@ -301,7 +301,7 @@ begin
     Ctx[3] := Hash3(base + 3, bnd * 64, LongWord(Info));
     Ctx[4] := Hash3(base + 4, 0, LongWord(prev + 1000) * 64 + LongWord(last + 1000));
     Ctx[5] := Hash3(base + 5, bnd * 64, LongWord(Info) + LongWord(prev + 1000) * 4);
-    Ctx[6] := Hash3(base + 6, 0, LongWord(Coder.Storage div 16));
+    Ctx[6] := Hash3(base + 6, 0, LongWord(Coder.FrameLen div 16));
     Ctx[7] := Hash3(base + 7, 0, 0);
     SetSlots;
     th := 0;
@@ -351,7 +351,7 @@ begin
         Ctx[3] := Hash3(base + 3, bnd * 4096 + LongWord(x), LongWord(prev));
         Ctx[4] := Hash3(base + 4, LongWord(x), LongWord(Info) * 4096 + Range);
         Ctx[5] := Hash3(base + 5, bnd * 4096 + LongWord(x), LongWord(Info) * 1024 + LongWord(last and 1023));
-        Ctx[6] := Hash3(base + 6, LongWord(x), LongWord(Coder.Storage div 16));
+        Ctx[6] := Hash3(base + 6, LongWord(x), LongWord(Coder.FrameLen div 16));
         if El = oeTheta then
           Ctx[7] := Hash3(base + 7, LongWord(x) * 64 + LongWord(PrevTheta[Band mod CELT_NB, Info and 31]), Range * 64 + bnd)
         else

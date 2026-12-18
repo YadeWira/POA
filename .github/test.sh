@@ -23,6 +23,7 @@ step "$T/test_ogg" tests/ogg/*
 step "$T/test_vorbis" tests/ogg/*.og?
 step "$T/test_vbmodel" tests/ogg/*.og?
 step "$T/test_opus" tests/ogg/*.opus
+step "$T/test_silk" tests/ogg/*.opus
 step "$T/test_opmodel" tests/ogg/*.opus
 step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
@@ -64,7 +65,7 @@ echo "== libpoa"
 # fails without a word (from PJA's test.sh)
 case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 # a few samples of each codec: the test runs each one several ways
-LIBSET="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_chained.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_64k_st.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv"
+LIBSET="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_chained.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_64k_st.opus tests/ogg/opus_silk_st_fec.opus tests/ogg/opus_hybrid_fec.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv"
 sh pas/lib/build.sh "$OUT/lib" > "$OUT/lib.log" 2>&1 || { cat "$OUT/lib.log"; echo "FAIL: libpoa did not build"; exit 1; }
 LIBF=$(tail -1 "$OUT/lib.log")
 # its C objects call no library either (the DLL has no C runtime)

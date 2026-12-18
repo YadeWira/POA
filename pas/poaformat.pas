@@ -11,9 +11,12 @@
     1. the logical streams: count, then for each its serial, packet count
        and whether its last packet is left open (a cut stream);
     2. every stream's packets, stream after stream. Vorbis audio packets go
-       through the Vorbis model (poavbmodel). Opus audio packets of CELT
-       frames keep their framing bytes as bytes and send each frame that
-       comes back exact through the Opus model (poaopmodel); an Opus
+       through the Vorbis model (poavbmodel). Opus audio packets keep
+       their framing bytes as bytes and send each frame that comes back
+       exact through the Opus model (poaopmodel): a CELT frame (poaopus),
+       and from format 2 a SILK-only or hybrid one (poasilk; the bytes of
+       a redundant CELT frame at its end as bytes). Format 1 kept SILK and
+       hybrid packets as bytes; its streams decode as they were. An Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -32,10 +35,13 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poaopmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
-  POA_FORMAT = 1;
+  { the format written, and the oldest one read: format 1 (0.1.0) kept
+    SILK and hybrid Opus frames as bytes, format 2 models them }
+  POA_FORMAT = 2;
+  POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
   { header flags: bit 0, the original stored as it is }
@@ -48,6 +54,7 @@ type
     Streams, Pages, Gaps: SizeInt;
     VorbisEvents, VorbisRaw, OtherPackets: SizeInt;
     OpusFrames, OpusRawFrames: SizeInt;   { CELT frames through the model, and kept as bytes }
+    SilkFrames, SilkRawFrames: SizeInt;   { SILK-only and hybrid frames, the same }
     OpusRepeats: SizeInt;                 { Opus packets equal to an earlier one }
     Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
@@ -114,6 +121,8 @@ type
       still allowed (the packets are inside the output: a damaged stream
       that declares more is refused before it is decoded) }
     OutCap, Budget: QWord;
+    { the format of the stream (decoding: the header's) }
+    Format: Integer;
     constructor Create(size: QWord);
     destructor Destroy; override;
     procedure CodeStreams;
@@ -131,6 +140,7 @@ constructor TCoder.Create(size: QWord);
 begin
   inherited Create;
   TabBits := TableBits(size);
+  Format := POA_FORMAT;
   Side := TSideModels.Create(TabBits);
   Side.SetDict(@VORBIS_DICT[0], Length(VORBIS_DICT));
   Vm := nil;
@@ -319,8 +329,11 @@ procedure TCoder.CodeOpus(var pk: TPacket);
 var
   n, head, f, ok: SizeInt;
   fr: TOpFrames;
+  silk: Boolean;
+  red: Integer;
 begin
   fr := Default(TOpFrames);
+  red := 0;
   n := Side.CodeNum(Ac, Length(pk), 201);
   if not Ac.Encoding then
   begin
@@ -338,8 +351,10 @@ begin
     raise EPoaFormat.Create('damaged stream (Opus framing)');
   CodeSome(pk, 0, head, 1100);
   if not Ac.Encoding then
-    if not OpusFrames(pk, n, fr) or (fr.HeadLen <> head) or not OpusIsCelt(fr.Toc) then
+    if not OpusFrames(pk, n, fr) or (fr.HeadLen <> head) or
+       not (OpusIsCelt(fr.Toc) or (Format >= 2)) then
       raise EPoaFormat.Create('damaged stream (Opus framing)');
+  silk := OpusIsSilk(fr.Toc);
   if Om = nil then
   begin
     if TabBits < 20 then Om := TOpModel.Create(TabBits) else Om := TOpModel.Create(20);
@@ -353,15 +368,38 @@ begin
       CodeSome(pk, fr.Offs[f], fr.Lens[f], 1101);
       Continue;
     end;
-    if Ac.Encoding then ok := Ord(CeltRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc)) else ok := 0;
-    ok := Side.CodeFlag(Ac, ok, 203);
+    if not Ac.Encoding then ok := 0
+    else if silk then ok := Ord(SilkRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc))
+    else ok := Ord(CeltRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc));
+    ok := Side.CodeFlag(Ac, ok, 203 + Ord(silk));
     if ok = 0 then
     begin
       CodeSome(pk, fr.Offs[f], fr.Lens[f], 1102);
-      Inc(Stats.OpusRawFrames);
+      if silk then Inc(Stats.SilkRawFrames) else Inc(Stats.OpusRawFrames);
       Continue;
     end;
     Oc.Hook := Om;
+    if silk then
+    begin
+      try
+        if Ac.Encoding then Oc.InitDecode(pk[fr.Offs[f]], fr.Lens[f])
+        else Oc.InitEncode(SilkEncodeRoom(fr.Toc, fr.Lens[f]));
+        Om.StartFrame(Oc);
+        SilkFrame(Oc, fr.Toc, fr.Lens[f], red);
+        if not Ac.Encoding then
+        begin
+          Oc.Done;
+          if Oc.Err then raise EOpus.Create('frame does not fit');
+          Move(Oc.Buf[0], pk[fr.Offs[f]], fr.Lens[f] - red);
+        end;
+      except
+        on e: EOpus do raise EPoaFormat.Create('damaged stream (Opus frame: ' + e.Message + ')');
+      end;
+      { the redundant CELT frame after the range coder's bytes }
+      CodeSome(pk, fr.Offs[f] + fr.Lens[f] - red, red, 1104);
+      Inc(Stats.SilkFrames);
+      Continue;
+    end;
     try
       if Ac.Encoding then Oc.InitDecode(pk[fr.Offs[f]], fr.Lens[f])
       else Oc.InitEncode(fr.Lens[f]);
@@ -453,7 +491,7 @@ begin
   if (Streams[k].Codec = ocOpus) and (idx >= 2) then
   begin
     if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= OPUS_MAX_PACKET) then
-      if OpusIsCelt(pk[0]) and OpusFrames(pk, Length(pk), fr) then kind := KIND_OPUS;
+      if (OpusIsCelt(pk[0]) or (Format >= 2)) and OpusFrames(pk, Length(pk), fr) then kind := KIND_OPUS;
     if Side.CodeFlag(Ac, Ord(kind = KIND_OPUS), 200) <> 0 then
     begin
       CodeOpus(pk);
@@ -999,7 +1037,7 @@ var
   outLen: SizeInt;
 begin
   if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
-  if c[4] <> POA_FORMAT then
+  if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) then
     raise EPoaFormat.CreateFmt('.poa format %d is not known to this version', [c[4]]);
   if (c[5] and not FLAG_STORED) <> 0 then raise EPoaFormat.Create('damaged header (flags)');
   size := Rd64(c, 6);
@@ -1020,6 +1058,7 @@ begin
   ps := nil;
   cd := TCoder.Create(size);
   try
+    cd.Format := c[4];
     cd.OutCap := cap;
     cd.Budget := cap;
     cd.Side.MaxBytes := cap;

@@ -36,7 +36,15 @@ type
   TOpElem = (oeSilence, oePfOn, oePfOctave, oePfPeriod, oePfGain, oePfTapset,
     oeTransient, oeIntra, oeCoarse, oeCoarseSmall, oeCoarseBit, oeTf, oeTfSelect,
     oeSpread, oeDynalloc, oeTrim, oeSkip, oeIntensity, oeDual, oeFine,
-    oeTheta, oeInv, oeSign1, oeSideSign, oePulses, oeAntiCollapse, oeFinal);
+    oeTheta, oeInv, oeSign1, oeSideSign, oePulses, oeAntiCollapse, oeFinal,
+    { SILK (poasilk), after the CELT ones so that theirs keep their numbers }
+    oeSkVad, oeSkLbrr, oeSkLbrrFlags, oeSkStJoint, oeSkSt3, oeSkSt5, oeSkMidOnly,
+    oeSkType, oeSkGainMsb, oeSkGainLsb, oeSkGainDelta, oeSkNlsf1, oeSkNlsf2,
+    oeSkNlsfExt, oeSkInterp, oeSkPitchDelta, oeSkPitchHigh, oeSkPitchLow,
+    oeSkContour, oeSkPer, oeSkLtp, oeSkLtpScale, oeSkSeed, oeSkRate, oeSkBlock,
+    oeSkBlockMore, oeSkShell, oeSkLsb, oeSkSign,
+    { hybrid and SILK packets: the redundant CELT frame's flags and size }
+    oeRedundancy, oeCeltToSilk, oeRedBytes);
 
   TOpCoder = class;
 
@@ -67,6 +75,9 @@ type
     { range coder state, as ec_ctx }
     Buf: array[0..OP_MAX_FRAME - 1] of Byte;
     Storage, EndOffs, EndWindow: LongWord;
+    { the frame's size, the same both ways (Storage is the encoder's room,
+      which for a SILK-only frame is more than the frame: see poasilk) }
+    FrameLen: LongWord;
     NendBits, NbitsTotal: LongInt;
     Offs, Rng, Val, Ext: LongWord;
     Rem: LongInt;
@@ -81,6 +92,9 @@ type
     { The symbol operations of the CELT reader. }
     function BitLogp(El: TOpElem; Band, Info: Integer; Logp: Integer): Integer;
     function Icdf(El: TOpElem; Band, Info: Integer; const T: array of Byte; Ftb: Integer): Integer;
+    { the same with the table given as its first entry and its length (a
+      table that starts inside another, as SILK's) }
+    function IcdfP(El: TOpElem; Band, Info: Integer; T: PByte; N, Ftb: Integer): Integer;
     function UInt(El: TOpElem; Band, Info: Integer; Ft: LongWord): LongWord;
     function Bits(El: TOpElem; Band, Info: Integer; N: Integer): LongWord;
     function Laplace(Band, Info: Integer; Fs, Decay: LongWord): LongInt;
@@ -200,6 +214,7 @@ begin
   Encoding := False;
   if Len > 0 then Move(Data, Buf[0], Len);
   Storage := Len;
+  FrameLen := Len;
   EndOffs := 0; EndWindow := 0; NendBits := 0;
   NbitsTotal := 32 + 1 - ((32 - EC_CODE_EXTRA) div 8) * 8;
   Offs := 0;
@@ -216,6 +231,7 @@ begin
   Encoding := True;
   FillChar(Buf, SizeOf(Buf), 0);
   Storage := Len;
+  FrameLen := Len;
   EndOffs := 0; EndWindow := 0; NendBits := 0;
   NbitsTotal := 32 + 1;
   Offs := 0;
@@ -556,6 +572,11 @@ begin
 end;
 
 function TOpCoder.Icdf(El: TOpElem; Band, Info: Integer; const T: array of Byte; Ftb: Integer): Integer;
+begin
+  Result := IcdfP(El, Band, Info, @T[0], Length(T), Ftb);
+end;
+
+function TOpCoder.IcdfP(El: TOpElem; Band, Info: Integer; T: PByte; N, Ftb: Integer): Integer;
 var
   r, d, s, tt: LongWord;
   v: LongInt;
@@ -575,13 +596,14 @@ begin
     Val := d - s;
     Rng := tt - s;
     DNormalize;
-    PdfKind := pkIcdf; PdfParam := Ftb; PdfIcdf := @T[0];
-    SymHook(El, Band, Info, Length(T), v);
+    PdfKind := pkIcdf; PdfParam := Ftb; PdfIcdf := T;
+    if v >= N then raise EOpus.Create('damaged stream (icdf)');
+    SymHook(El, Band, Info, N, v);
   end
   else
   begin
-    PdfKind := pkIcdf; PdfParam := Ftb; PdfIcdf := @T[0];
-    SymHook(El, Band, Info, Length(T), v);
+    PdfKind := pkIcdf; PdfParam := Ftb; PdfIcdf := T;
+    SymHook(El, Band, Info, N, v);
     r := Rng shr Ftb;
     if v > 0 then
     begin

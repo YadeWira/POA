@@ -51,9 +51,10 @@ comes back byte for byte, and nothing is written unless it verified.
 - **Vorbis**: every audio packet read down to its symbols and coded with a
   context-mixing model; the headers against a dictionary of libvorbis's
   setups. 74 to 90% of a file at normal quality.
-- **Opus** (CELT, the music modes): every frame read down to its symbols
-  with libopus's bit allocation and coded with its own model; 92 to 98% of
-  real music. SILK and hybrid frames (speech) go as bytes.
+- **Opus**: every frame read down to its symbols and coded with its own
+  model. CELT (music), with libopus's bit allocation: 92 to 98% of real
+  music. SILK and hybrid (speech): 65 to 94% of a file, 79% over 18 speech
+  files where 0.1.0 gave 87%.
 - **Cover art** in comment headers: a JPEG through
   [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
   [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB

@@ -23,6 +23,9 @@ from it is used, copied or translated in POA.
 The Opus range coder, the CELT bit allocation and the CELT band splitting
 in pas/poaopus.pas follow libopus 1.5.2 (https://opus-codec.org, celt/),
 and pas/poaceltab.inc holds its CELT tables (made by tools/gen_celttab.py).
+The SILK layer's reading in pas/poasilk.pas follows libopus's silk/ and
+src/opus_decoder.c, and pas/poasilktab.inc holds its SILK tables (made by
+tools/gen_silktab.py).
 libopus is Copyright (c) 2001-2023 Xiph.Org Foundation, Skype Limited,
 Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
 Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon, distributed under
