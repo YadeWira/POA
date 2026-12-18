@@ -982,7 +982,8 @@ begin
   digit := False;
   c := ev.Ch;
   if VbDigits and (ev.Tag = vtResVec) and ev.IsCode and (Mode >= 0) and
-     Setup^.Books[ev.Book].Grid and (Setup^.Books[ev.Book].LookupValues <= 64) then
+     Setup^.Books[ev.Book].Grid and (Setup^.Books[ev.Book].LookupValues <= 64) and
+     (Length(Setup^.Books[ev.Book].Mass) = Setup^.Books[ev.Book].Dims) then
   begin
     SpanOf(ev, j0, step, s);
     if (j0 >= 0) and (j0 < 1 shl 20) then digit := True;

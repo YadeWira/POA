@@ -109,6 +109,7 @@ type
     Modes: array of TMode;
     ModeBits: Integer;
     HaveIdent, HaveSetup: Boolean;
+    MassLeft: Int64;              { cells the codebook tables of this setup may still take }
   end;
 
   { The syntax element an event belongs to. }
@@ -174,6 +175,17 @@ function VorbisReencode(const s: TVorbisSetup; const p: TVbPacket;
   const a: TBytes; first, len: SizeInt): TBytes;
 
 implementation
+
+const
+  { The codebook probability tables (TVorbisBook.Mass, TResidue.ClassMass)
+    are built only for books of up to MASS_BOOK_MAX entries, and for at
+    most MASS_SETUP_CELLS cells (8 bytes each) per setup, so that a
+    damaged or hostile setup cannot ask for gigabytes. libvorbis's books
+    are far below both (6561 entries at most). Without a table, a book is
+    coded by its Huffman tree: exact all the same, only larger. }
+  MASS_BOOK_MAX = 1 shl 16;
+  MASS_SETUP_CELLS = 1 shl 21;
+
 
 { ---- codebooks ---- }
 
@@ -335,7 +347,9 @@ begin
   bk.Grid := False;
   bk.Mass := nil;
   bk.ByRank := nil;
-  if (bk.LookupType <> 1) or (bk.LookupValues < 2) or bk.SeqP then Exit;
+  { only small radixes: the model codes nothing else as digits, and the
+    digits are sorted by value below (quadratic) }
+  if (bk.LookupType <> 1) or (bk.LookupValues < 2) or (bk.LookupValues > 64) or bk.SeqP then Exit;
   p := 1;
   for i := 1 to bk.Dims do
   begin
@@ -364,6 +378,26 @@ begin
     end;
     bk.ByRank[k] := i;
   end;
+  bk.Grid := True;
+end;
+
+{ See TVorbisBook.Mass and MASS_SETUP_CELLS. }
+procedure BookMass(var bk: TVorbisBook; var left: Int64);
+var
+  i, k: Integer;
+  p, cells: Int64;
+begin
+  bk.Mass := nil;
+  if not bk.Grid or (bk.Entries > MASS_BOOK_MAX) or (bk.Dims > 32) then Exit;
+  cells := 0;
+  p := 1;
+  for k := 0 to bk.Dims - 1 do
+  begin
+    p := p * bk.LookupValues;
+    cells := cells + p;
+  end;
+  if cells > left then Exit;
+  left := left - cells;
   SetLength(bk.Mass, bk.Dims);
   p := 1;
   for k := 0 to bk.Dims - 1 do
@@ -374,7 +408,6 @@ begin
       if bk.Lengths[i] > 0 then
         bk.Mass[k][i mod p] := bk.Mass[k][i mod p] + (QWord(1) shl (32 - bk.Lengths[i]));
   end;
-  bk.Grid := True;
 end;
 
 function ReadBook(var br: TBitReader; var bk: TVorbisBook): Boolean;
@@ -531,7 +564,7 @@ begin
 end;
 
 { See TResidue.ClassMass. }
-procedure ClassMassOf(const bk: TVorbisBook; classes: Integer; out m: TQWordGrid);
+procedure ClassMassOf(const bk: TVorbisBook; classes: Integer; out m: TQWordGrid; var left: Int64);
 var
   k, e, cpc: Integer;
   p, q: Int64;
@@ -543,9 +576,14 @@ begin
   for k := 1 to cpc do
   begin
     p := p * classes;
-    if p > 1 shl 20 then Exit;
+    if p > MASS_BOOK_MAX then Exit;
   end;
   if bk.Entries > p then Exit;
+  q := 0;
+  e := 1;
+  for k := 1 to cpc do begin e := e * classes; q := q + e; end;   { cells }
+  if q > left then Exit;
+  left := left - q;
   SetLength(m, cpc);
   q := p;
   for k := 0 to cpc - 1 do
@@ -573,6 +611,9 @@ begin
   SetLength(s.Books, n);
   for i := 0 to n - 1 do
     if not ReadBook(br, s.Books[i]) then Exit;
+  s.MassLeft := MASS_SETUP_CELLS;
+  for i := 0 to n - 1 do
+    BookMass(s.Books[i], s.MassLeft);
 
   n := br.Read(6) + 1;
   for i := 1 to n do
@@ -688,7 +729,7 @@ begin
           else
             Books[j][k] := -1;
       if br.Eop then Exit;
-      ClassMassOf(s.Books[ClassBook], Classes, ClassMass);
+      ClassMassOf(s.Books[ClassBook], Classes, ClassMass, s.MassLeft);
     end;
 
   n := br.Read(6) + 1;
