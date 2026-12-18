@@ -33,6 +33,17 @@ for %%f in (s\*) do (
 )
 if !BAD!==0 (echo PASS: poa a/t/x, every file back) else (echo FAIL: !BAD! files differ & set /a FAILS+=1)
 
+rem the .poa files 0.1.0 wrote (tests\poa1): every one back
+if exist o\r rmdir /s /q o\r
+mkdir o\r
+set BAD=0
+for %%f in (r\*.poa) do (
+  poa.exe x -q -o "o\r\%%~nf" "%%f"
+  fc /b "r\%%~nf" "o\r\%%~nf" > nul 2>&1
+  if errorlevel 1 (echo DIFFR: %%~nf & set /a BAD+=1)
+)
+if !BAD!==0 (echo PASS: the reference .poa files, every one back) else (echo FAIL: !BAD! reference files differ & set /a FAILS+=1)
+
 poa.exe a -q -th 1 --output-dir=o\z s\vorbis_q6_44k_st.ogg
 fc /b o\vorbis_q6_44k_st.ogg.poa o\z\vorbis_q6_44k_st.ogg.poa > nul 2>&1
 if errorlevel 1 (echo FAIL: -th 1 writes other bytes & set /a FAILS+=1) else (echo PASS: -th 1 the same .poa)

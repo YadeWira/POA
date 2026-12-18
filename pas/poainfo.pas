@@ -376,13 +376,21 @@ begin
   n.Num('pages', r.stats.Pages);
   n.Num('gaps', r.stats.Gaps);
   n.Num('vorbis_packets_modelled', r.stats.VorbisEvents);
+  n.Num('opus_frames_modelled', r.stats.OpusFrames);
+  n.Num('opus_frames_as_bytes', r.stats.OpusRawFrames);
+  n.Num('opus_packets_repeated', r.stats.OpusRepeats);
   n.Num('packets_as_bytes', r.stats.VorbisRaw + r.stats.OtherPackets);
   if r.stored then line := 'takes it: stored as is (the coded stream would not be smaller), '
   else line := 'takes it: ';
   line := line + IntToStr(Length(d)) + ' B -> ' + IntToStr(Length(poa)) + ' B';
   if Length(d) > 0 then line := line + ' (' + DotNumber(100 * Length(poa) / Length(d), 2) + '%)';
-  line := line + ', ' + IntToStr(r.stats.VorbisEvents) + ' Vorbis packets modelled, ' +
-          IntToStr(r.stats.VorbisRaw + r.stats.OtherPackets) + ' as bytes';
+  if (r.stats.VorbisEvents > 0) or (r.stats.OpusFrames + r.stats.OpusRepeats = 0) then
+    line := line + ', ' + IntToStr(r.stats.VorbisEvents) + ' Vorbis packets modelled';
+  if r.stats.OpusFrames + r.stats.OpusRawFrames + r.stats.OpusRepeats > 0 then
+    line := line + ', ' + IntToStr(r.stats.OpusFrames) + ' Opus frames modelled (' +
+            IntToStr(r.stats.OpusRawFrames) + ' as bytes), ' + IntToStr(r.stats.OpusRepeats) +
+            ' Opus packets as repeats';
+  line := line + ', ' + IntToStr(r.stats.VorbisRaw + r.stats.OtherPackets) + ' packets as bytes';
 end;
 
 function DescribeFile(const name: string; const d: TBytes; verify: Boolean; maxOutput: QWord;

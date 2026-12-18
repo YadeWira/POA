@@ -62,7 +62,7 @@ enum {
 /* Error codes may be added; a caller treats one it does not know as an
    error, as it treats POA_E_DATA. */
 
-/* "poa 0.0.1" */
+/* "poa 0.1.0" */
 const char *POA_CALL poa_version(void);
 
 /* An Ogg file -> a .poa, verified by decoding it back. threads: accepted

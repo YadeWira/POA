@@ -28,6 +28,20 @@ step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
 step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
+echo "== what earlier releases wrote"
+# every .poa a published release wrote still extracts byte for byte
+# (doc/STABILITY.md): tests/poaN holds format N's, from the release that
+# first wrote it
+R="$OUT/ref"; rm -rf "$R"; mkdir -p "$R"
+nref=0
+for f in tests/poa*/*.poa; do
+  o=$(basename "$f" .poa)
+  "$OUT/poa$EXE" x -q -f -o "$R/$o" "$f" && cmp -s "tests/ogg/$o" "$R/$o" \
+    || { echo "FAIL: $f does not extract to tests/ogg/$o"; exit 1; }
+  nref=$((nref + 1))
+done
+[ "$nref" -ge 13 ] || { echo "FAIL: only $nref reference files"; exit 1; }
+echo "$nref reference files of earlier releases back byte for byte"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)

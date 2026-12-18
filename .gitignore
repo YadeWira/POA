@@ -9,3 +9,4 @@ handoff.md
 *.poa
 hash.txt
 handoff*.md
+!tests/poa*/*.poa

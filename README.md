@@ -1,44 +1,31 @@
 # POA
 
 **packOGG Algorithm**: lossless recompression of **Ogg** files (Vorbis,
-Opus, FLAC, Speex, Theora), in FreePascal; no
-libraries. A new project of the
-[pack-algorithm family](https://github.com/YadeWira/PJA): it has its own
-codec and format, and every file is verified before anything is written.
+Opus, FLAC, Speex, Theora), in FreePascal, with C from the vendored PJA
+and PPA; no libraries. A new member of the pack-algorithm family: a codec
+and format of its own, smaller and verified before anything is written.
 
-**Status: early development.** There is no release yet and the format
-still changes. What works today:
+| Component | Status |
+|---|---|
+| CI | [![CI][ciBadge]][ciLink] |
+| Latest release | [![Release][relBadge]][relLink] |
 
-- the Ogg container (pages, CRCs, logical streams, chained files, junk
-  between pages) is rebuilt byte for byte from the packets;
-- Vorbis audio packets are read down to their symbols and coded with a
-  context-mixing model; Vorbis headers are predicted from a dictionary of
-  libvorbis setups;
-- cover art in Vorbis and Opus comment headers (METADATA_BLOCK_PICTURE) is
-  taken out of its base64; a JPEG picture goes through PJA and a PNG through
-  PPA (both vendored): a Vorbis file with a 17.6 KB JPEG cover went from
-  55.93% to 30.26%;
-- the other codecs (Opus, Speex, FLAC, Theora) are coded as bytes for now;
-- libpoa (`pas/lib/poa.h`) is POA as a C library and, in the same file, a
-  7-Zip plugin: the method `POA` (`7z a -m0=POA -m1=LZMA2 music.7z music/`),
-  see [doc/LIBRARY.md](doc/LIBRARY.md).
+```sh
+poa a song.ogg           # -> song.ogg.poa, about 18% smaller (Vorbis)
+poa x song.ogg.poa       # -> song.ogg, the same file byte for byte
+```
 
-Vorbis, measured on 11/12/2026 against balrogg 1.7.4 (f7f2ca7) at several
-effort levels, on the 45 Vorbis files of our test sets that both take
-(9,867,467 bytes), one file at a time on one thread:
+The original comes back **byte for byte**, and nothing is written under an
+output's name unless it verified: compressing decompresses the result and
+compares it with the input before writing, and extracting checks the size
+and the BLAKE3 hash stored in the `.poa`.
 
-| Tool | Output | Of the input | Time |
-|---|---|---|---|
-| balrogg `-1` | 8,402,298 | 85.15% | 3.0 s |
-| balrogg `-8` (its default) | 8,220,626 | 83.31% | 8.6 s |
-| balrogg `-14` | 8,167,382 | 82.77% | 10.9 s |
-| balrogg `-20` | 7,859,100 | **79.65%** | 220.8 s |
-| POA `a --no-verify` | 8,228,743 | 83.39% | 31.8 s |
-| POA `a` (verifies before writing) | 8,228,743 | 83.39% | 66.0 s |
+The formats freeze at 0.9.0; until then a release may write a newer
+format, but every `.poa` and 7-Zip archive a published release wrote opens
+in every later one ([doc/STABILITY.md](doc/STABILITY.md)).
 
-POA is about where balrogg's default is in size, and 3.7 times slower;
-balrogg's highest effort is 4.4% smaller than POA. balrogg refuses 4 more
-files of the set (old 2001 encoders); POA takes them (70-89%).
+POA belongs to a family of recompressors that share that rule: the original
+comes back byte for byte, and nothing is written unless it verified.
 
 | Sibling | Formats | Successor of |
 |---|---|---|
@@ -48,16 +35,188 @@ files of the set (old 2001 encoders); POA takes them (70-89%).
 | [PPA](https://github.com/YadeWira/PPA) | the PNG family (PNG, APNG, MNG, JNG) | [packPNG](https://github.com/YadeWira/packPNG) |
 | [PAIA](https://github.com/YadeWira/PAIA) | animated images (GIF, WebP, FLI/FLC, ANI, ...) | (new) |
 | **POA** | Ogg (Vorbis, Opus, FLAC, Speex, Theora) | (new) |
+| [PDA](https://github.com/YadeWira/PDA) | documents (PDF, Office, OpenDocument, EPUB, CHM, ...) | (new) |
+| [PZA](https://github.com/YadeWira/PZA) | deflate streams: zip, gzip, zlib | packZIP |
+| [PEA](https://github.com/YadeWira/PEA) | UPX-packed executables (PE, ELF, Mach-O) | (new) |
+
+| Cousin | What it does | Why a cousin |
+|---|---|---|
+| [PLZO](https://github.com/YadeWira/plzo) | LZO: a compressor (LZO1X) and a recompressor of LZO streams (lzop, kernels and initramfs, squashfs, ...) | a clean-room LZO, byte for byte with LZO 2.10; not a pack* successor |
+
+## What it handles
+
+- **The Ogg container**, whatever is inside: pages rebuilt from their
+  packets (a few bits a page), chained and interleaved streams, wrong
+  CRCs, streams cut short, bytes between pages.
+- **Vorbis**: every audio packet read down to its symbols and coded with a
+  context-mixing model; the headers against a dictionary of libvorbis's
+  setups. 74 to 90% of a file at normal quality.
+- **Opus** (CELT, the music modes): every frame read down to its symbols
+  with libopus's bit allocation and coded with its own model; 92 to 98% of
+  real music. SILK and hybrid frames (speech) go as bytes.
+- **Cover art** in comment headers: a JPEG through
+  [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
+  [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB
+  JPEG cover: 60%).
+- **FLAC, Speex, Theora**: their packets through a byte model that
+  predicts each packet from the earlier ones (13 Theora videos: 87.90%,
+  where 7-Zip `-mx=9` gives 89.5%); not yet to their symbols.
+
+A file POA does not make smaller is stored as it is (30 bytes larger); a
+file with no Ogg page is refused. `poa info` says what POA does with a
+file ([details][wHandles]).
+
+## Install
+
+From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34
+or later), macOS (Apple silicon) or Windows (x64, x86); a `.poa` made on
+one opens on any other ([installing][wInstall], [platforms][wPlat], [the
+manual](doc/CLI.md)).
+
+```sh
+poa a *.ogg *.opus --output-dir=packed   # compress many
+poa x packed/*.poa -o restored/          # and back
+poa list packed/*.poa                    # sizes and hashes
+```
+
+## Against other compressors
+
+POA 0.1.0 against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
+(f7f2ca7), the other lossless recompressor of Ogg Vorbis and Opus, at its
+default effort (`-8`) and its highest (`-20`), and xz and zstd for
+reference; one file at a time on one thread, each set's whole output
+against its input, every file extracted and compared (18/12/2026, Xeon
+E5-2697A v4; [details][wComp]).
+
+| set | files | size | POA 0.1.0 | balrogg `-8` | balrogg `-20` | xz `-9e` | zstd `-19` |
+|---|---|---|---|---|---|---|---|
+| Vorbis, both take every file | 45 | 9.9 MB | 81.55% | 83.31% | **79.65%** | 98.55% | 98.49% |
+| Opus (music, speech, tones) | 11 | 7.7 MB | 89.97% | 92.58% | **87.64%** | 95.39% | 95.24% |
+
+| time, one thread | POA 0.1.0 | balrogg `-8` | balrogg `-20` |
+|---|---|---|---|
+| Vorbis: compress / extract | 102.0 / 54.2 s | **7.6 / 6.4 s** | 185.4 / 233.5 s |
+| Opus: compress / extract | 57.2 / 25.9 s | **2.9 / 2.5 s** | 87.6 / 86.0 s |
+
+POA sits between balrogg's two ends. Against its default (`-8`) it is
+1.8 points smaller on Vorbis and 2.6 on Opus, and 8 to 20 times slower.
+Against its highest effort (`-20`) it is 1.9 points larger on Vorbis and
+2.3 on Opus, and three to four times faster to extract. Its models cost as
+much to decode as to code (about 170 KB/s of Vorbis to extract on one
+thread), and `poa a` also extracts, to verify (`--no-verify` halves it).
+
+## Safe by design
+
+POA's first rule is that the original comes back byte for byte, or nothing
+is written. Against balrogg on the same files, 18/12/2026 ([how][wSafe]):
+
+| | POA 0.1.0 | balrogg 1.7.4 |
+|---|---|---|
+| single-bit flips in the compressed file (1,200 over 3 Vorbis files): a wrong file given back without an error | **0** (all refused) | **0** (all refused) |
+| stores a check of the original | **BLAKE3-128** and the size | CRC-32C and the size |
+| decompresses its output and compares it before writing it, by default | **yes** | not that its documentation says |
+| damaged streams in CI, every platform | about 700, each refused or decoded without a crash | |
+| killed while writing: a partial file under the output's name | **no** (a temporary, renamed when complete and on the disk) | |
+| writes over its own input with `-f` | **no** | |
+| written promise that its files keep opening | **yes** ([STABILITY](doc/STABILITY.md)) | no |
+
+It is design: a stored hash and size, a decode-and-compare before writing,
+a temporary renamed only when complete and on the disk, a clean refusal of
+what it does not understand. It does not repair a damaged `.poa` (keep
+backups) or authenticate it (the hash catches accidents).
+
+## Against archivers
+
+One archive of a mixed folder (58 Ogg files of a sample corpus, 73 MB,
+and 40 documents, images, texts and programs, 24 MB), 8 threads, every
+file extracted and compared, 18/12/2026: 7-Zip 25.01 with POA 0.1.0's
+plugin (`-m0=POA -m1=LZMA2`), 7-Zip alone (`-mx=9`) and zpaq 7.15
+(`-m5`).
+
+| | 7-Zip + POA | 7-Zip `-mx=9` | zpaq `-m5` |
+|---|---|---|---|
+| size (97.3 MB in) | **75.56 MB (77.63%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
+| write / extract | 98.7 / 57.7 s | **10.2 / 1.9 s** | 343.2 / 326.6 s |
+
+7-Zip with POA's plugin is 3.7% smaller than 7-Zip alone and 1.6% smaller
+than zpaq's slowest method, and three to six times faster than zpaq. Most
+of the Ogg bytes of this folder are Theora video (48 of 73 MB), which POA
+does not yet read to its symbols; on the audio alone (11.6 MB of Vorbis,
+7.7 of Opus, 6.3 of Speex) POA's part is 9% smaller than 7-Zip's.
+
+## In 7-Zip and zpaq-std
+
+**7-Zip** and [7-Zip-zstd](https://github.com/mcmilk/7-Zip-zstd): put
+`libpoa`'s `poa.dll` (or `poa.so`; in each release, x64 for 64-bit 7-Zip,
+x86 for 32-bit) in the `Codecs` folder next to 7-Zip, and
+
+```sh
+7z a -m0=POA -m1=LZMA2 music.7z music/      # 7-Zip-zstd: -m1=zstd
+```
+
+(in 7-Zip's window: **Parameters** `0=POA 1=LZMA2`). POA goes first in the
+chain as a filter: it recompresses the Ogg files of the solid block and
+passes every other byte on. Extracting needs the plugin too ([details][wLib]).
+The same library is a C API (`poa.h`) for any program, also for Vorbis
+packets without Ogg, as games keep them in FMOD's FSB5 banks
+(`poa_vorbis_*`: 452 sounds of a game, 89.1% of their data).
+
+**[zpaq-std](https://github.com/YadeWira/zpaq-std)**: no POA plugin yet
+([details][wPlugin]).
+
+## Reporting a bug
+
+```sh
+poa report song.ogg -o report.txt   # what happened, on which machine
+```
+
+A plain-text report (POA's build, the system, the command line, the
+file's size, hash and structure; no audio, comment text or folder names)
+and a link that opens a [new issue][issues] with it filled in;
+`--with-file` puts a copy of the file beside it ([details][wBugs],
+[doc/CLI.md](doc/CLI.md#checking-and-reporting)). A bug exits with 3.
+
+## More
+
+The [wiki][wiki]: [benchmarks][wComp], [the library and 7-Zip
+plugin][wLib], [building][wBuild], [how it works][wHow], the [source
+layout][wLayout], [FreePascal pitfalls][wFpc], [releases][wRel]. In doc/:
+[CLI.md](doc/CLI.md), [LIBRARY.md](doc/LIBRARY.md),
+[STABILITY.md](doc/STABILITY.md).
 
 ## Building
 
-FreePascal 3.2.2 or later, no libraries:
+FreePascal 3.2.2 and a C compiler (gcc or clang); no libraries:
 
-    ./build.sh                       # build/poa and build/tests/*
-    build/poa a file.ogg             # -> file.ogg.poa (verified before writing)
-    build/poa x file.ogg.poa -o out.ogg
-    pas/tests/corpus.sh tests/ogg/*  # round trip of the test samples
+```sh
+./build.sh                       # build/poa and build/tests/*
+sh pas/lib/build.sh build/lib    # libpoa and the 7-Zip plugin
+sh .github/test.sh               # every test, as CI runs them
+```
 
 ## License
 
-MIT (see [LICENSE](LICENSE)); third-party credits in [NOTICE](NOTICE).
+MIT, see `LICENSE`. The Opus range coder and CELT tables follow libopus
+(BSD), the Vorbis dictionary holds setups written by libvorbis (BSD), and
+cover art goes through PJA and PPA; see `NOTICE` for those and other
+credits. balrogg was studied as a reference only: no code of it is used.
+
+[ciBadge]: https://github.com/YadeWira/POA/actions/workflows/ci.yml/badge.svg "Continuous Integration"
+[ciLink]: https://github.com/YadeWira/POA/actions/workflows/ci.yml
+[relBadge]: https://img.shields.io/github/v/release/YadeWira/POA "Latest release"
+[relLink]: https://github.com/YadeWira/POA/releases/latest
+[issues]: https://github.com/YadeWira/POA/issues
+[wiki]: https://github.com/YadeWira/POA/wiki
+[wComp]: https://github.com/YadeWira/POA/wiki/Benchmarks
+[wSafe]: https://github.com/YadeWira/POA/wiki/Safety-and-robustness
+[wHandles]: https://github.com/YadeWira/POA/wiki/What-POA-handles
+[wInstall]: https://github.com/YadeWira/POA/wiki/Installing
+[wPlat]: https://github.com/YadeWira/POA/wiki/Platforms
+[wLib]: https://github.com/YadeWira/POA/wiki/Library-and-7-Zip
+[wPlugin]: https://github.com/YadeWira/POA/wiki/The-zpaq-std-plugin
+[wBuild]: https://github.com/YadeWira/POA/wiki/Building
+[wHow]: https://github.com/YadeWira/POA/wiki/How-it-works
+[wLayout]: https://github.com/YadeWira/POA/wiki/Source-layout
+[wFpc]: https://github.com/YadeWira/POA/wiki/FreePascal-pitfalls
+[wRel]: https://github.com/YadeWira/POA/wiki/Releases
+[wBugs]: https://github.com/YadeWira/POA/wiki/Reporting-bugs

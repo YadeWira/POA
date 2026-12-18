@@ -1,0 +1,61 @@
+# What does not change
+
+POA's formats are **not frozen before 0.9.0**, as PJA's and PPA's were not
+before theirs. Until then a release may change what it writes. What it may
+not do is stop reading what a published release wrote: every `.poa`,
+filter stream and 7-Zip archive a published POA wrote is read by every
+later release. A change to what POA writes therefore comes with a new
+format version, and the reader keeps the old one.
+
+From 0.9.0 every format below is fixed. 1.0.0 is the release that brings
+a 7-Zip method ID of POA's own, once 7-Zip gives one (until then the
+experimental `03 7F 50`).
+
+What may always change: speed, the encoder's choices, and the files POA
+takes (more, never fewer). For the same file a later release may write
+other bytes, in a format every later release reads. A release that meets a
+version it does not know refuses it cleanly: `poa x` says "a .poa of
+format 2, which this version does not read (it reads 1)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
+it never reads it as something else.
+
+## The `.poa` file
+
+`pas/poaformat.pas` (its header comment). Magic `POA\x1A`, then the format
+version (byte 4), the flags (byte 5: bit 0, stored), the original's size
+(8 bytes, little-endian) and its BLAKE3-128 (16 bytes), then the coded
+stream. A version past the
+reader's is a newer POA's.
+
+| format | written by | read by | what it holds |
+|---|---|---|---|
+| 1 | 0.1.0 | every release | the Ogg pages rebuilt from their packets; Vorbis audio packets through the Vorbis model (12 inputs, tables of 2^20); Vorbis headers against the dictionary `pas/poadict.inc`; Opus CELT frames through the Opus model, a repeated Opus packet as a reference; JPEG covers through PJA 0.9.15's stream 7 and PNG covers through PPA 0.7.3's stream; everything else as bytes |
+
+Format 1's dictionary (`pas/poadict.inc`), its models (contexts, tables,
+mixers, APMs and their constants, bit for bit) and the vendored PJA and
+PPA streams it holds are part of it: changing any of them is format 2.
+
+`tests/poa1/` holds 13 files written by 0.1.0, one per kind of stream
+(Vorbis mono, 5.1 and chained, with JPEG and PNG covers, silence; Opus
+CELT, with a cover; FLAC, Speex, Theora). `.github/test.sh` extracts each
+on the six platforms and compares it with its original. A later format
+adds `tests/poa2/` and keeps these.
+
+## libpoa's filter stream
+
+`doc/LIBRARY.md`, "The stream". Its version byte, and each record's type,
+follow the same rule: what 0.1.0 writes is read by every later release; a
+later version or record type is refused as `POA_E_VERSION`.
+
+## `poa_vorbis_*`
+
+The `.poa` of `poa_vorbis_compress` is an ordinary `.poa` of an Ogg Vorbis
+stream (`pas/poavpk.pas`), read as any other. `poa_vorbis_decompress`
+gives back the audio packets of the one stream it holds, after its three
+header packets: that rule, and the meaning of the function's arguments,
+do not change.
+
+## The command line
+
+`doc/CLI.md`: the commands, the options and the exit codes (0, 1, 2, 3)
+are the family's. An option may be added; one that exists keeps its
+meaning.

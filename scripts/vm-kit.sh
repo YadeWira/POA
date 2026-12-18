@@ -18,6 +18,9 @@ rm -rf "$OUT/w64/7z/Codecs" "$OUT/w32/7z/Codecs"
 for a in w64 w32; do
   mkdir -p "$OUT/$a/s"
   cp "$HERE"/tests/ogg/{vorbis_click.ogg,vorbis_q3_8000_mono.ogg,vorbis_chained.ogg,vorbis_51.ogg,opus_16k_mono.opus,speex_16k.spx,theora_vorbis.ogv,vorbis_q6_44k_st.ogg} "$OUT/$a/s/"
+  mkdir -p "$OUT/$a/r"
+  cp "$HERE"/tests/poa1/*.poa "$OUT/$a/r/"
+  for f in "$HERE"/tests/poa1/*.poa; do b=$(basename "$f" .poa); cp "$HERE/tests/ogg/$b" "$OUT/$a/r/$b"; done
   cp "$HERE/scripts/vm-test.bat" "$OUT/$a/test.bat"
   (cd "$OUT/$a" && zip -qr "../$a.zip" .)
 done
