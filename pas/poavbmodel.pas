@@ -77,6 +77,8 @@ type
     Fl: array[0..255] of TFloorTrack;
     CurvesReady: Boolean;
     PriorSt: Integer;                 { stretched codebook probability of a 1, an input of the mixer }
+    PriorP: Integer;                  { the same, not stretched (for VbStats); a field, not a
+                                        global: threads that each code a stream would share it }
     { residue values per position of the residue's own vector domain
       (interleaved for type 2), all passes so far, this packet and the
       last packet of each block size }
@@ -135,7 +137,6 @@ var
   VbApm: Integer = 1;
   DigCost, DigPrior: array[0..7] of Double;
   DigN: array[0..7] of Int64;
-  PriorP: Integer;
   VbMixRate: Integer = 4;
   VbCost: array[TVbTag] of Double;
   VbCount: array[TVbTag] of Int64;
