@@ -47,7 +47,7 @@ for f in tests/poa*/*.poa; do
     || { echo "FAIL: $f does not extract to tests/ogg/$o"; exit 1; }
   nref=$((nref + 1))
 done
-[ "$nref" -ge 28 ] || { echo "FAIL: only $nref reference files"; exit 1; }
+[ "$nref" -ge 31 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
 # reads (doc/STABILITY.md); one with them, as format 2; one with Theora,

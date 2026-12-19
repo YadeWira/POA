@@ -48,7 +48,9 @@ format, and the old one keeps decoding as it did.
 `tests/poa1/` holds 13 files written by 0.1.0, one per kind of stream
 (Vorbis mono, 5.1 and chained, with JPEG and PNG covers, silence; Opus
 CELT, with a cover; FLAC, Speex, Theora); `tests/poa2/` holds 15 written
-by 0.2.0 (the same, and Opus SILK and hybrid). `.github/test.sh` extracts
+by 0.2.0 (the same, and Opus SILK and hybrid); `tests/poa3/` holds 3
+written by 0.3.0 (Theora, Speex and FLAC, which format 3 is the first to
+model). `.github/test.sh` extracts
 each on the six platforms and compares it with its original. A later
 format adds its own folder and keeps these.
 

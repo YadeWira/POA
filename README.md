@@ -146,20 +146,20 @@ backups) or authenticate it (the hash catches accidents).
 
 One archive of a mixed folder (58 Ogg files of a sample corpus, 73 MB,
 and 40 documents, images, texts and programs, 24 MB), 8 threads, every
-file extracted and compared, 18/12/2026: 7-Zip 25.01 with POA's
-plugin (`-m0=POA -m1=LZMA2`), 7-Zip alone (`-mx=9`) and zpaq 7.15
-(`-m5`).
+file extracted and compared: 7-Zip 25.01 with POA 0.3.0's plugin
+(`-m0=POA -m1=LZMA2`, 19/12/2026), 7-Zip alone (`-mx=9`) and zpaq 7.15
+(`-m5`) (18/12/2026).
 
 | | 7-Zip + POA | 7-Zip `-mx=9` | zpaq `-m5` |
 |---|---|---|---|
-| size (97.3 MB in) | **75.55 MB (77.62%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
-| write / extract | 98.7 / 57.7 s | **10.2 / 1.9 s** | 343.2 / 326.6 s |
+| size (97.3 MB in) | **69.59 MB (71.50%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
+| write / extract | 130.8 / 49.4 s | **10.2 / 1.9 s** | 343.2 / 326.6 s |
 
-7-Zip with POA's plugin is 3.7% smaller than 7-Zip alone and 1.6% smaller
-than zpaq's slowest method, and three to six times faster than zpaq. Most
-of the Ogg bytes of this folder are Theora video (48 of 73 MB), which POA
-0.2.0 did not yet read to its symbols; on the audio alone (11.6 MB of Vorbis,
-7.7 of Opus, 6.3 of Speex) POA's part is 9% smaller than 7-Zip's.
+7-Zip with POA's plugin is 11.3% smaller than 7-Zip alone and 9.4%
+smaller than zpaq's slowest method, and three to seven times faster than
+zpaq. Most of the Ogg bytes of this folder are Theora video (48 of 73 MB),
+which 0.3.0 is the first to read to its symbols (0.2.0's plugin gave
+77.62% here).
 
 ## In 7-Zip and zpaq-std
 
