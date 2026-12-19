@@ -59,9 +59,12 @@ comes back byte for byte, and nothing is written unless it verified.
   [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
   [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB
   JPEG cover: 60%).
-- **FLAC, Speex, Theora**: their packets through a byte model that
-  predicts each packet from the earlier ones (13 Theora videos: 87.90%,
-  where 7-Zip `-mx=9` gives 89.5%); not yet to their symbols.
+- **Theora** video (since 0.3.0): each frame read to its symbols (block
+  flags, modes, motion vectors, DCT tokens) with the codebooks of its
+  stream's setup header, through a context model: 13 Theora videos
+  (47.8 MB) to 77.00%, where 0.2.0 gave 87.90% and 7-Zip `-mx=9` 89.5%.
+- **FLAC, Speex**: their packets through a byte model that predicts each
+  packet from the earlier ones; not yet to their symbols.
 
 A file POA does not make smaller is stored as it is (30 bytes larger); a
 file with no Ogg page is refused. `poa info` says what POA does with a
@@ -149,7 +152,7 @@ plugin (`-m0=POA -m1=LZMA2`), 7-Zip alone (`-mx=9`) and zpaq 7.15
 7-Zip with POA's plugin is 3.7% smaller than 7-Zip alone and 1.6% smaller
 than zpaq's slowest method, and three to six times faster than zpaq. Most
 of the Ogg bytes of this folder are Theora video (48 of 73 MB), which POA
-does not yet read to its symbols; on the audio alone (11.6 MB of Vorbis,
+0.2.0 did not yet read to its symbols; on the audio alone (11.6 MB of Vorbis,
 7.7 of Opus, 6.3 of Speex) POA's part is 9% smaller than 7-Zip's.
 
 ## In 7-Zip and zpaq-std

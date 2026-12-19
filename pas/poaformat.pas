@@ -16,7 +16,11 @@
        exact through the Opus model (poaopmodel): a CELT frame (poaopus),
        and from format 2 a SILK-only or hybrid one (poasilk; the bytes of
        a redundant CELT frame at its end as bytes). Format 1 kept SILK and
-       hybrid packets as bytes; its streams decode as they were. An Opus
+       hybrid packets as bytes; its streams decode as they were. From
+       format 3 a Theora frame that comes back exact goes through the
+       Theora model (poatheora reads it with the codebooks of its stream's
+       setup header, poathmodel codes its symbols; the bytes after them as
+       bytes). An Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -35,12 +39,13 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
-    SILK and hybrid Opus frames as bytes, format 2 models them }
-  POA_FORMAT = 2;
+    SILK and hybrid Opus frames as bytes, format 2 models them, format 3
+    models Theora frames }
+  POA_FORMAT = 3;
   POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
@@ -56,6 +61,7 @@ type
     OpusFrames, OpusRawFrames: SizeInt;   { CELT frames through the model, and kept as bytes }
     SilkFrames, SilkRawFrames: SizeInt;   { SILK-only and hybrid frames, the same }
     OpusRepeats: SizeInt;                 { Opus packets equal to an earlier one }
+    TheoraFrames, TheoraRawFrames: SizeInt;   { Theora frames through the model, and kept as bytes }
     Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
 
@@ -104,6 +110,8 @@ type
     Vs: TVorbisSetup;
     PrevBlock: Integer;         { block size of the previous audio packet, 0 = none }
     Seen: array of SizeInt;     { Opus: the last packet with each content hash, -1 none }
+    Th: TThSetup;               { Theora: the headers read (nil until the ident) }
+    ThReady: Boolean;           { Theora: the setup read too }
   end;
 
   TCoder = class
@@ -113,6 +121,8 @@ type
     VmSrc: TVbModelSource;
     Om: TOpModel;
     Oc: TOpCoder;
+    Tm: TThModel;
+    Tc: TThCoder;               { the Theora reader, of one stream at a time }
     Streams: array of TStreamInfo;
     States: array of TCodecState;
     Stats: TPoaStats;
@@ -123,10 +133,11 @@ type
     OutCap, Budget: QWord;
     { the format of the stream (decoding: the header's) }
     Format: Integer;
-    { encoding: a SILK or hybrid packet went to CodeOpus, which format 1
-      does not do; without one the stream is format 1's, byte for byte,
-      and is written as format 1 (a release that reads only 1 opens it) }
-    UsedFormat2: Boolean;
+    { encoding: the oldest format that holds the stream. A SILK or hybrid
+      packet went to CodeOpus (format 2), a Theora frame's flag was coded
+      (format 3); without them the stream is format 1's, byte for byte, and
+      is written as format 1 (a release that reads only 1 opens it) }
+    NeedFormat: Integer;
     constructor Create(size: QWord);
     destructor Destroy; override;
     procedure CodeStreams;
@@ -136,6 +147,9 @@ type
     procedure CodeCovers(const pk: TPacket; var c: TCovers);
     procedure CodeOpus(var pk: TPacket);
     procedure CodeSome(var pk: TPacket; off, n, salt: SizeInt);
+    procedure CodeTheora(k: Integer; var pk: TPacket);
+    function TheoraCoder(k: Integer): TThCoder;
+    procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
   end;
 
 { ---- the coder ---- }
@@ -145,6 +159,7 @@ begin
   inherited Create;
   TabBits := TableBits(size);
   Format := POA_FORMAT;
+  NeedFormat := 1;
   Side := TSideModels.Create(TabBits);
   Side.SetDict(@VORBIS_DICT[0], Length(VORBIS_DICT));
   Vm := nil;
@@ -154,7 +169,11 @@ begin
 end;
 
 destructor TCoder.Destroy;
+var k: SizeInt;
 begin
+  Tc.Free;
+  for k := 0 to High(States) do States[k].Th.Free;
+  Tm.Free;
   Side.Free;
   Vm.Free;
   VmSrc.Free;
@@ -312,7 +331,9 @@ const
   KIND_RAW = 0;
   KIND_VORBIS = 1;
   KIND_OPUS = 2;
+  KIND_THEORA = 3;
   OPUS_MAX_PACKET = 1 shl 20;
+  THEORA_MAX_PACKET = 1 shl 26;
 
 { pk[off..off+n-1] as bytes (decoding: pk is already its full length). }
 procedure TCoder.CodeSome(var pk: TPacket; off, n, salt: SizeInt);
@@ -424,6 +445,85 @@ begin
   CodeSome(pk, n - fr.PadLen, fr.PadLen, 1103);
 end;
 
+{ Theora's ident and setup headers (coded as bytes) give the frames'
+  geometry and codebooks; from both, the frames can go through the model. }
+procedure TCoder.NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
+begin
+  if (idx > 2) or (Length(pk) = 0) then Exit;
+  with States[k] do
+    if idx = 0 then
+    begin
+      if TheoraHeaderType(@pk[0], Length(pk)) <> $80 then Exit;
+      Th := TThSetup.Create;
+      if not Th.ReadIdent(pk[0], Length(pk)) then FreeAndNil(Th);
+    end
+    else if (idx = 2) and (Th <> nil) then
+    begin
+      if TheoraHeaderType(@pk[0], Length(pk)) <> $82 then Exit;
+      ThReady := Th.ReadSetup(pk[0], Length(pk));
+    end;
+end;
+
+{ The reader for stream k's frames. One at a time: another stream's is
+  freed with its geometry, so a file with many streams holds one. }
+function TCoder.TheoraCoder(k: Integer): TThCoder;
+begin
+  if (Tc = nil) or (Tc.Setup <> States[k].Th) then
+  begin
+    if Tc <> nil then
+    begin
+      Tc.Setup.FreeGeometry;
+      FreeAndNil(Tc);
+    end;
+    Tc := TThCoder.Create(States[k].Th);
+  end;
+  Result := Tc;
+end;
+
+{ A Theora frame that comes back exact: its length, its symbols through the
+  model, then the bytes after them. }
+procedure TCoder.CodeTheora(k: Integer; var pk: TPacket);
+var
+  n, used: SizeInt;
+  c: TThCoder;
+begin
+  n := Side.CodeNum(Ac, Length(pk), 207);
+  if not Ac.Encoding then
+  begin
+    if (n < 1) or (n > THEORA_MAX_PACKET) or (QWord(n) > Budget) then
+      raise EPoaFormat.Create('damaged stream (Theora length)');
+    Dec(Budget, n);
+    pk := nil;
+    SetLength(pk, n);
+    FillChar(pk[0], n, 0);
+  end;
+  if Tm = nil then
+  begin
+    if TabBits < 20 then Tm := TThModel.Create(TabBits) else Tm := TThModel.Create(20);
+    Tm.Ac := @Ac;
+  end;
+  c := TheoraCoder(k);
+  c.Hook := Tm;
+  try
+    if Ac.Encoding then c.InitDecode(@pk[0], n) else c.InitEncode(n);
+    Tm.StartFrame(c);
+    c.Frame;
+    Tm.EndFrame(c);
+    if not Ac.Encoding then
+    begin
+      if not c.TailZero then raise ETheora.Create('bits past the end');
+      used := c.OutBytes;
+      if used > n then used := n;
+      Move(c.Out[0], pk[0], used);
+    end;
+  except
+    on e: ETheora do raise EPoaFormat.Create('damaged stream (Theora frame: ' + e.Message + ')');
+  end;
+  used := c.OutBytes;
+  if used < n then CodeSome(pk, used, n - used, 1110);
+  Inc(Stats.TheoraFrames);
+end;
+
 const
   OPUS_SEEN = 4096;
 
@@ -498,13 +598,26 @@ begin
       if (OpusIsCelt(pk[0]) or (Format >= 2)) and OpusFrames(pk, Length(pk), fr) then
       begin
         kind := KIND_OPUS;
-        if not OpusIsCelt(pk[0]) then UsedFormat2 := True;
+        if not OpusIsCelt(pk[0]) and (NeedFormat < 2) then NeedFormat := 2;
       end;
     if Side.CodeFlag(Ac, Ord(kind = KIND_OPUS), 200) <> 0 then
     begin
       CodeOpus(pk);
       Exit;
     end;
+  end;
+  { a Theora frame: through the model when it comes back exact }
+  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format >= 3) and States[k].ThReady then
+  begin
+    if Ac.Encoding and (Length(pk) > 0) and (pk[0] and $80 = 0) then
+      if TheoraRoundTrip(TheoraCoder(k), @pk[0], Length(pk)) then kind := KIND_THEORA;
+    NeedFormat := 3;
+    if Side.CodeFlag(Ac, Ord(kind = KIND_THEORA), 206) <> 0 then
+    begin
+      CodeTheora(k, pk);
+      Exit;
+    end;
+    Inc(Stats.TheoraRawFrames);
   end;
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
@@ -602,7 +715,9 @@ begin
     if Streams[k].Codec = ocVorbis then Inc(Stats.VorbisRaw) else Inc(Stats.OtherPackets);
   end;
   if Streams[k].Codec = ocVorbis then
-    NoteVorbisPacket(k, pk, idx);
+    NoteVorbisPacket(k, pk, idx)
+  else if Streams[k].Codec = ocTheora then
+    NoteTheoraPacket(k, pk, idx);
 end;
 
 procedure TCoder.CodeStreams;
@@ -1015,7 +1130,7 @@ begin
     CodePages(cd, a, sc, ps, dummy, dl);
     body := cd.Ac.Finish;
     st := cd.Stats;
-    if cd.UsedFormat2 then fmt := 2 else fmt := 1;
+    fmt := cd.NeedFormat;
     st.Streams := Length(cd.Streams);
   finally
     cd.Free;

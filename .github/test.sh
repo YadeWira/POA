@@ -25,6 +25,8 @@ step "$T/test_vbmodel" tests/ogg/*.og?
 step "$T/test_opus" tests/ogg/*.opus
 step "$T/test_silk" tests/ogg/*.opus
 step "$T/test_opmodel" tests/ogg/*.opus
+step "$T/test_theora" tests/ogg/*.ogv
+step "$T/test_thmodel" tests/ogg/*.ogv
 step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
 step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
@@ -44,14 +46,14 @@ done
 [ "$nref" -ge 28 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
-# reads (doc/STABILITY.md); one with them, as format 2
-for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2; do
+# reads (doc/STABILITY.md); one with them, as format 2; one with Theora, 3
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
   [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
 done
-echo "the oldest format that holds a file: 1 without SILK, 2 with"
+echo "the oldest format that holds a file: 1 without SILK or Theora, 2 with SILK, 3 with Theora"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)
