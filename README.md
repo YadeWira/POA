@@ -178,8 +178,21 @@ The same library is a C API (`poa.h`) for any program, also for Vorbis
 packets without Ogg, as games keep them in FMOD's FSB5 banks
 (`poa_vorbis_*`: 452 sounds of a game, 89.1% of their data).
 
-**[zpaq-std](https://github.com/YadeWira/zpaq-std)**: no POA plugin yet
-([details][wPlugin]).
+**[zpaq-std](https://github.com/YadeWira/zpaq-std)** (since 0.4.0): put
+the `poa.so` (`poa.dll`; `poa32.dll` for a 32-bit zpaq-std) of
+`poa-<version>-zpaqstd-<platform>` in the `codecs` folder next to zpaq-std,
+and
+
+```sh
+zpaq-std a music.zpaq music/ -sae:poa:poa1   # -sat: every block also decoded by its ZPAQL
+```
+
+Its codec, **poa1**, takes Ogg files with Vorbis audio (no Opus, FLAC,
+Speex or Theora: those go as `-m` says) with POA's Vorbis model. Every
+block carries poa1's decoder in ZPAQL (33 KB), so zpaq-std without the
+plugin, and zpaq 7.15, extract the archive too, at about 65 KB/s. 45 Ogg
+files of the corpus (9.6 MB): 82.7% ([details](doc/ZPAQSTD.md),
+[wiki][wPlugin]).
 
 ## Reporting a bug
 

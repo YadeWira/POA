@@ -68,6 +68,16 @@ gives back the audio packets of the one stream it holds, after its three
 header packets: that rule, and the meaning of the function's arguments,
 do not change.
 
+## zpaq-std's poa1
+
+The zpaq-std plugin's codec `poa1` (`doc/ZPAQSTD.md`) is **frozen from
+0.4.0**, already before 0.9.0, as the family's zpaq-std codecs are: its
+stream, the files it takes and its ZPAQL decoder (`pas/plugin/poa1zpaql.inc`)
+stay byte for byte, because every block of a zpaq archive carries the
+decoder that reads it. A better model, or more files taken, is a new codec
+name; `poa1` stays in the plugin, so that archives it wrote keep
+extracting with or without the plugin.
+
 ## The command line
 
 `doc/CLI.md`: the commands, the options and the exit codes (0, 1, 2, 3)

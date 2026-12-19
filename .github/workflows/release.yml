@@ -1,10 +1,12 @@
 # A release's binaries, built on each platform POA supports (the same six as
-# CI): the poa command and libpoa (the C library and 7-Zip plugin), checked
+# CI): the poa command, libpoa (the C library and 7-Zip plugin) and the
+# zpaq-std plugin (codec poa1), checked
 # first by .github/test.sh (every sample of the repository back byte for
 # byte, the reference files of earlier releases, the layer tests, poa
 # selftest, libpoa's C test), then packed and uploaded to the GitHub release
 # of the tag, which is made if it does not exist yet, with SHA256SUMS of
-# every file it then holds. As PPA's and PJA's release.yml.
+# every file it then holds, and the sources' tarball zpaq-std vendors
+# (tools/zpaqstd_tarball.sh). As PPA's and PJA's release.yml.
 #
 # A tag v* runs it; for a tag that already exists, run it by hand with the
 # tag's name.
@@ -83,12 +85,16 @@ jobs:
           V=${TAG#v}; P=${{ matrix.platform }}
           case $P in windows-*) EXE=.exe ;; *) EXE= ;; esac
           case $P in windows-*) LIB=poa.dll ;; macos-*) LIB=poa.dylib ;; *) LIB=poa.so ;; esac
-          CLI=poa-$V-$P; LIBP=poa-$V-lib-$P
-          mkdir -p dist "$CLI" "$LIBP"
+          CLI=poa-$V-$P; LIBP=poa-$V-lib-$P; ZSP=poa-$V-zpaqstd-$P
+          mkdir -p dist "$CLI" "$LIBP" "$ZSP/codecs"
           cp build/ci/poa$EXE README.md LICENSE NOTICE doc/CLI.md "$CLI/"
           # libpoa: the C library and 7-Zip / 7-Zip-zstd plugin
           cp build/ci/lib/$LIB pas/lib/poa.h doc/LIBRARY.md LICENSE NOTICE "$LIBP/"
-          for d in "$CLI" "$LIBP"; do
+          # the zpaq-std plugin: codecs/poa.so (poa.dll, poa32.dll, poa.dylib)
+          cp build/ci/plugin/poa*.so build/ci/plugin/poa*.dll build/ci/plugin/poa*.dylib "$ZSP/codecs/" 2> /dev/null || true
+          ls "$ZSP/codecs" | grep -q . || { echo "no zpaq-std plugin built"; exit 1; }
+          cp doc/ZPAQSTD.md LICENSE NOTICE "$ZSP/"
+          for d in "$CLI" "$LIBP" "$ZSP"; do
             # libopus's range coder and CELT tables (the Opus model)
             cp doc/opus-COPYING "$d/LICENSE-libopus"
             # PJA (JPEG covers) and PPA (PNG covers), with what PPA carries
@@ -99,7 +105,7 @@ jobs:
             cp vendor/ppa/vendor/libdeflate/COPYING "$d/LICENSE-libdeflate"
             cp vendor/ppa/vendor/zopfli/COPYING "$d/LICENSE-zopfli"
           done
-          for d in "$CLI" "$LIBP"; do
+          for d in "$CLI" "$LIBP" "$ZSP"; do
             case $P in
               windows-*) 7z a -tzip -bso0 "dist/$d.zip" "$d" ;;
               macos-*) tar --uid 0 --gid 0 -czf "dist/$d.tar.gz" "$d" ;;
@@ -147,6 +153,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.TAG }}
+          fetch-depth: 0
       - uses: actions/download-artifact@v4
         with:
           pattern: rel-*
@@ -157,6 +164,8 @@ jobs:
           gh release view "$TAG" > /dev/null 2>&1 \
             || gh release create "$TAG" --verify-tag --title "POA ${TAG#v}" \
                  --notes "POA ${TAG#v}. The formats are not frozen before 0.9.0: every later release reads what this one writes, but a file a later release writes may not open in this one. The Linux builds need glibc 2.34 or later (Debian 12, Ubuntu 22.04, RHEL 9 and newer)."
+          # the sources zpaq-std vendors, at the tag
+          tools/zpaqstd_tarball.sh dist "$TAG"
           gh release upload "$TAG" dist/* --clobber
           mkdir all
           gh release download "$TAG" --dir all --pattern 'poa-*'
