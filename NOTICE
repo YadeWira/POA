@@ -16,6 +16,11 @@ author) recompresses the PNG cover art; it carries libdeflate (MIT) and
 zopfli (Apache-2.0) in vendor/ppa/vendor, and its own third-party notes are
 in vendor/ppa/NOTICE.
 
+The zpaq-std plugin's ZPAQL decoder (pas/plugin/zpaql) is compiled by
+zpaqlc, and tested with zpaqlvm (tools/zpaql), both from PJA
+(https://github.com/YadeWira/PJA, tools/zpaql, commit ccf7caf, MIT, same
+author).
+
 balrogg (https://github.com/iczelia/balrogg, GPL-3.0) was studied as a
 reference for what lossless Vorbis/Opus recompression can achieve. No code
 from it is used, copied or translated in POA.
