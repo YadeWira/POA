@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poacpu, poaformat, poasysinfo, pjamodel, poaogg, poavpk;
+  Classes, SysUtils, poathread, poacpu, poaformat, poasysinfo, pjamodel, poaogg, poavpk;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -212,9 +212,12 @@ end;
 
 type
   { the filter's pool: threads that take the jobs in the order they come
-    and run them; the filter waits for each one in its own order }
+    and run them; the filter waits for each one in its own order. Joined
+    with TJoinThread.Join: TThread.WaitFor on the host's main thread took
+    up to 100 ms per worker (pea found it in PEA's library), so every
+    poa_filter_encode or _decode lasted at least 100 ms }
   TPool = class;
-  TPoolThread = class(TThread)
+  TPoolThread = class(TJoinThread)
     pool: TPool;
     procedure Execute; override;
   end;
@@ -290,7 +293,7 @@ begin
       for k := 0 to High(p.workers) do
         if p.workers[k] <> nil then begin
           RTLEventSetEvent(p.work);
-          if not p.workers[k].Suspended then p.workers[k].WaitFor;
+          if not p.workers[k].Suspended then p.workers[k].Join;
           p.workers[k].Free;
         end;
     end;
@@ -325,7 +328,7 @@ begin
   LeaveCriticalSection(p.lock);
   for k := 0 to High(p.workers) do begin
     RTLEventSetEvent(p.work);
-    p.workers[k].WaitFor;
+    p.workers[k].Join;
     p.workers[k].Free;
   end;
   RTLEventDestroy(p.work);
