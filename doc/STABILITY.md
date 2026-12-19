@@ -30,12 +30,13 @@ reader's is a newer POA's.
 |---|---|---|---|
 | 1 | 0.1.0 | every release | the Ogg pages rebuilt from their packets; Vorbis audio packets through the Vorbis model (12 inputs, tables of 2^20); Vorbis headers against the dictionary `pas/poadict.inc`; Opus CELT frames through the Opus model, a repeated Opus packet as a reference; JPEG covers through PJA 0.9.15's stream 7 and PNG covers through PPA 0.7.3's stream; everything else as bytes |
 | 2 | 0.2.0 | 0.2.0 and later | format 1, and SILK-only and hybrid Opus frames through the Opus model (their SILK layer read to its symbols, the CELT layer of a hybrid frame from band 17; a redundant CELT frame as bytes) where format 1 kept them as bytes |
-| 3 | 0.3.0 | 0.3.0 and later | format 2, and Theora frames through the Theora model (`pas/poatheora.pas` reads a frame to its symbols with the codebooks of its stream's setup header; `pas/poathmodel.pas`, 8 inputs, tables of 2^20; the bytes after the symbols as bytes) where format 2 kept them as bytes |
+| 3 | 0.3.0 | 0.3.0 and later | format 2, and Theora frames through the Theora model (`pas/poatheora.pas` reads a frame to its symbols with the codebooks of its stream's setup header; `pas/poathmodel.pas`, 8 inputs, tables of 2^20; the bytes after the symbols as bytes), and Speex packets through the Speex model (`pas/poaspeex.pas` reads a packet to its fields with the mode of its stream's header; `pas/poasxmodel.pas`, 8 inputs, tables of 2^20), where format 2 kept both as bytes |
 
 From 0.2.1 a file is written in the oldest format that holds it: one
 without SILK or hybrid Opus packets is format 1, byte for byte what 0.1.0
 writes, and 0.1.0 opens it (0.2.0 wrote format 2 for every file). From
-0.3.0, a file with a Theora stream whose headers POA reads is format 3;
+0.3.0, a file with a Theora stream whose headers POA reads, or a Speex
+stream whose header it reads, is format 3;
 any other is written as before (format 1 or 2), byte for byte.
 
 A format's dictionary (`pas/poadict.inc`), its models (contexts, tables,

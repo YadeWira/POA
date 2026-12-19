@@ -63,8 +63,12 @@ comes back byte for byte, and nothing is written unless it verified.
   flags, modes, motion vectors, DCT tokens) with the codebooks of its
   stream's setup header, through a context model: 13 Theora videos
   (47.8 MB) to 77.00%, where 0.2.0 gave 87.90% and 7-Zip `-mx=9` 89.5%.
-- **FLAC, Speex**: their packets through a byte model that predicts each
-  packet from the earlier ones; not yet to their symbols.
+- **Speex** voice (since 0.3.0): each packet read to its fields (LSP,
+  pitch, gains, codebook indices, in every layer) with the mode of its
+  stream's header, through a context model: 5 Speex files (6.3 MB) to
+  77.62%, where 0.2.1 gave 89.45%.
+- **FLAC**: its packets through a byte model that predicts each packet
+  from the earlier ones; not yet to its symbols.
 
 A file POA does not make smaller is stored as it is (30 bytes larger); a
 file with no Ogg page is refused. `poa info` says what POA does with a

@@ -20,7 +20,8 @@
        format 3 a Theora frame that comes back exact goes through the
        Theora model (poatheora reads it with the codebooks of its stream's
        setup header, poathmodel codes its symbols; the bytes after them as
-       bytes). An Opus
+       bytes), and so does a Speex packet (poaspeex reads its fields with
+       the mode of its stream's header, poasxmodel codes them). An Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -39,7 +40,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -62,6 +63,7 @@ type
     SilkFrames, SilkRawFrames: SizeInt;   { SILK-only and hybrid frames, the same }
     OpusRepeats: SizeInt;                 { Opus packets equal to an earlier one }
     TheoraFrames, TheoraRawFrames: SizeInt;   { Theora frames through the model, and kept as bytes }
+    SpeexPackets, SpeexRawPackets: SizeInt;   { Speex packets through the model, and kept as bytes }
     Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
 
@@ -112,6 +114,8 @@ type
     Seen: array of SizeInt;     { Opus: the last packet with each content hash, -1 none }
     Th: TThSetup;               { Theora: the headers read (nil until the ident) }
     ThReady: Boolean;           { Theora: the setup read too }
+    Sx: TSxSetup;               { Speex: what its header says }
+    SxReady: Boolean;           { Speex: the header read }
   end;
 
   TCoder = class
@@ -123,6 +127,8 @@ type
     Oc: TOpCoder;
     Tm: TThModel;
     Tc: TThCoder;               { the Theora reader, of one stream at a time }
+    SpxM: TSxModel;
+    SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
     Streams: array of TStreamInfo;
     States: array of TCodecState;
     Stats: TPoaStats;
@@ -134,8 +140,8 @@ type
     { the format of the stream (decoding: the header's) }
     Format: Integer;
     { encoding: the oldest format that holds the stream. A SILK or hybrid
-      packet went to CodeOpus (format 2), a Theora frame's flag was coded
-      (format 3); without them the stream is format 1's, byte for byte, and
+      packet went to CodeOpus (format 2), a Theora frame's or Speex
+      packet's flag was coded (format 3); without them the stream is format 1's, byte for byte, and
       is written as format 1 (a release that reads only 1 opens it) }
     NeedFormat: Integer;
     constructor Create(size: QWord);
@@ -150,6 +156,8 @@ type
     procedure CodeTheora(k: Integer; var pk: TPacket);
     function TheoraCoder(k: Integer): TThCoder;
     procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
+    procedure CodeSpeex(k: Integer; var pk: TPacket);
+    function SpeexCoder(k: Integer): TSxCoder;
   end;
 
 { ---- the coder ---- }
@@ -172,6 +180,8 @@ destructor TCoder.Destroy;
 var k: SizeInt;
 begin
   Tc.Free;
+  SpxC.Free;
+  SpxM.Free;
   for k := 0 to High(States) do States[k].Th.Free;
   Tm.Free;
   Side.Free;
@@ -332,6 +342,8 @@ const
   KIND_VORBIS = 1;
   KIND_OPUS = 2;
   KIND_THEORA = 3;
+  KIND_SPEEX = 4;
+  SPEEX_MAX_PACKET = 1 shl 20;
   OPUS_MAX_PACKET = 1 shl 20;
   THEORA_MAX_PACKET = 1 shl 26;
 
@@ -524,6 +536,55 @@ begin
   Inc(Stats.TheoraFrames);
 end;
 
+{ The Speex reader, set to stream k's header. }
+function TCoder.SpeexCoder(k: Integer): TSxCoder;
+begin
+  if SpxC = nil then SpxC := TSxCoder.Create(States[k].Sx);
+  SpxC.Setup := States[k].Sx;
+  Result := SpxC;
+end;
+
+{ A Speex packet that comes back exact: its length, its fields through the
+  model, then the bytes after them. }
+procedure TCoder.CodeSpeex(k: Integer; var pk: TPacket);
+var
+  n, used: SizeInt;
+  c: TSxCoder;
+begin
+  n := Side.CodeNum(Ac, Length(pk), 208);
+  if not Ac.Encoding then
+  begin
+    if (n < 1) or (n > SPEEX_MAX_PACKET) or (QWord(n) > Budget) then
+      raise EPoaFormat.Create('damaged stream (Speex length)');
+    Dec(Budget, n);
+    pk := nil;
+    SetLength(pk, n);
+    FillChar(pk[0], n, 0);
+  end;
+  if SpxM = nil then
+  begin
+    if TabBits < 20 then SpxM := TSxModel.Create(TabBits) else SpxM := TSxModel.Create(20);
+    SpxM.Ac := @Ac;
+  end;
+  c := SpeexCoder(k);
+  c.Hook := SpxM;
+  try
+    if Ac.Encoding then c.InitDecode(@pk[0], n) else c.InitEncode(n);
+    c.Packet;
+    if not Ac.Encoding then
+    begin
+      used := c.OutBytes;
+      if used > n then raise ESpeex.Create('fields past the end');
+      Move(c.Out[0], pk[0], used);
+    end;
+  except
+    on e: ESpeex do raise EPoaFormat.Create('damaged stream (Speex packet: ' + e.Message + ')');
+  end;
+  used := c.OutBytes;
+  if used < n then CodeSome(pk, used, n - used, 1111);
+  Inc(Stats.SpeexPackets);
+end;
+
 const
   OPUS_SEEN = 4096;
 
@@ -618,6 +679,20 @@ begin
       Exit;
     end;
     Inc(Stats.TheoraRawFrames);
+  end;
+  { a Speex packet: through the model when it comes back exact }
+  if (Streams[k].Codec = ocSpeex) and (Format >= 3) and States[k].SxReady and
+     (idx >= 2 + States[k].Sx.Extra) then
+  begin
+    if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= SPEEX_MAX_PACKET) then
+      if SpeexRoundTrip(SpeexCoder(k), @pk[0], Length(pk)) then kind := KIND_SPEEX;
+    NeedFormat := 3;
+    if Side.CodeFlag(Ac, Ord(kind = KIND_SPEEX), 209) <> 0 then
+    begin
+      CodeSpeex(k, pk);
+      Exit;
+    end;
+    Inc(Stats.SpeexRawPackets);
   end;
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
@@ -717,7 +792,9 @@ begin
   if Streams[k].Codec = ocVorbis then
     NoteVorbisPacket(k, pk, idx)
   else if Streams[k].Codec = ocTheora then
-    NoteTheoraPacket(k, pk, idx);
+    NoteTheoraPacket(k, pk, idx)
+  else if (Streams[k].Codec = ocSpeex) and (idx = 0) and (Length(pk) > 0) then
+    States[k].SxReady := SpeexReadHeader(@pk[0], Length(pk), States[k].Sx);
 end;
 
 procedure TCoder.CodeStreams;

@@ -38,6 +38,14 @@ and the setup header's codebooks) follows libtheora 1.2
 decinfo.c). libtheora is Copyright (C) 2002-2009 Xiph.org Foundation,
 distributed under the BSD license in doc/theora-COPYING.
 
+The Speex packet reading in pas/poaspeex.pas (which fields a packet holds,
+their order and widths, from the submode tables and the in-band messages)
+follows libspeex 1.2 (https://www.speex.org, libspeex/nb_celp.c,
+sb_celp.c, modes.c, modes_wb.c, quant_lsp.c, ltp.c, cb_search.c,
+speex_callbacks.c). libspeex is Copyright 2002-2008 Xiph.org Foundation,
+Jean-Marc Valin, Copyright 2005-2007 Analog Devices Inc., distributed under
+the BSD license in doc/speex-COPYING.
+
 The Vorbis header dictionary (pas/poadict.inc, made by scripts/mkdict.py)
 holds setup headers written by libvorbis 1.3.7 (through ffmpeg), which is
 distributed under this license:
