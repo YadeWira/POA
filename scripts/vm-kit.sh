@@ -19,8 +19,11 @@ for a in w64 w32; do
   mkdir -p "$OUT/$a/s"
   cp "$HERE"/tests/ogg/{vorbis_click.ogg,vorbis_q3_8000_mono.ogg,vorbis_chained.ogg,vorbis_51.ogg,opus_16k_mono.opus,speex_16k.spx,theora_vorbis.ogv,vorbis_q6_44k_st.ogg} "$OUT/$a/s/"
   mkdir -p "$OUT/$a/r"
-  cp "$HERE"/tests/poa1/*.poa "$OUT/$a/r/"
-  for f in "$HERE"/tests/poa1/*.poa; do b=$(basename "$f" .poa); cp "$HERE/tests/ogg/$b" "$OUT/$a/r/$b"; done
+  # r/poaN/*.poa (one folder per format: the names repeat), r/<original>
+  for d in "$HERE"/tests/poa*/; do
+    n=$(basename "$d"); mkdir -p "$OUT/$a/r/$n"; cp "$d"*.poa "$OUT/$a/r/$n/"
+    for f in "$d"*.poa; do b=$(basename "$f" .poa); cp "$HERE/tests/ogg/$b" "$OUT/$a/r/$b"; done
+  done
   cp "$HERE/scripts/vm-test.bat" "$OUT/$a/test.bat"
   (cd "$OUT/$a" && zip -qr "../$a.zip" .)
 done

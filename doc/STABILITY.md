@@ -31,15 +31,17 @@ reader's is a newer POA's.
 | 1 | 0.1.0 | every release | the Ogg pages rebuilt from their packets; Vorbis audio packets through the Vorbis model (12 inputs, tables of 2^20); Vorbis headers against the dictionary `pas/poadict.inc`; Opus CELT frames through the Opus model, a repeated Opus packet as a reference; JPEG covers through PJA 0.9.15's stream 7 and PNG covers through PPA 0.7.3's stream; everything else as bytes |
 | 2 | 0.2.0 | 0.2.0 and later | format 1, and SILK-only and hybrid Opus frames through the Opus model (their SILK layer read to its symbols, the CELT layer of a hybrid frame from band 17; a redundant CELT frame as bytes) where format 1 kept them as bytes |
 
-Format 1's dictionary (`pas/poadict.inc`), its models (contexts, tables,
+A format's dictionary (`pas/poadict.inc`), its models (contexts, tables,
 mixers, APMs and their constants, bit for bit) and the vendored PJA and
-PPA streams it holds are part of it: changing any of them is format 2.
+PPA streams it holds are part of it: changing any of them is a new
+format, and the old one keeps decoding as it did.
 
 `tests/poa1/` holds 13 files written by 0.1.0, one per kind of stream
 (Vorbis mono, 5.1 and chained, with JPEG and PNG covers, silence; Opus
-CELT, with a cover; FLAC, Speex, Theora). `.github/test.sh` extracts each
-on the six platforms and compares it with its original. A later format
-adds `tests/poa2/` and keeps these.
+CELT, with a cover; FLAC, Speex, Theora); `tests/poa2/` holds 15 written
+by 0.2.0 (the same, and Opus SILK and hybrid). `.github/test.sh` extracts
+each on the six platforms and compares it with its original. A later
+format adds its own folder and keeps these.
 
 ## libpoa's filter stream
 

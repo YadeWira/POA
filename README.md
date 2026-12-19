@@ -53,8 +53,8 @@ comes back byte for byte, and nothing is written unless it verified.
   setups. 74 to 90% of a file at normal quality.
 - **Opus**: every frame read down to its symbols and coded with its own
   model. CELT (music), with libopus's bit allocation: 92 to 98% of real
-  music. SILK and hybrid (speech): 65 to 94% of a file, 79% over 18 speech
-  files where 0.1.0 gave 87%.
+  music. SILK and hybrid (speech, since 0.2.0): 65 to 94% of a file,
+  78.91% over 20 speech files (0.1.0 kept them as bytes: about 87%).
 - **Cover art** in comment headers: a JPEG through
   [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
   [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB
@@ -83,27 +83,33 @@ poa list packed/*.poa                    # sizes and hashes
 
 ## Against other compressors
 
-POA 0.1.0 against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
+POA 0.2.0 against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
 (f7f2ca7), the other lossless recompressor of Ogg Vorbis and Opus, at its
 default effort (`-8`) and its highest (`-20`), and xz and zstd for
 reference; one file at a time on one thread, each set's whole output
 against its input, every file extracted and compared (18/12/2026, Xeon
 E5-2697A v4; [details][wComp]).
 
-| set | files | size | POA 0.1.0 | balrogg `-8` | balrogg `-20` | xz `-9e` | zstd `-19` |
+| set | files | size | POA 0.2.0 | balrogg `-8` | balrogg `-20` | xz `-9e` | zstd `-19` |
 |---|---|---|---|---|---|---|---|
 | Vorbis, both take every file | 45 | 9.9 MB | 81.55% | 83.31% | **79.65%** | 98.55% | 98.49% |
-| Opus (music, speech, tones) | 11 | 7.7 MB | 89.97% | 92.58% | **87.64%** | 95.39% | 95.24% |
+| Opus (music, speech, tones) | 11 | 7.7 MB | 89.89% | 92.58% | **87.64%** | 95.39% | 95.24% |
+| Opus speech (SILK and hybrid: WhatsApp, Discord, Telegram, the RFC 6716 test vectors, libopus at 8 to 16 kb/s) | 20 | 1.8 MB | **78.91%** | 81.80% | 79.10% | 90.45% | 89.95% |
 
-| time, one thread | POA 0.1.0 | balrogg `-8` | balrogg `-20` |
+| time, one thread | POA | balrogg `-8` | balrogg `-20` |
 |---|---|---|---|
 | Vorbis: compress / extract | 102.0 / 54.2 s | **7.6 / 6.4 s** | 185.4 / 233.5 s |
 | Opus: compress / extract | 57.2 / 25.9 s | **2.9 / 2.5 s** | 87.6 / 86.0 s |
+| Opus speech: compress / extract | 20.7 / 8.1 s | **1.4 / 1.2 s** | 12.3 / 12.8 s |
 
-POA sits between balrogg's two ends. Against its default (`-8`) it is
-1.8 points smaller on Vorbis and 2.6 on Opus, and 8 to 20 times slower.
-Against its highest effort (`-20`) it is 1.9 points larger on Vorbis and
-2.3 on Opus, and three to four times faster to extract. Its models cost as
+(Vorbis and Opus timed with 0.1.0, whose Vorbis and CELT code 0.2.0
+keeps; speech timed with 0.2.0 on a busier machine, every tool alike.)
+
+POA sits between balrogg's two ends on music. Against its default (`-8`)
+it is 1.8 points smaller on Vorbis and 2.7 on Opus, and 8 to 20 times
+slower. Against its highest effort (`-20`) it is 1.9 points larger on
+Vorbis and 2.3 on Opus, and three to four times faster to extract. On
+Opus speech it is the smallest of the three. Its models cost as
 much to decode as to code (about 170 KB/s of Vorbis to extract on one
 thread), and `poa a` also extracts, to verify (`--no-verify` halves it).
 
@@ -112,7 +118,7 @@ thread), and `poa a` also extracts, to verify (`--no-verify` halves it).
 POA's first rule is that the original comes back byte for byte, or nothing
 is written. Against balrogg on the same files, 18/12/2026 ([how][wSafe]):
 
-| | POA 0.1.0 | balrogg 1.7.4 |
+| | POA | balrogg 1.7.4 |
 |---|---|---|
 | single-bit flips in the compressed file (1,200 over 3 Vorbis files): a wrong file given back without an error | **0** (all refused) | **0** (all refused) |
 | stores a check of the original | **BLAKE3-128** and the size | CRC-32C and the size |
@@ -131,13 +137,13 @@ backups) or authenticate it (the hash catches accidents).
 
 One archive of a mixed folder (58 Ogg files of a sample corpus, 73 MB,
 and 40 documents, images, texts and programs, 24 MB), 8 threads, every
-file extracted and compared, 18/12/2026: 7-Zip 25.01 with POA 0.1.0's
+file extracted and compared, 18/12/2026: 7-Zip 25.01 with POA's
 plugin (`-m0=POA -m1=LZMA2`), 7-Zip alone (`-mx=9`) and zpaq 7.15
 (`-m5`).
 
 | | 7-Zip + POA | 7-Zip `-mx=9` | zpaq `-m5` |
 |---|---|---|---|
-| size (97.3 MB in) | **75.56 MB (77.63%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
+| size (97.3 MB in) | **75.55 MB (77.62%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
 | write / extract | 98.7 / 57.7 s | **10.2 / 1.9 s** | 343.2 / 326.6 s |
 
 7-Zip with POA's plugin is 3.7% smaller than 7-Zip alone and 1.6% smaller

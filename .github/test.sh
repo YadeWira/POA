@@ -41,7 +41,7 @@ for f in tests/poa*/*.poa; do
     || { echo "FAIL: $f does not extract to tests/ogg/$o"; exit 1; }
   nref=$((nref + 1))
 done
-[ "$nref" -ge 13 ] || { echo "FAIL: only $nref reference files"; exit 1; }
+[ "$nref" -ge 28 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
