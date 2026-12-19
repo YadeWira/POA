@@ -34,4 +34,7 @@ for t in test_ogg test_vorbis test_vbmodel test_opus test_silk test_opmodel test
   $FPC -O1 $V -Fu"$HERE/pas" -FU"$OUT/tests/u" -o"$OUT/tests/$t$EXE" "$HERE/pas/tests/$t.pas" > "$OUT/fpc.log" 2>&1 \
     || { cat "$OUT/fpc.log"; exit 1; }
 done
+# poa1, the zpaq-std plugin's stream (pas/plugin)
+$FPC -O1 $V -Fu"$HERE/pas" -Fu"$HERE/pas/plugin" -Fi"$HERE/pas/plugin" -FU"$OUT/tests/u" -o"$OUT/tests/test_poa1$EXE" "$HERE/pas/tests/test_poa1.pas" > "$OUT/fpc.log" 2>&1 \
+  || { cat "$OUT/fpc.log"; exit 1; }
 echo "built $OUT/poa and $OUT/tests"

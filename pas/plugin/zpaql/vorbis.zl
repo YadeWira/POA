@@ -1,0 +1,921 @@
+"""Vorbis for ZPAQL (poavorbis.pas): the identification and setup headers
+read into records in H, and an audio packet walked with its symbols from
+the model (vbmodel.zl) and written back to its bits.
+
+One setup is live at a time (the streams are decoded one after another):
+its records are in the setup arena, H[arena ..], started afresh at each
+identification header.  A setup's records, all words:
+
+  book (BK words)  0 dims  1 entries  2 lengths  3 codes  4 used  5 tree
+     6 lookup type  7 lookup values  8 min  9 delta  10 sequence_p
+     11 multiplicands  12 grid  13 ValQ  14 ByRank  15 mass (a word per
+     dimension: the place of its cells, 2 words each: low, high)
+     16 mass dimensions (0: none)  17 tree nodes
+  floor (FLR words)  0 type, then floor 0: 1 order  2 amp bits  3 amp
+     offset  4 books  5 book list;  floor 1: 1 partitions  2 classes of the
+     partitions  3 class dims  4 subclass bits  5 masters  6 subbooks (8 a
+     class)  7 multiplier  8 range bits  9 X  10 low neighbours  11 high
+     neighbours  12 sorted  13 range  14 posts
+  residue (RES words)  0 type  1 begin  2 end  3 partition size  4 classes
+     5 class book  6 books (8 a class)  7 class mass (a word per dimension
+     of the class book; 0: none)
+  mapping (MAP words)  0 submaps  1 coupling steps  2 magnitudes  3 angles
+     4 mux  5 submap floors  6 submap residues
+  mode (2 words)  0 block flag  1 mapping
+"""
+
+BK = 18
+FLR = 15
+RES = 8
+MAP = 7
+MASS_BOOK_MAX = 65536
+MASS_SETUP_CELLS = 2097152
+
+# the live setup
+s_ch = 0
+s_b0 = 0
+s_b1 = 0
+s_nbooks = 0
+s_books = 0
+s_nfloors = 0
+s_floors = 0
+s_nres = 0
+s_res = 0
+s_nmaps = 0
+s_maps = 0
+s_nmodes = 0
+s_modes = 0
+s_modebits = 0
+s_ident = 0
+s_setup = 0
+s_massleft = 0
+
+# the bit reader (Vorbis: least significant bit first) over M
+brbase = 0
+brlen = 0
+brpos = 0
+breop = 0
+
+# the bit writer: the packet being rebuilt at M[bwbase ..]
+bwbase = 0
+bwpos = 0
+bwcap = 0
+
+
+def brinit(first, n):
+    global brbase, brlen, brpos, breop
+    brbase = first
+    brlen = n
+    brpos = 0
+    breop = 0
+
+
+def brbit():
+    global brpos, breop
+    if brpos >= brlen * 8:
+        breop = 1
+        return 0
+    b = (M[brbase + (brpos >> 3)] >> (brpos & 7)) & 1
+    brpos += 1
+    return b
+
+
+def brread(n):
+    r = 0
+    for i in range(n):
+        r = r | (brbit() << i)
+    return r
+
+
+def ilog(v):
+    r = 0
+    while v:
+        r += 1
+        v = v >> 1
+    return r
+
+
+def bwbit(b):
+    """TBitWriter.Bit: the bytes are zero before they are written"""
+    global bwpos
+    if (bwpos >> 3) >= bwcap:
+        error()
+    if bwpos & 7 == 0:
+        M[bwbase + (bwpos >> 3)] = 0
+    if b & 1:
+        M[bwbase + (bwpos >> 3)] = M[bwbase + (bwpos >> 3)] | (1 << (bwpos & 7))
+    bwpos += 1
+
+
+def bwwrite(v, n):
+    for i in range(n):
+        bwbit(v >> i)
+
+
+def bkencode(bk, e):
+    """TVorbisBook.Encode"""
+    l = H[H[bk + 2] + e]
+    c = H[H[bk + 3] + e]
+    while l > 0:
+        l -= 1
+        bwbit(c >> l)
+
+
+# ------------------------------------------------------------ codebooks
+
+def makecodes(bk):
+    """MakeCodes: the codewords from the lengths, and the tree; 0 if the
+    lengths do not make a valid code"""
+    n = H[bk + 1]
+    ln = H[bk + 2]
+    cd = H[bk + 3]
+    for j in range(33):
+        MARKER[j] = 0
+    used = 0
+    for i in range(n):
+        l = H[ln + i]
+        H[cd + i] = 0
+        if l == 0:
+            continue
+        entry = MARKER[l]
+        if l < 32 and (entry >> l) != 0:
+            return 0
+        H[cd + i] = entry
+        used += 1
+        j = l
+        while j >= 1:
+            if MARKER[j] & 1:
+                if j == 1:
+                    MARKER[1] += 1
+                else:
+                    MARKER[j] = MARKER[j - 1] << 1
+                break
+            MARKER[j] += 1
+            j -= 1
+        j = l + 1
+        while j <= 32:
+            if (MARKER[j] >> 1) == entry:
+                entry = MARKER[j]
+                MARKER[j] = MARKER[j - 1] << 1
+            else:
+                break
+            j += 1
+    H[bk + 4] = used
+    if used != 1:
+        for i in range(1, 33):
+            if MARKER[i] & (4294967295 >> (32 - i)):
+                return 0
+    # the tree: 2 words a node, a leaf -(entry + 1), 0 none
+    tr = halloc(2 * n + 66)
+    H[bk + 5] = tr
+    nodes = 1
+    for i in range(n):
+        l = H[ln + i]
+        if l == 0:
+            continue
+        node = 0
+        j = l
+        while j > 0:
+            j -= 1
+            b = (H[cd + i] >> j) & 1
+            t = tr + 2 * node + b
+            if j == 0:
+                if H[t] != 0:
+                    return 0
+                H[t] = 0 - (i + 1)
+            else:
+                if slt(H[t], 0):
+                    return 0
+                if H[t] == 0:
+                    if nodes >= n + 33:
+                        return 0
+                    H[t] = nodes
+                    nodes += 1
+                node = H[t]
+    H[bk + 17] = nodes
+    return 1
+
+
+def lookup1(entries, dims):
+    """Lookup1Values"""
+    if dims == 1:
+        return entries
+    r = 0
+    while 1:
+        r += 1
+        p = 1
+        big = 0
+        for i in range(dims):
+            if p > entries // (r + 1):
+                big = 1
+                break
+            p = p * (r + 1)
+        if big or p > entries:
+            return r
+
+
+def unpack16(xv):
+    """Unpack16: the float32 as 1/16 units, clamped to +-2^20"""
+    mant = xv & 2097151
+    neg = xv >> 31
+    e = (xv & 2145386496) >> 21
+    r = 0
+    if e >= 784:
+        e = e - 784
+        if mant != 0:
+            if e >= 21:
+                r = 1048577
+            else:
+                r = mant << e
+                if r > 1048576:
+                    r = 1048577
+    else:
+        e = 784 - e
+        if e < 63:
+            if e < 32:
+                r = mant >> e
+    if r > 1048576:
+        r = 1048576
+    if neg:
+        r = 0 - r
+    return r
+
+
+def bookgrid(bk):
+    """BookGrid: whether an entry is just its digits, their values, and
+    the digits in order of value"""
+    H[bk + 12] = 0
+    lv = H[bk + 7]
+    if H[bk + 6] != 1 or lv < 2 or lv > 64 or H[bk + 10]:
+        return
+    p = 1
+    ent = H[bk + 1]
+    for i in range(H[bk + 0]):
+        if p > ent // lv:
+            return
+        p = p * lv
+        if p > ent:
+            return
+    if p != ent:
+        return
+    mn = unpack16(H[bk + 8])
+    dl = unpack16(H[bk + 9])
+    vq = halloc(lv)
+    H[bk + 13] = vq
+    mu = H[bk + 11]
+    ad = dl
+    if slt(dl, 0):
+        ad = 0 - dl
+    for i in range(lv):
+        m = H[mu + i]
+        if m != 0 and ad > 2097152 // m:
+            if slt(dl, 0):
+                v = 0 - 1048576
+            else:
+                v = 1048576
+        else:
+            v = mn + dl * m
+            if sgt(v, 1048576):
+                v = 1048576
+            if slt(v, 0 - 1048576):
+                v = 0 - 1048576
+        H[vq + i] = v
+    br = halloc(lv)
+    H[bk + 14] = br
+    for i in range(lv):
+        k = i
+        while k > 0 and sgt(H[vq + H[br + k - 1]], H[vq + i]):
+            H[br + k] = H[br + k - 1]
+            k -= 1
+        H[br + k] = i
+    H[bk + 12] = 1
+
+
+def massadd(cell, l):
+    """cell (low, high) += 2^(32 - l)"""
+    if l == 0:
+        return
+    if l == 32:
+        v = 1
+    else:
+        v = 1 << (32 - l)
+    lo = H[cell] + v
+    if lo < v:
+        H[cell + 1] += 1
+    H[cell] = lo
+
+
+def bookmass(bk):
+    """BookMass"""
+    global s_massleft
+    H[bk + 16] = 0
+    if H[bk + 12] == 0 or H[bk + 1] > MASS_BOOK_MAX or H[bk + 0] > 32:
+        return
+    lv = H[bk + 7]
+    dims = H[bk + 0]
+    cells = 0
+    p = 1
+    for k in range(dims):
+        p = p * lv
+        cells += p
+    if cells > s_massleft:
+        return
+    s_massleft -= cells
+    ms = halloc(dims)
+    H[bk + 15] = ms
+    H[bk + 16] = dims
+    ln = H[bk + 2]
+    ent = H[bk + 1]
+    p = 1
+    for k in range(dims):
+        p = p * lv
+        c = halloc(2 * p)
+        H[ms + k] = c
+        for i in range(ent):
+            l = H[ln + i]
+            if l:
+                massadd(c + 2 * (i % p), l)
+
+
+def classmass(bk, classes):
+    """ClassMassOf: 0 if none"""
+    global s_massleft
+    cpc = H[bk + 0]
+    if cpc < 1 or cpc > 8 or classes < 1:
+        return 0
+    p = 1
+    for k in range(cpc):
+        p = p * classes
+        if p > MASS_BOOK_MAX:
+            return 0
+    ent = H[bk + 1]
+    if ent > p:
+        return 0
+    q = 0
+    e = 1
+    for k in range(cpc):
+        e = e * classes
+        q += e
+    if q > s_massleft:
+        return 0
+    s_massleft -= q
+    m = halloc(cpc)
+    ln = H[bk + 2]
+    q = p
+    for k in range(cpc):
+        q = q // classes
+        c = halloc(2 * (p // q))
+        H[m + k] = c
+        for e in range(ent):
+            l = H[ln + e]
+            if l:
+                massadd(c + 2 * (e // q), l)
+    return m
+
+
+def readbook(bk):
+    """ReadBook: 0 if it is not a valid codebook"""
+    if brread(24) != 5653314:
+        return 0
+    dims = brread(16)
+    ent = brread(24)
+    H[bk + 0] = dims
+    H[bk + 1] = ent
+    if dims == 0 or ent == 0:
+        return 0
+    ln = halloc(ent)
+    H[bk + 2] = ln
+    H[bk + 3] = halloc(ent)
+    if brread(1) == 0:
+        sparse = brread(1)
+        for i in range(ent):
+            if sparse == 0 or brread(1):
+                H[ln + i] = brread(5) + 1
+            else:
+                H[ln + i] = 0
+    else:
+        cur = 0
+        l = brread(5) + 1
+        while cur < ent:
+            num = brread(ilog(ent - cur))
+            if l > 32 or cur + num > ent:
+                return 0
+            for i in range(num):
+                H[ln + cur + i] = l
+            cur += num
+            l += 1
+            if breop:
+                return 0
+    lt = brread(4)
+    H[bk + 6] = lt
+    if lt == 1 or lt == 2:
+        H[bk + 8] = brread(32)
+        H[bk + 9] = brread(32)
+        vbits = brread(4) + 1
+        H[bk + 10] = brread(1)
+        if lt == 1:
+            nv = lookup1(ent, dims)
+        else:
+            if ent > 1048576 // dims:
+                return 0
+            nv = ent * dims
+        if nv > 1048576:
+            return 0
+        H[bk + 7] = nv
+        mu = halloc(nv)
+        H[bk + 11] = mu
+        for i in range(nv):
+            H[mu + i] = brread(vbits)
+            if breop:
+                return 0
+    elif lt != 0:
+        return 0
+    if breop:
+        return 0
+    if makecodes(bk) == 0:
+        return 0
+    bookgrid(bk)
+    return 1
+
+
+# ------------------------------------------------------------ headers
+
+def checksig(first, n, typ):
+    if n < 7 or M[first] != typ:
+        return 0
+    if M[first + 1] != 118 or M[first + 2] != 111 or M[first + 3] != 114:
+        return 0
+    if M[first + 4] != 98 or M[first + 5] != 105 or M[first + 6] != 115:
+        return 0
+    return 1
+
+
+def readident(first, n):
+    """VorbisReadIdent; a new identification starts the setup arena again"""
+    global s_ident, s_setup, s_ch, s_b0, s_b1
+    s_ident = 0
+    s_setup = 0
+    if n < 30 or checksig(first, n, 1) == 0:
+        return
+    brinit(first + 7, n - 7)
+    if brread(32) != 0:
+        return
+    s_ch = brread(8)
+    rate = brread(32)
+    brread(32)
+    brread(32)
+    brread(32)
+    b0 = brread(4)
+    b1 = brread(4)
+    if s_ch == 0 or rate == 0 or b0 < 6 or b0 > 13 or b1 < b0 or b1 > 13:
+        return
+    if brread(1) != 1:
+        return
+    if s_ch > maxch:
+        error()
+    s_b0 = 1 << b0
+    s_b1 = 1 << b1
+    s_ident = 1
+
+
+def floor1prep(f):
+    """Floor1Prepare: 0 if two posts share an X"""
+    mu = H[f + 7]
+    if mu == 1:
+        H[f + 13] = 256
+    elif mu == 2:
+        H[f + 13] = 128
+    elif mu == 3:
+        H[f + 13] = 86
+    else:
+        H[f + 13] = 64
+    n = H[f + 14]
+    xs = H[f + 9]
+    lo_ = halloc(n)
+    hi_ = halloc(n)
+    H[f + 10] = lo_
+    H[f + 11] = hi_
+    for i in range(n):
+        for j in range(i):
+            if H[xs + j] == H[xs + i]:
+                return 0
+    for i in range(2, n):
+        lo = NONE
+        hi = NONE
+        xi = H[xs + i]
+        for j in range(i):
+            xj = H[xs + j]
+            if xj < xi and (lo == NONE or xj > H[xs + lo]):
+                lo = j
+            if xj > xi and (hi == NONE or xj < H[xs + hi]):
+                hi = j
+        if lo == NONE or hi == NONE:
+            return 0
+        H[lo_ + i] = lo
+        H[hi_ + i] = hi
+    so = halloc(n)
+    H[f + 12] = so
+    for i in range(n):
+        H[so + i] = i
+    for i in range(1, n):
+        t = H[so + i]
+        j = i
+        while j > 0 and H[xs + H[so + j - 1]] > H[xs + t]:
+            H[so + j] = H[so + j - 1]
+            j -= 1
+        H[so + j] = t
+    return 1
+
+
+def readfloor(f):
+    """one floor of the setup; 0 if not valid"""
+    ft = brread(16)
+    H[f] = ft
+    if ft == 0:
+        H[f + 1] = brread(8)
+        brread(16)
+        brread(16)
+        H[f + 2] = brread(6)
+        H[f + 3] = brread(8)
+        nb = brread(4) + 1
+        H[f + 4] = nb
+        bl = halloc(nb)
+        H[f + 5] = bl
+        for j in range(nb):
+            b = brread(8)
+            if b >= s_nbooks:
+                return 0
+            H[bl + j] = b
+        if H[f + 1] == 0 or H[f + 2] == 0:
+            return 0
+    elif ft == 1:
+        np = brread(5)
+        H[f + 1] = np
+        pc = halloc(np + 1)
+        H[f + 2] = pc
+        maxc = NONE
+        for j in range(np):
+            c = brread(4)
+            H[pc + j] = c
+            if maxc == NONE or c > maxc:
+                maxc = c
+        nc = maxc + 1
+        cdim = halloc(nc + 1)
+        csub = halloc(nc + 1)
+        cmas = halloc(nc + 1)
+        sbk = halloc(8 * nc + 8)
+        H[f + 3] = cdim
+        H[f + 4] = csub
+        H[f + 5] = cmas
+        H[f + 6] = sbk
+        for j in range(nc):
+            H[cdim + j] = brread(3) + 1
+            sb = brread(2)
+            H[csub + j] = sb
+            H[cmas + j] = NONE
+            if sb > 0:
+                m = brread(8)
+                if m >= s_nbooks:
+                    return 0
+                H[cmas + j] = m
+            for k in range(1 << sb):
+                b = brread(8) - 1
+                if b != NONE and b >= s_nbooks:
+                    return 0
+                H[sbk + 8 * j + k] = b
+        H[f + 7] = brread(2) + 1
+        rb = brread(4)
+        H[f + 8] = rb
+        xs = halloc(65)
+        H[f + 9] = xs
+        H[xs] = 0
+        H[xs + 1] = 1 << rb
+        n = 2
+        for j in range(np):
+            c = H[pc + j]
+            for k in range(H[cdim + c]):
+                v = brread(rb)
+                if n < 65:
+                    H[xs + n] = v
+                n += 1
+        if n > 65:
+            return 0
+        H[f + 14] = n
+        if floor1prep(f) == 0:
+            return 0
+    else:
+        return 0
+    if breop:
+        return 0
+    return 1
+
+
+def readsetup(first, n):
+    """VorbisReadSetup"""
+    global s_setup, s_nbooks, s_books, s_massleft, s_nfloors, s_floors
+    global s_nres, s_res, s_nmaps, s_maps, s_nmodes, s_modes, s_modebits
+    s_setup = 0
+    if s_ident == 0 or checksig(first, n, 5) == 0:
+        return
+    brinit(first + 7, n - 7)
+    s_nbooks = brread(8) + 1
+    s_books = halloc(BK * s_nbooks)
+    for i in range(s_nbooks):
+        if readbook(s_books + BK * i) == 0:
+            return
+    s_massleft = MASS_SETUP_CELLS
+    for i in range(s_nbooks):
+        bookmass(s_books + BK * i)
+    k = brread(6) + 1
+    for i in range(k):
+        if brread(16) != 0:
+            return
+    s_nfloors = brread(6) + 1
+    s_floors = halloc(FLR * s_nfloors)
+    for i in range(s_nfloors):
+        if readfloor(s_floors + FLR * i) == 0:
+            return
+    s_nres = brread(6) + 1
+    s_res = halloc(RES * s_nres)
+    for i in range(s_nres):
+        r = s_res + RES * i
+        rt = brread(16)
+        H[r] = rt
+        if rt > 2:
+            return
+        H[r + 1] = brread(24)
+        H[r + 2] = brread(24)
+        H[r + 3] = brread(24) + 1
+        nc = brread(6) + 1
+        H[r + 4] = nc
+        cb = brread(8)
+        H[r + 5] = cb
+        if cb >= s_nbooks:
+            return
+        casc = halloc(nc)
+        for j in range(nc):
+            lo = brread(3)
+            hi = 0
+            if brread(1):
+                hi = brread(5)
+            H[casc + j] = hi * 8 + lo
+        bl = halloc(8 * nc)
+        H[r + 6] = bl
+        for j in range(nc):
+            for k in range(8):
+                if H[casc + j] & (1 << k):
+                    b = brread(8)
+                    if b >= s_nbooks:
+                        return
+                    H[bl + 8 * j + k] = b
+                else:
+                    H[bl + 8 * j + k] = NONE
+        if breop:
+            return
+        H[r + 7] = classmass(s_books + BK * cb, nc)
+    s_nmaps = brread(6) + 1
+    s_maps = halloc(MAP * s_nmaps)
+    for i in range(s_nmaps):
+        m = s_maps + MAP * i
+        if brread(16) != 0:
+            return
+        sm = 1
+        if brread(1):
+            sm = brread(4) + 1
+        H[m] = sm
+        cs = 0
+        if brread(1):
+            cs = brread(8) + 1
+            mg = halloc(cs)
+            an = halloc(cs)
+            H[m + 2] = mg
+            H[m + 3] = an
+            bits = ilog(s_ch - 1)
+            for j in range(cs):
+                a = brread(bits)
+                b = brread(bits)
+                H[mg + j] = a
+                H[an + j] = b
+                if a == b or a >= s_ch or b >= s_ch:
+                    return
+        H[m + 1] = cs
+        if brread(2) != 0:
+            return
+        mx = halloc(s_ch)
+        H[m + 4] = mx
+        for j in range(s_ch):
+            if sm > 1:
+                v = brread(4)
+                if v >= sm:
+                    return
+                H[mx + j] = v
+            else:
+                H[mx + j] = 0
+        sf = halloc(sm)
+        sr = halloc(sm)
+        H[m + 5] = sf
+        H[m + 6] = sr
+        for j in range(sm):
+            brread(8)
+            a = brread(8)
+            b = brread(8)
+            H[sf + j] = a
+            H[sr + j] = b
+            if a >= s_nfloors or b >= s_nres:
+                return
+        if breop:
+            return
+    s_nmodes = brread(6) + 1
+    s_modes = halloc(2 * s_nmodes)
+    for i in range(s_nmodes):
+        H[s_modes + 2 * i] = brread(1)
+        if brread(16) != 0:
+            return
+        if brread(16) != 0:
+            return
+        mp = brread(8)
+        if mp >= s_nmaps:
+            return
+        H[s_modes + 2 * i + 1] = mp
+    if brread(1) != 1:
+        return
+    if breop:
+        return
+    s_modebits = ilog(s_nmodes - 1)
+    s_setup = 1
+
+
+# ------------------------------------------------------------ audio packets
+
+def wraw(tag, c, pass_, n):
+    """an event of n raw bits: from the model, written"""
+    v = vmevent(tag, 0, c, pass_, n)
+    bwwrite(v, n)
+    return v
+
+
+def wcode(tag, c, pass_, b):
+    """a codebook entry: from the model, written as its codeword"""
+    v = vmevent(tag, 1, c, pass_, b)
+    bkencode(s_books + BK * b, v)
+    return v
+
+
+def decres(r, chans, nchans, dnd, n):
+    """DecodeResidue: chans (CHANS[chans ..]) decoded together, DND[dnd ..]
+    those that have nothing"""
+    global curpos, cursub
+    lb = H[r + 1]
+    if lb > n:
+        lb = n
+    le = H[r + 2]
+    if le > n:
+        le = n
+    if le <= lb:
+        return
+    psz = H[r + 3]
+    ncl = H[r + 4]
+    cb = H[r + 5]
+    bl = H[r + 6]
+    parts = (le - lb) // psz
+    cpc = H[s_books + BK * cb]
+    cls = hp
+    if hp + nchans * (parts + cpc) > hsize:
+        error()
+    for p in range(8):
+        pc = 0
+        while pc < parts:
+            if p == 0:
+                for c in range(nchans):
+                    if DND[dnd + c] == 0:
+                        curpos = pc
+                        cursub = 0
+                        t = wcode(TAG_RESCLASS, CHANS[chans + c], 0, cb)
+                        q = cpc
+                        while q > 0:
+                            q -= 1
+                            H[cls + c * (parts + cpc) + q + pc] = t % ncl
+                            t = t // ncl
+            q = 0
+            while q < cpc and pc < parts:
+                for c in range(nchans):
+                    if DND[dnd + c] == 0:
+                        vb = H[cls + c * (parts + cpc) + pc]
+                        bk = H[bl + 8 * vb + p]
+                        if bk != NONE:
+                            step = H[s_books + BK * bk]
+                            if H[r] == 0:
+                                cnt = psz // step
+                            else:
+                                cnt = (psz + step - 1) // step
+                            curpos = pc
+                            for cw in range(cnt):
+                                cursub = cw
+                                wcode(TAG_RESVEC, CHANS[chans + c], p, bk)
+                q += 1
+                pc += 1
+
+
+def walk():
+    """VorbisWalk with the model as the source, the bits written as it
+    goes; the packet's first bit (0: audio) is written first"""
+    global curpos, cursub
+    curpos = 0
+    cursub = 0
+    bwbit(0)
+    mode = wraw(TAG_MODE, 0, 0, s_modebits)
+    if mode >= s_nmodes:
+        error()
+    bf = H[s_modes + 2 * mode]
+    if bf:
+        wraw(TAG_WINPREV, 0, 0, 1)
+        wraw(TAG_WINNEXT, 0, 0, 1)
+        bs = s_b1
+    else:
+        bs = s_b0
+    m = s_maps + MAP * H[s_modes + 2 * mode + 1]
+    mx = H[m + 4]
+    for ch in range(s_ch):
+        f = s_floors + FLR * H[H[m + 5] + H[mx + ch]]
+        NORES[ch] = 1
+        if H[f] == 1:
+            if wraw(TAG_FLOORNZ, ch, 0, 1) == 0:
+                continue
+            mu = H[f + 7]
+            if mu == 1:
+                rng = 256
+            elif mu == 2:
+                rng = 128
+            elif mu == 3:
+                rng = 86
+            else:
+                rng = 64
+            yb = ilog(rng - 1)
+            curpos = 0
+            wraw(TAG_FLOORY0, ch, 0, yb)
+            curpos = 1
+            wraw(TAG_FLOORY1, ch, 0, yb)
+            yi = 2
+            pcl = H[f + 2]
+            for part in range(H[f + 1]):
+                cls = H[pcl + part]
+                cdim = H[H[f + 3] + cls]
+                cbits = H[H[f + 4] + cls]
+                csub = (1 << cbits) - 1
+                cval = 0
+                curpos = part
+                if cbits > 0:
+                    cval = wcode(TAG_FLOORMASTER, ch, cls, H[H[f + 5] + cls])
+                for j in range(cdim):
+                    book = H[H[f + 6] + 8 * cls + (cval & csub)]
+                    cval = cval >> cbits
+                    curpos = yi
+                    yi += 1
+                    if book != NONE:
+                        wcode(TAG_FLOORY, ch, cls, book)
+            NORES[ch] = 0
+        else:
+            curpos = 0
+            if wraw(TAG_F0AMP, ch, 0, H[f + 2]) == 0:
+                continue
+            nb = H[f + 4]
+            k = wraw(TAG_F0BOOK, ch, 0, ilog(nb))
+            if k >= nb:
+                error()
+            book = H[H[f + 5] + k]
+            i = 0
+            while i < H[f + 1]:
+                curpos = i
+                wcode(TAG_F0VEC, ch, 0, book)
+                i += H[s_books + BK * book]
+            NORES[ch] = 0
+    mg = H[m + 2]
+    an = H[m + 3]
+    for i in range(H[m + 1]):
+        a = H[mg + i]
+        b = H[an + i]
+        if NORES[a] == 0 or NORES[b] == 0:
+            NORES[a] = 0
+            NORES[b] = 0
+    for sm in range(H[m]):
+        n = 0
+        for ch in range(s_ch):
+            if H[mx + ch] == sm:
+                CHANS[n] = ch
+                DND[n] = NORES[ch]
+                n += 1
+        if n == 0:
+            continue
+        r = s_res + RES * H[H[m + 6] + sm]
+        if H[r] == 2:
+            alld = 1
+            for j in range(n):
+                if DND[j] == 0:
+                    alld = 0
+            if alld:
+                continue
+            DND[256] = 0
+            CHANS[256] = CHANS[0]
+            decres(r, 256, 1, 256, (bs >> 1) * n)
+        else:
+            decres(r, 0, n, 0, bs >> 1)

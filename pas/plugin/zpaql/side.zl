@@ -1,0 +1,193 @@
+"""POA's side models for ZPAQL (poaside.pas, as poa1 uses them: no setup
+dictionary, so a header's bytes have no match model, and every other byte
+coded as bytes goes to the history, where the match model finds the bytes
+that came before).
+
+The history is M[histbase .. histbase + histlen); HHASH (2^20 words) holds
+for a hash of 4 bytes the place after them + 1, as HistHash.
+"""
+
+HIST_HASH_BITS = 20
+
+NUMT = array(65536)       # Num: 2^16 slots
+FLAGT = array(4096)       # Flag: 2^12 slots
+MATCHT = array(4096)      # MatchT: 2^12 slots
+HHASH = array(1048576)    # HistHash
+BMX = array(3092)         # ByteMx: 6 inputs, 512 sets (4 + MAXIN + 3072)
+BH = array(4)             # a byte's four context hashes
+BSL = array(4)            # and their slots
+
+bytet = 0                 # ByteT: 4 tables of 2^bbits slots, one after another
+bbits = 0
+c1 = 0
+c2 = 0
+c3 = 0
+mptr = 0                  # the predicted byte is M[histbase + mptr]; NONE: none
+mlen = 0
+h4 = 0
+nb = 0
+usematch = 0
+histbase = 0
+histlen = 0
+histcap = 0
+
+
+def sideinit(tabbits):
+    """TSideModels.Create(tabBits), without SetDict"""
+    global bytet, bbits, mptr
+    tinit(base(NUMT), 65536)
+    tinit(base(FLAGT), 4096)
+    tinit(base(MATCHT), 4096)
+    bbits = tabbits
+    if bbits > 20:
+        bbits = 20
+    bytet = halloc(4 << bbits)
+    tinit(bytet, 4 << bbits)
+    mxinit(base(BMX), 6, 512)
+    mptr = NONE
+
+
+def codeflag(ctx):
+    s = ctx & 4095
+    t = base(FLAGT)
+    bit = decode(H[t + s] & 65535)
+    tupdate(t, s, bit)
+    return bit
+
+
+def numbit(h):
+    t = base(NUMT)
+    s = h >> 16
+    bit = decode(H[t + s] & 65535)
+    tupdate(t, s, bit)
+    return bit
+
+
+def codenum(ctx):
+    """TSideModels.CodeNum: the bit length through a 7-level tree, then
+    the bits below the leading one; poa1 has no number of more than 32
+    bits"""
+    node = 1
+    i = 7
+    while i > 0:
+        i -= 1
+        bit = numbit(hash3(ctx, node, 1))
+        node = (node << 1) | bit
+    n = node - 128
+    if n > 32:
+        error()
+    r = 0
+    if n > 0:
+        r = 1
+        i = n - 1
+        while i > 0:
+            i -= 1
+            if i + 5 >= n:
+                h = hash3(ctx, n | (i << 8), (r & 255) + 2)
+            else:
+                h = hash3(ctx, n | (i << 8), 3)
+            r = (r << 1) | numbit(h)
+    return r
+
+
+def hashh(v):
+    return hash3(v, 0, 98) >> (32 - HIST_HASH_BITS)
+
+
+def codebyte(salt):
+    """TSideModels.CodeByte, its match model in the history"""
+    global c1, c2, c3, h4, nb, mptr, mlen
+    BH[0] = hash3(salt, 0, 10)
+    BH[1] = hash3(salt, c1, 11)
+    BH[2] = hash3(salt, c1 | (c2 << 8), 12)
+    BH[3] = hash3(salt, c1 | (c2 << 8) | (c3 << 16), 13)
+    matching = 0
+    e = 0
+    if usematch and mptr != NONE and mptr < histlen:
+        matching = 1
+        e = M[histbase + mptr]
+    ml = mlen
+    if ml > 15:
+        ml = 15
+    m = base(BMX)
+    mt = base(MATCHT)
+    sh = 32 - bbits
+    node = 1
+    i = 8
+    while i > 0:
+        i -= 1
+        for k in range(4):
+            s = (k << bbits) + (hash3(BH[k], node, 14) >> sh)
+            BSL[k] = s
+            mxadd(m, STR[(H[bytet + s] & 65535) >> 4])
+        ms = NONE
+        eb = 0
+        if matching and ((e | 256) >> (i + 1)) == node:
+            eb = (e >> i) & 1
+            ms = ml * 2 + eb
+            if eb:
+                mxadd(m, STR[(H[mt + ms] & 65535) >> 4])
+            else:
+                mxadd(m, 0 - STR[(H[mt + ms] & 65535) >> 4])
+            mxadd(m, 256)
+            pr = mxmix(m, node + 256)
+        else:
+            mxadd(m, 0)
+            mxadd(m, 256)
+            pr = mxmix(m, node)
+        bit = decode(pr * 16)
+        for k in range(4):
+            tupdate(bytet, BSL[k], bit)
+        if ms != NONE:
+            tupdate(mt, ms, bit == eb)
+        mxupdate(m, bit)
+        node = (node << 1) | bit
+    r = node - 256
+    c3 = c2
+    c2 = c1
+    c1 = r
+    if usematch:
+        h4 = (h4 << 8) | r
+        nb += 1
+        if matching and e == r:
+            mptr += 1
+            mlen += 1
+        else:
+            mptr = NONE
+            mlen = 0
+        if mptr == NONE and nb >= 4 and histlen > 0:
+            cand = H[base(HHASH) + hashh(h4)] - 1
+            if cand != NONE and cand >= 4 and cand <= histlen:
+                hb = histbase + cand
+                if ((M[hb - 4] << 24) | (M[hb - 3] << 16) | (M[hb - 2] << 8) | M[hb - 1]) == h4:
+                    mptr = cand
+    return r
+
+
+def codebytes(dst, n, salt, withdict):
+    """TSideModels.CodeBytes: n bytes to M[dst ..]; a header's (withdict)
+    without the match model, the others through the history"""
+    global c1, c2, c3, mptr, mlen, h4, nb, usematch, histlen
+    c1 = 0
+    c2 = 0
+    c3 = 0
+    mptr = NONE
+    mlen = 0
+    h4 = 0
+    nb = 0
+    if withdict:
+        usematch = 0
+        for i in range(n):
+            M[dst + i] = codebyte(salt)
+        return
+    if histlen + n > histcap:
+        error()
+    usematch = 1
+    for i in range(n):
+        c = codebyte(salt)
+        M[dst + i] = c
+        M[histbase + histlen] = c
+        histlen += 1
+        if nb >= 4:
+            H[base(HHASH) + hashh(h4)] = histlen + 1
+    usematch = 0

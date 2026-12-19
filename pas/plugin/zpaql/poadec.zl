@@ -1,0 +1,457 @@
+"""poa1's decoder for ZPAQL: the main, the streams and the pages
+(poaformat.pas: CodeStreams, CodePacketBody and CodePages as poa1 uses
+them; PoaPluginEncode writes the stream).  Compiled after cm.zl, side.zl,
+vorbis.zl and vbmodel.zl by tools/zpaql/gen_poadec.py into the PCOMP of
+zpaq-std's codec: comp 0 0 $3 $4 0 / hcomp halt / pcomp poa1 ; ... end.
+
+The segment: the file's size (u32, little-endian), then poa1's stream:
+  byte 0  the most channels of a Vorbis setup in the file (1 .. 255)
+  byte 1  log2 of its largest block (6 .. 13)
+  byte 2  log2 of the H words this decoder needs (the query's $3)
+  byte 3  log2 of the M bytes (the query's $4)
+  then the arithmetic coder's bytes (TCoder: the streams, then the pages).
+
+M: the segment, then the packets (the file's size at most), then the
+history of the bytes coded as bytes (the file's size at most).
+H: the arrays, then the heap: the side model's byte tables, the Vorbis
+model (its context tables, APMs and per-channel arrays), the streams'
+records and their packets', and every Vorbis setup of the file.  Too
+little of either is error(), never a wrap.
+
+A stream record (SREC words): 0 serial  1 codec  2 packets  3 open
+  4 its packets: 3 words each (place in M, length, Vorbis duration)
+A cursor (CREC words): 0 packet  1 bytes of it in pages  2 sequence
+  3 pages  4 5 the last granule (low, high)  6 7 the last delta
+"""
+
+NONE = 4294967295
+SREC = 5
+CREC = 8
+CODEC_VORBIS = 1
+CODEC_OPUS = 2
+CODEC_FLAC = 3
+CODEC_SPEEX = 4
+CODEC_THEORA = 5
+
+CRCT = array(256)
+LAC = array(256)
+PCS = array(512)          # a page's data: (place, length) of each piece
+PROBE = array(1)
+HEAP = heap()
+
+hp = 0
+hsize = 0
+msize = 0
+origsize = 0
+maxch = 0
+outn = 0
+pkbase = 0
+pkptr = 0
+pkend = 0
+nstreams = 0
+srec = 0
+prevblock = 0
+pgcrc = 0
+
+
+def probeh():
+    """H's size: writing at PROBE + 2^k until that lands on PROBE"""
+    global hsize
+    a = base(PROBE)
+    H[a] = 1515870810
+    k = 0
+    hsize = 0
+    while k < 32:
+        off = 1 << k
+        old = H[a + off]
+        H[a + off] = 2779096485
+        if H[a] == 2779096485:
+            H[a] = old
+            hsize = off
+            return
+        H[a + off] = old
+        k += 1
+
+
+def probem():
+    global msize
+    keep = M[0]
+    M[0] = 90
+    k = 0
+    msize = 0
+    while k < 32:
+        off = 1 << k
+        old = M[off]
+        M[off] = 165
+        if M[0] == 165:
+            M[off] = old
+            msize = off
+            k = 32
+        else:
+            M[off] = old
+            k += 1
+    M[0] = keep
+
+
+def halloc(n):
+    """n words of the heap, zero"""
+    global hp
+    r = hp
+    if n > hsize or hp > hsize - n:
+        error()
+    for i in range(n):
+        H[r + i] = 0
+    hp = r + n
+    return r
+
+
+def crctable():
+    """Ogg's CRC-32: polynomial 04C11DB7, not reflected"""
+    for n in range(256):
+        c = n << 24
+        for k in range(8):
+            if c & 2147483648:
+                c = (c << 1) ^ 79764919
+            else:
+                c = c << 1
+        CRCT[n] = c
+
+
+def crcb(c):
+    global pgcrc
+    pgcrc = (pgcrc << 8) ^ CRCT[((pgcrc >> 24) ^ c) & 255]
+
+
+def put(c):
+    global outn
+    if outn >= origsize:
+        error()
+    out(c)
+    outn += 1
+
+
+def tablebits(n):
+    """TableBits"""
+    r = 16
+    while r < 20 and (1 << (r - 1)) < n:
+        r += 1
+    return r
+
+
+# ------------------------------------------------------------ packets
+
+def notevorbis(pt, idx):
+    """NoteVorbisPacket: the headers into the setup, an audio packet's
+    duration"""
+    global prevblock
+    e = pt + 3 * idx
+    H[e + 2] = 0
+    first = H[e]
+    n = H[e + 1]
+    if n == 0:
+        return
+    c = M[first]
+    if c & 1:
+        if c == 1:
+            readident(first, n)
+            prevblock = 0
+        elif c == 5:
+            readsetup(first, n)
+        return
+    if s_setup == 0:
+        return
+    brinit(first, n)
+    brread(1)
+    mode = brread(s_modebits)
+    if breop or mode >= s_nmodes:
+        return
+    if H[s_modes + 2 * mode]:
+        bs = s_b1
+    else:
+        bs = s_b0
+    if prevblock > 0:
+        H[e + 2] = (prevblock >> 2) + (bs >> 2)
+    prevblock = bs
+
+
+def codepacket(sr, idx):
+    """CodePacketBody, for the codecs poa1 takes"""
+    global pkptr, bwbase, bwpos, bwcap
+    codec = H[sr + 1]
+    if codec == CODEC_OPUS or codec == CODEC_FLAC or codec == CODEC_SPEEX or codec == CODEC_THEORA:
+        error()
+    pt = H[sr + 4]
+    kind = 0
+    if codec == CODEC_VORBIS and s_setup:
+        kind = codeflag(1)
+    H[pt + 3 * idx] = pkptr
+    if kind:
+        startpacket()
+        bwbase = pkptr
+        bwpos = 0
+        bwcap = pkend - pkptr
+        walk()
+        tb = codenum(2)
+        if (tb >> 3) > pkend - pkptr:
+            error()
+        codetail(tb)
+        if bwpos & 7:
+            error()
+        n = bwpos >> 3
+    else:
+        n = codenum(3 + codec * 4)
+        if n > pkend - pkptr:
+            error()
+        salt = idx
+        if salt > 3:
+            salt = 3
+        codebytes(pkptr, n, 1000 + codec * 8 + salt, codec == CODEC_VORBIS and idx < 3)
+    H[pt + 3 * idx + 1] = n
+    pkptr += n
+    if codec == CODEC_VORBIS:
+        notevorbis(pt, idx)
+
+
+def codestreams():
+    global nstreams, srec, s_ident, s_setup, prevblock
+    nstreams = codenum(4)
+    if nstreams > 1048576 or nstreams > origsize:
+        error()
+    srec = halloc(SREC * nstreams + 1)
+    pksum = 0
+    for k in range(nstreams):
+        sr = srec + SREC * k
+        H[sr] = codenum(5)
+        c = codenum(6)
+        if c > 11:
+            error()
+        H[sr + 1] = c
+        n = codenum(7)
+        pksum += n
+        if n > 268435456 or pksum > origsize:
+            error()
+        H[sr + 2] = n
+        H[sr + 3] = codeflag(8)
+    for k in range(nstreams):
+        sr = srec + SREC * k
+        H[sr + 4] = halloc(3 * H[sr + 2] + 1)
+    for k in range(nstreams):
+        sr = srec + SREC * k
+        s_ident = 0
+        s_setup = 0
+        prevblock = 0
+        for i in range(H[sr + 2]):
+            codepacket(sr, i)
+
+
+# ------------------------------------------------------------ pages
+
+def zz(v):
+    """UnZigZag of a 32-bit number, as a 32-bit signed one"""
+    return (v >> 1) ^ (0 - (v & 1))
+
+
+def codepages():
+    global pgcrc
+    cur = halloc(CREC * nstreams + 1)
+    nitems = codenum(20)
+    if nitems > 1073741824 or nitems > origsize:
+        error()
+    prevk = 0
+    prevkind = 1
+    for it in range(nitems):
+        ispage = codeflag(30 + prevkind)
+        prevkind = ispage
+        if ispage == 0:
+            n = codenum(21)
+            if n > pkend - pkptr:
+                error()
+            codebytes(pkptr, n, 900, 0)
+            for i in range(n):
+                put(M[pkptr + i])
+            continue
+        k = codenum(22) ^ prevk
+        if k >= nstreams:
+            error()
+        prevk = k
+        sr = srec + SREC * k
+        cr = cur + CREC * k
+        codec = H[sr + 1]
+        nseg = codenum(23 + 8 * codec)
+        if nseg > 255:
+            error()
+        predh = 0
+        if H[cr + 1] > 0:
+            predh = 1
+        if H[cr + 3] == 0:
+            predh = predh | 2
+        ht = codenum(24)
+        if ht > 255:
+            error()
+        ht = ht ^ predh
+        # the lacing from the packets (NextLacing)
+        pt = H[sr + 4]
+        ended = 0
+        dur = 0
+        dlen = 0
+        for i in range(nseg):
+            p = H[cr]
+            if p >= H[sr + 2]:
+                error()
+            e = pt + 3 * p
+            off = H[cr + 1]
+            rem = H[e + 1] - off
+            n = rem
+            if n > 255:
+                n = 255
+            PCS[2 * i] = H[e] + off
+            PCS[2 * i + 1] = n
+            dlen += n
+            if rem >= 255:
+                LAC[i] = 255
+                H[cr + 1] = off + 255
+            else:
+                LAC[i] = rem
+                dur += H[e + 2]
+                ended += 1
+                H[cr] = p + 1
+                H[cr + 1] = 0
+        # the granule position, 64 bits (low, high)
+        if ended == 0:
+            plo = NONE
+            phi = NONE
+        elif codec == CODEC_VORBIS:
+            plo = H[cr + 4] + dur
+            phi = H[cr + 5]
+            if plo < dur:
+                phi += 1
+        else:
+            plo = H[cr + 4] + H[cr + 6]
+            phi = H[cr + 5] + H[cr + 7]
+            if plo < H[cr + 6]:
+                phi += 1
+        if codeflag(40 + (ended == 0) + 2 * codec):
+            glo = plo
+            ghi = phi
+        else:
+            d = zz(codenum(25))
+            glo = plo + d
+            ghi = phi
+            if glo < d:
+                ghi += 1
+            if slt(d, 0):
+                ghi += NONE
+        if glo != NONE or ghi != NONE:
+            dlo = glo - H[cr + 4]
+            dhi = ghi - H[cr + 5]
+            if glo < H[cr + 4]:
+                dhi -= 1
+            H[cr + 6] = dlo
+            H[cr + 7] = dhi
+            H[cr + 4] = glo
+            H[cr + 5] = ghi
+        # the sequence number
+        v = 0
+        if H[cr + 3]:
+            v = H[cr + 2] + 1
+        if codeflag(70):
+            seq = v
+        else:
+            seq = codenum(26)
+        H[cr + 2] = seq
+        H[cr + 3] += 1
+        serial = H[sr]
+        crcok = codeflag(71)
+        crc = 0
+        if crcok == 0:
+            crc = codenum(27)
+        else:
+            # the page's CRC with its CRC field 0
+            pgcrc = 0
+            for r in range(2):
+                if r == 1:
+                    crc = pgcrc
+                    break
+                crcb(79)
+                crcb(103)
+                crcb(103)
+                crcb(83)
+                crcb(0)
+                crcb(ht)
+                for b in range(4):
+                    crcb((glo >> (8 * b)) & 255)
+                for b in range(4):
+                    crcb((ghi >> (8 * b)) & 255)
+                for b in range(4):
+                    crcb((serial >> (8 * b)) & 255)
+                for b in range(4):
+                    crcb((seq >> (8 * b)) & 255)
+                for b in range(4):
+                    crcb(0)
+                crcb(nseg)
+                for i in range(nseg):
+                    crcb(LAC[i])
+                for i in range(nseg):
+                    q = PCS[2 * i]
+                    for j in range(PCS[2 * i + 1]):
+                        crcb(M[q + j])
+        put(79)
+        put(103)
+        put(103)
+        put(83)
+        put(0)
+        put(ht)
+        for b in range(4):
+            put((glo >> (8 * b)) & 255)
+        for b in range(4):
+            put((ghi >> (8 * b)) & 255)
+        for b in range(4):
+            put((serial >> (8 * b)) & 255)
+        for b in range(4):
+            put((seq >> (8 * b)) & 255)
+        for b in range(4):
+            put((crc >> (8 * b)) & 255)
+        put(nseg)
+        for i in range(nseg):
+            put(LAC[i])
+        for i in range(nseg):
+            q = PCS[2 * i]
+            for j in range(PCS[2 * i + 1]):
+                put(M[q + j])
+
+
+def main():
+    global hp, origsize, maxch, pkbase, pkptr, pkend, histbase, histcap, outn
+    probeh()
+    probem()
+    n = inlen()
+    if n < 8:
+        error()
+    origsize = M[0] | (M[1] << 8) | (M[2] << 16) | (M[3] << 24)
+    maxch = M[4]
+    b1 = M[5]
+    if maxch == 0 or b1 < 6 or b1 > 13:
+        error()
+    cap = ((1 << b1) >> 1) * maxch + 128
+    pkbase = n
+    pkptr = n
+    if origsize > msize or n > msize - origsize:
+        error()
+    pkend = n + origsize
+    histbase = pkend
+    if origsize > msize - pkend:
+        error()
+    histcap = origsize
+    hp = base(HEAP)
+    cmtables()
+    crctable()
+    tb = tablebits(origsize)
+    sideinit(tb)
+    vminit(tb, maxch, cap)
+    dinit(8, n)
+    outn = 0
+    codestreams()
+    codepages()
+    if outn != origsize:
+        error()
+    reset(hp)

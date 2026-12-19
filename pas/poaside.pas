@@ -47,6 +47,9 @@ type
       a larger count read from a damaged stream is refused before it is
       allocated }
     MaxBytes: QWord;
+    { encoding: a number of more than 32 bits was coded (the zpaq-std
+      plugin's ZPAQL decoder has 32-bit numbers only) }
+    Wide: Boolean;
     constructor Create(tabBits: Integer = 20);
     procedure SetDict(p: PByte; n: SizeInt);
     function CodeFlag(var ac: TArith; bit, ctx: Integer): Integer;
@@ -128,6 +131,7 @@ var
   h: LongWord;
 begin
   if ac.Encoding then n := BitLength(v) else n := 0;
+  if n > 32 then Wide := True;
   node := 1;
   for i := 6 downto 0 do
   begin

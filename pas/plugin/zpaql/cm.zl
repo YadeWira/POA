@@ -1,0 +1,213 @@
+"""POA's model pieces for ZPAQL (poacm.pas): the arithmetic decoder, the
+squash and stretch tables, context tables, mixers and APMs, Hash3.  Every
+number is a 32-bit word; a signed one is kept in two's complement and
+handled with slt/sar, and every result is the one the Pascal code gives
+(its 64-bit products are split so that no partial sum leaves 32 bits).
+
+A context table is a run of words in H (a slot: probability in the low 16
+bits, hit count above), named by its first word.  A mixer is a record in H:
+  0 inputs  1 count  2 selected set (times inputs)  3 last output
+  4 .. 4+MAXIN-1 the stretched inputs   4+MAXIN .. the weights
+An APM is a record in H: 0 the last index, then its words (33 per context).
+"""
+
+MAXIN = 16
+MIX_RATE = 10
+
+SQ = array(4095)          # squash at d = -2047 .. 2047 (12 bits)
+STR = array(4096)         # stretch of a 12-bit probability (signed)
+RATE = array(256)         # 65536 // (n + 2)
+SQT = table([1, 2, 3, 6, 10, 16, 27, 45, 73, 120, 194, 310, 488, 747, 1101, 1546, 2047,
+             2549, 2994, 3348, 3607, 3785, 3901, 3975, 4022, 4050, 4068, 4079, 4085, 4089,
+             4092, 4093, 4094])
+
+x1 = 0
+x2 = 0
+x = 0
+ap = 0
+aend = 0
+
+
+def cmtables():
+    """poacm.InitTables"""
+    for k in range(4095):
+        e = k + 1
+        i = e >> 7
+        w = e & 127
+        SQ[k] = (SQT[i] * (128 - w) + SQT[i + 1] * w + 64) >> 7
+    pi = 0
+    for k in range(4095):
+        v = SQ[k]
+        j = pi
+        while j <= v:
+            STR[j] = k - 2047
+            j += 1
+        pi = v + 1
+    j = pi
+    while j < 4096:
+        STR[j] = 2047
+        j += 1
+    for k in range(256):
+        RATE[k] = 65536 // (k + 2)
+
+
+def squash(d):
+    if sgt(d, 2047):
+        d = 2047
+    if slt(d, 0 - 2047):
+        d = 0 - 2047
+    return SQ[d + 2047]
+
+
+def rdbyte():
+    global ap
+    c = 0
+    if ap < aend:
+        c = M[ap]
+    ap += 1
+    return c
+
+
+def dinit(first, last):
+    """TArith.InitDecode: the coder's bytes at M[first .. last)"""
+    global x1, x2, x, ap, aend
+    x1 = 0
+    x2 = 4294967295
+    x = 0
+    ap = first
+    aend = last
+    for k in range(4):
+        x = (x << 8) | rdbyte()
+
+
+def decode(p):
+    """TArith.Code when decoding: p = P(1) in 16 bits (signed, clamped)"""
+    global x1, x2, x
+    if slt(p, 1):
+        p = 1
+    if sgt(p, 65535):
+        p = 65535
+    r = x2 - x1
+    xm = x1 + (r >> 16) * p + (((r & 65535) * p) >> 16)
+    if x <= xm:
+        bit = 1
+        x2 = xm
+    else:
+        bit = 0
+        x1 = xm + 1
+    while ((x1 ^ x2) & 4278190080) == 0:
+        x1 = x1 << 8
+        x2 = (x2 << 8) | 255
+        x = (x << 8) | rdbyte()
+    return bit
+
+
+def hash3(a, b, c):
+    h = a * 2654435761 + b * 2246822519 + c * 3266489917
+    h = h ^ (h >> 15)
+    h = h * 668265263
+    h = h ^ (h >> 13)
+    h = h * 2246822519
+    return h ^ (h >> 16)
+
+
+def tinit(t, n):
+    """TCtxTable.Init: n slots at H[t ..], each 32768 with no hits"""
+    for i in range(n):
+        H[t + i] = 32768
+
+
+def tupdate(t, i, bit):
+    """TCtxTable.Update of slot H[t + i]"""
+    v = H[t + i]
+    pr = v & 65535
+    n = v >> 16
+    if bit:
+        pr = pr + (((65535 - pr) * RATE[n]) >> 16)
+    else:
+        pr = pr - ((pr * RATE[n]) >> 16)
+    if pr < 32:
+        pr = 32
+    if pr > 65503:
+        pr = 65503
+    if n < 127:
+        n += 1
+    H[t + i] = pr | (n << 16)
+
+
+def mxinit(m, nin, nsets):
+    """TMixer.Init: every weight 65536 div 4"""
+    H[m] = nin
+    H[m + 1] = 0
+    for i in range(nin * nsets):
+        H[m + 4 + MAXIN + i] = 16384
+
+
+def mxadd(m, st):
+    c = H[m + 1]
+    H[m + 4 + c] = st
+    H[m + 1] = c + 1
+
+
+def mxmix(m, sel):
+    """TMixer.Mix: the dot product's high part, exactly as Int64 would:
+    w = wh * 65536 + wl, so sum >> 16 = sum(x * wh) + (sum(x * wl) >> 16)"""
+    s = sel * H[m]
+    H[m + 2] = s
+    w0 = m + 4 + MAXIN + s
+    hi = 0
+    lo = 0
+    n = H[m + 1]
+    for i in range(n):
+        xi = H[m + 4 + i]
+        w = H[w0 + i]
+        hi += xi * sar(w, 16)
+        lo += xi * (w & 65535)
+    d = hi + sar(lo, 16)
+    pr = squash(d)
+    H[m + 3] = pr
+    return pr
+
+
+def mxupdate(m, bit):
+    err = (bit << 12) - H[m + 3]
+    w0 = m + 4 + MAXIN + H[m + 2]
+    n = H[m + 1]
+    for i in range(n):
+        H[w0 + i] += sar(H[m + 4 + i] * err * MIX_RATE, 14)
+    H[m + 1] = 0
+
+
+def apinit(a, n):
+    """TApm.Init: n contexts of 33 words"""
+    for i in range(n):
+        for j in range(33):
+            H[a + 1 + i * 33 + j] = squash((j - 16) * 128) * 16
+    H[a] = 0
+
+
+def aprefine(a, pr, ctx):
+    s = STR[pr] + 2048
+    lo = s >> 7
+    w = s & 127
+    i = ctx * 33 + lo
+    r = (H[a + 1 + i] * (128 - w) + H[a + 2 + i] * w) >> 11
+    if w >= 64:
+        i += 1
+    H[a] = i
+    if slt(r, 1):
+        r = 1
+    if sgt(r, 4095):
+        r = 4095
+    return r
+
+
+def apupdate(a, bit):
+    """T[Idx] += (g - T[Idx]) div 64, Pascal's div (toward zero)"""
+    i = a + 1 + H[a]
+    t = H[i]
+    g = (bit << 16) + (bit << 5) - bit - bit
+    if g >= t:
+        H[i] = t + ((g - t) >> 6)
+    else:
+        H[i] = t - ((t - g) >> 6)

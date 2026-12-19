@@ -31,10 +31,23 @@ step "$T/test_speex" tests/ogg/*.spx
 step "$T/test_sxmodel" tests/ogg/*.spx
 step "$T/test_flac" tests/ogg/*.oga
 step "$T/test_flmodel" tests/ogg/*.oga
+step "$T/test_poa1" -seg "$OUT/seg" tests/ogg/*
 step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
 step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
+echo "== the zpaq-std plugin"
+# it builds (pas/plugin/build.sh); on Linux, its ZPAQL decoder is the one
+# its sources give, and runs (tools/zpaql, Python: slow, so the smallest
+# sample, alone and twice in one block; on 64-bit Linux only: Python's
+# result does not depend on the platform) on poa1's segment
+sh pas/plugin/build.sh "$OUT/plugin" > "$OUT/plugin.log" 2>&1 || { cat "$OUT/plugin.log"; echo "FAIL: the zpaq-std plugin did not build"; exit 1; }
+tail -1 "$OUT/plugin.log"
+X32=; case "${CC:-} $FPC" in *-m32*|*i386*) X32=1 ;; esac
+if [ "$(uname -s)" = Linux ] && [ -z "$X32" ] && command -v python3 > /dev/null; then
+  step python3 tools/zpaql/gen_poadec.py --check
+  step python3 tools/zpaql/test_poadec.py "$OUT/seg" tests/ogg/vorbis_click.ogg
+fi
 echo "== what earlier releases wrote"
 # every .poa a published release wrote still extracts byte for byte
 # (doc/STABILITY.md): tests/poaN holds format N's, from the release that

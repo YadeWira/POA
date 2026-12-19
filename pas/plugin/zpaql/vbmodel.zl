@@ -1,0 +1,1114 @@
+"""POA's model of Vorbis audio packets for ZPAQL (poavbmodel.pas,
+TVbModel with its defaults: VbLimit 60, VbMixRate 4, VbMix2Rate 2, VbApm 1,
+VbDigits on).  Every per-channel array of the Pascal model (Acc, PrevAcc,
+PrevAcc2, Cls, PrevCls: dynamic arrays read as zero past their length) is
+here acccap words, zero past what was written, which reads the same: the
+stream's header gives the most channels and the largest block, so that
+acccap covers every place written.
+
+A codebook mass is a pair of words (low, high): up to 2^33.
+"""
+
+VM_INPUTS = 12
+VM_LIMIT = 60
+VM_HIST = 262144
+NIN = 14
+
+TAG_MODE = 0
+TAG_WINPREV = 1
+TAG_WINNEXT = 2
+TAG_FLOORNZ = 3
+TAG_FLOORY0 = 4
+TAG_FLOORY1 = 5
+TAG_FLOORMASTER = 6
+TAG_FLOORY = 7
+TAG_F0AMP = 8
+TAG_F0BOOK = 9
+TAG_F0VEC = 10
+TAG_RESCLASS = 11
+TAG_RESVEC = 12
+
+W1 = array(5376)          # Mx: 14 inputs, 16 * 24 sets
+W2 = array(14336)         # Mx2: 1024 sets
+W3 = array(14336)         # Mx3
+WF = array(256)           # the second layer: 64 sets of 4
+CTX = array(12)
+SB = array(12)            # SlotBase
+SP = array(12)            # the slots of this bit
+ST = array(14)            # the stretched inputs
+PREVVAL = array(262144)
+CURVAL = array(262144)
+CURCH = array(262144)
+CURSTAMP = array(262144)
+LAST1 = array(2048)
+LAST2 = array(2048)
+TAILT = array(4096)
+WL = array(64)            # a digit's or class's masses: low
+WH = array(64)            #   and high
+CHS = array(256)
+MARKER = array(33)
+NORES = array(256)
+CHANS = array(257)
+DND = array(257)
+SPAN = array(3)
+
+vmt = 0                   # the 12 context tables, 2^vtb slots each
+vtb = 0
+vmask = 0
+apm1 = 0
+apm2 = 0
+apm3 = 0
+acccap = 0
+# per channel, each acccap words a channel (FLT words for the floor)
+acc = 0
+prevacc = 0               # [bf][c]
+prevacc2 = 0
+cls_ = 0
+prevcls = 0
+accused = 0               # a word a channel
+clsused = 0
+hwacc = 0                 # [bf][c]: how far PrevAcc was ever written
+hwacc2 = 0
+hwcls = 0
+prevfin = 0               # [bf][c]: 66 words, the first its length
+flt = 0                   # [c]: FLT words
+stamp = 0
+vbf = 0                   # BlockFlag
+vmode = NONE
+curvesready = 0
+priorst = 0
+sel2 = 0
+sel3 = 0
+# the event
+ev_tag = 0
+ev_code = 0
+ev_ch = 0
+ev_pass = 0
+ev_book = 0
+ev_pos = 0
+ev_sub = 0
+curpos = 0
+cursub = 0
+
+# a channel's floor: 0 used  1 floor record  2 done  3 curve length
+#   4 .. 68 raw  69 .. 133 fin  134 .. the curve
+FLT = 4230
+
+
+def vminit(tabbits, nch, cap):
+    """TVbModel.Create(tabBits), with room for nch channels"""
+    global vmt, vtb, vmask, apm1, apm2, apm3, acccap, acc, prevacc, prevacc2
+    global cls_, prevcls, accused, clsused, hwacc, hwacc2, hwcls, prevfin, flt
+    vtb = tabbits
+    if vtb > 20:
+        vtb = 20
+    if vtb < 12:
+        vtb = 12
+    vmask = (1 << vtb) - 1
+    vmt = halloc(12 << vtb)
+    tinit(vmt, 12 << vtb)
+    for i in range(5376):
+        W1[i] = 16384
+    for i in range(14336):
+        W2[i] = 16384
+        W3[i] = 16384
+    for i in range(64):
+        WF[4 * i] = 21845
+        WF[4 * i + 1] = 21845
+        WF[4 * i + 2] = 21845
+    for i in range(208, 384):
+        for k in range(NIN):
+            W1[i * NIN + k] = 2048
+        W1[i * NIN + VM_INPUTS] = 65536
+    apm1 = halloc(1 + 1024 * 33)
+    apinit(apm1, 1024)
+    apm2 = halloc(1 + 16384 * 33)
+    apinit(apm2, 16384)
+    apm3 = halloc(1 + 8192 * 33)
+    apinit(apm3, 8192)
+    tinit(base(TAILT), 4096)
+    acccap = cap
+    acc = halloc(nch * cap)
+    prevacc = halloc(2 * nch * cap)
+    prevacc2 = halloc(2 * nch * cap)
+    cls_ = halloc(nch * cap)
+    prevcls = halloc(2 * nch * cap)
+    accused = halloc(nch)
+    clsused = halloc(nch)
+    hwacc = halloc(2 * nch)
+    hwacc2 = halloc(2 * nch)
+    hwcls = halloc(2 * nch)
+    prevfin = halloc(2 * nch * 66)
+    flt = halloc(nch * FLT)
+
+
+def chslot(bf, c):
+    return (bf * maxch + c) * acccap
+
+
+def tsat(v):
+    """clamp to +-2047"""
+    if sgt(v, 2047):
+        return 2047
+    if slt(v, 0 - 2047):
+        return 0 - 2047
+    return v
+
+
+def iabs(v):
+    if slt(v, 0):
+        return 0 - v
+    return v
+
+
+def magq(m):
+    """MagQ"""
+    if slt(m, 1):
+        return 0
+    if m <= 3:
+        return (m & 1) + 1
+    l = ilog(m) - 2
+    r = 2 * l + ((m >> l) & 1) + 1
+    if r > 31:
+        r = 31
+    return r
+
+
+def sq(v):
+    if slt(v, 0):
+        return magq(0 - v) | 32
+    return magq(v)
+
+
+def setslots():
+    sh = 32 - vtb
+    for i in range(12):
+        SB[i] = hash3(CTX[i], i, 7) >> sh
+
+
+def codebit(node, sel):
+    """TVbModel.CodeBit: the bit decoded"""
+    w = base(W1) + sel * NIN
+    w2 = base(W2) + (sel2 & 1023) * NIN
+    w3 = base(W3) + (sel3 & 1023) * NIN
+    h1 = 0
+    l1 = 0
+    h2 = 0
+    l2 = 0
+    h3 = 0
+    l3 = 0
+    for i in range(14):
+        if i < 12:
+            s = vmt + (i << vtb) + ((SB[i] + node) & vmask)
+            SP[i] = s
+            q = STR[(H[s] & 65535) >> 4]
+        elif i == 12:
+            q = priorst
+        else:
+            q = 256
+        ST[i] = q
+        a = H[w + i]
+        h1 += q * sar(a, 16)
+        l1 += q * (a & 65535)
+        a = H[w2 + i]
+        h2 += q * sar(a, 16)
+        l2 += q * (a & 65535)
+        a = H[w3 + i]
+        h3 += q * sar(a, 16)
+        l3 += q * (a & 65535)
+    s1 = tsat(h1 + sar(l1, 16))
+    s2 = tsat(h2 + sar(l2, 16))
+    s3 = tsat(h3 + sar(l3, 16))
+    p1 = SQ[s1 + 2047]
+    p2 = SQ[s2 + 2047]
+    p3 = SQ[s3 + 2047]
+    wl = base(WF) + 4 * ((sel >> 4) & 63)
+    a = H[wl]
+    hf = s1 * sar(a, 16)
+    lf = s1 * (a & 65535)
+    a = H[wl + 1]
+    hf += s2 * sar(a, 16)
+    lf += s2 * (a & 65535)
+    a = H[wl + 2]
+    hf += s3 * sar(a, 16)
+    lf += s3 * (a & 65535)
+    a = H[wl + 3]
+    hf += 256 * sar(a, 16)
+    lf += 256 * (a & 65535)
+    fs = tsat(hf + sar(lf, 16))
+    pr = SQ[fs + 2047]
+    pa = aprefine(apm1, pr, (sel * 4 + (node & 3)) & 1023)
+    i = node
+    if i > 15:
+        i = 15
+    pa2 = aprefine(apm2, pr, ((sel2 & 1023) * 16 + i) & 16383)
+    pa3 = aprefine(apm3, pr, ((sel3 & 1023) * 8 + (node & 7)) & 8191)
+    q = (2 * pr + 2 * pa + 2 * pa2 + 2 * pa3) >> 3
+    bit = decode(q * 16)
+    for i in range(12):
+        s = SP[i]
+        v = H[s]
+        p = v & 65535
+        n = v >> 16
+        if bit:
+            p = p + (((65535 - p) * RATE[n]) >> 16)
+            if p > 65503:
+                p = 65503
+        else:
+            p = p - ((p * RATE[n]) >> 16)
+            if p < 32:
+                p = 32
+        if n < VM_LIMIT:
+            n += 1
+        H[s] = p | (n << 16)
+    e1 = ((bit << 12) - p1) * 4
+    e2 = ((bit << 12) - p2) * 4
+    e3 = ((bit << 12) - p3) * 4
+    for i in range(14):
+        q = ST[i]
+        H[w + i] += sar(q * e1, 14)
+        H[w2 + i] += sar(q * e2, 14)
+        H[w3 + i] += sar(q * e3, 14)
+    err = ((bit << 12) - pr) * 2
+    H[wl] += sar(s1 * err, 14)
+    H[wl + 1] += sar(s2 * err, 14)
+    H[wl + 2] += sar(s3 * err, 14)
+    H[wl + 3] += sar(256 * err, 14)
+    apupdate(apm1, bit)
+    apupdate(apm2, bit)
+    apupdate(apm3, bit)
+    return bit
+
+
+def priorof(alo, ahi, blo, bhi):
+    """PriorOf: stretch of a * 4096 // (a + b), clamped to 1 .. 4095"""
+    if blo == 0 and bhi == 0:
+        return STR[4095]
+    if alo == 0 and ahi == 0:
+        return STR[1]
+    slo = alo + blo
+    shi = ahi + bhi
+    if slo < alo:
+        shi += 1
+    rlo = alo
+    rhi = ahi
+    q = 0
+    for k in range(12):
+        rhi = (rhi << 1) | (rlo >> 31)
+        rlo = rlo << 1
+        q = q << 1
+        if rhi > shi or (rhi == shi and rlo >= slo):
+            if rlo < slo:
+                rhi -= 1
+            rlo -= slo
+            rhi -= shi
+            q |= 1
+    if q < 1:
+        q = 1
+    if q > 4095:
+        q = 4095
+    return STR[q]
+
+
+# ------------------------------------------------------------ floors
+
+def renderpoint(x0, y0, x1, y1, xv):
+    dy = y1 - y0
+    adx = x1 - x0
+    if sle(adx, 0):
+        return y0
+    ady = iabs(dy)
+    err = ady * (xv - x0)
+    if slt(err, 0):
+        off = 0 - ((0 - err) // adx)
+    else:
+        off = err // adx
+    if slt(dy, 0):
+        return y0 - off
+    return y0 + off
+
+
+def floorstart(ch):
+    f = flt + ch * FLT
+    H[f] = 0
+    H[f + 1] = 0
+    if vmode == NONE or ch >= s_ch:
+        return
+    m = s_maps + MAP * H[s_modes + 2 * vmode + 1]
+    fr = s_floors + FLR * H[H[m + 5] + H[H[m + 4] + ch]]
+    if H[fr] != 1:
+        return
+    H[f] = 1
+    H[f + 1] = fr
+    H[f + 2] = NONE
+    for i in range(65):
+        H[f + 4 + i] = 0
+
+
+def floorpredict(ch, i):
+    f = flt + ch * FLT
+    fr = H[f + 1]
+    xs = H[fr + 9]
+    lo = H[H[fr + 10] + i]
+    hi = H[H[fr + 11] + i]
+    return renderpoint(H[xs + lo], H[f + 69 + lo], H[xs + hi], H[f + 69 + hi], H[xs + i])
+
+
+def foldof(ch, i, fin):
+    fr = H[flt + ch * FLT + 1]
+    pred = floorpredict(ch, i)
+    hiroom = H[fr + 13] - pred
+    loroom = pred
+    if slt(hiroom, loroom):
+        room = hiroom * 2
+    else:
+        room = loroom * 2
+    d = fin - pred
+    if d == 0:
+        r = 0
+    elif sgt(d, 0) and slt(2 * d, room):
+        r = 2 * d
+    elif slt(d, 0) and slt(0 - 2 * d - 1, room):
+        r = 0 - 2 * d - 1
+    elif sgt(hiroom, loroom):
+        r = fin - pred + loroom
+    else:
+        r = pred - fin + hiroom - 1
+    if slt(r, 0):
+        r = 0
+    if sgt(r, 1023):
+        r = 1023
+    return r
+
+
+def floorexpect(ch, i, bf):
+    pf = prevfin + (bf * maxch + ch) * 66
+    n = H[pf]
+    fr = H[flt + ch * FLT + 1]
+    if i < n and H[pf + 1 + i] > 0 and n == H[fr + 14]:
+        return foldof(ch, i, H[pf + 1 + i] - 1) + 1
+    return 0
+
+
+def flooradvance(ch, upto):
+    f = flt + ch * FLT
+    fr = H[f + 1]
+    n = H[fr + 14]
+    if upto > n:
+        upto = n
+    i = H[f + 2] + 1
+    while slt(i, upto):
+        if i < 2:
+            fin = H[f + 4 + i]
+        else:
+            pred = floorpredict(ch, i)
+            val = H[f + 4 + i]
+            hiroom = H[fr + 13] - pred
+            loroom = pred
+            if slt(hiroom, loroom):
+                room = hiroom * 2
+            else:
+                room = loroom * 2
+            if val == 0:
+                fin = pred
+            elif sge(val, room):
+                if sgt(hiroom, loroom):
+                    fin = val - loroom + pred
+                else:
+                    fin = pred - val + hiroom - 1
+            elif val & 1:
+                fin = pred - ((val + 1) >> 1)
+            else:
+                fin = pred + (val >> 1)
+        if slt(fin, 0):
+            fin = 0
+        if sgt(fin, 255):
+            fin = 255
+        H[f + 69 + i] = fin
+        H[f + 2] = i
+        i += 1
+
+
+def buildcurves():
+    global curvesready
+    curvesready = 1
+    if vbf:
+        n = s_b1 >> 1
+    else:
+        n = s_b0 >> 1
+    for ch in range(s_ch):
+        f = flt + ch * FLT
+        if H[f] == 0:
+            continue
+        fr = H[f + 1]
+        np = H[fr + 14]
+        flooradvance(ch, np)
+        H[f + 3] = n
+        mult = H[fr + 7]
+        xs = H[fr + 9]
+        so = H[fr + 12]
+        k = 0
+        x0 = H[xs + H[so]]
+        y0 = H[f + 69 + H[so]] * mult
+        for b in range(n):
+            while k < np - 1 and H[xs + H[so + k + 1]] <= b:
+                k += 1
+                x0 = H[xs + H[so + k]]
+                y0 = H[f + 69 + H[so + k]] * mult
+            if k < np - 1:
+                x1 = H[xs + H[so + k + 1]]
+                y1 = H[f + 69 + H[so + k + 1]] * mult
+                v = renderpoint(x0, y0, x1, y1, b)
+            else:
+                v = y0
+            if slt(v, 0):
+                v = 0
+            if sgt(v, 255):
+                v = 255
+            H[f + 134 + b] = v
+
+
+def curveat(c, b):
+    """Fl[c].Curve[b] if it is used and b is inside, else NONE"""
+    f = flt + c * FLT
+    if H[f] and b < H[f + 3]:
+        return H[f + 134 + b]
+    return NONE
+
+
+def residuelevel():
+    if vmode == NONE:
+        return 0
+    if curvesready == 0:
+        buildcurves()
+    if ev_ch >= s_ch:
+        return 0
+    m = s_maps + MAP * H[s_modes + 2 * vmode + 1]
+    mx = H[m + 4]
+    sm = H[mx + ev_ch]
+    r = s_res + RES * H[H[m + 6] + sm]
+    idx = H[r + 1] + ev_pos * H[r + 3] + (H[r + 3] >> 1)
+    res = 0
+    if H[r] == 2:
+        nch = 0
+        for c in range(s_ch):
+            if H[mx + c] == sm:
+                nch += 1
+        if nch == 0:
+            return 0
+        b = idx // nch
+        for c in range(s_ch):
+            if H[mx + c] == sm:
+                v = curveat(c, b)
+                if v != NONE and v > res:
+                    res = v
+    else:
+        v = curveat(ev_ch, idx)
+        if v != NONE:
+            res = v
+    return res
+
+
+# ------------------------------------------------------------ packets
+
+def startpacket():
+    global stamp, vbf, vmode, curvesready
+    savepartitions()
+    stamp += 1
+    vbf = 0
+    vmode = NONE
+    curvesready = 0
+    for c in range(maxch):
+        H[flt + c * FLT] = 0
+    for i in range(2048):
+        LAST1[i] = 0
+        LAST2[i] = 0
+
+
+def savepartitions():
+    if vmode != NONE:
+        for c in range(s_ch):
+            f = flt + c * FLT
+            pf = prevfin + (vbf * maxch + c) * 66
+            if H[f]:
+                n = H[H[f + 1] + 14]
+                flooradvance(c, n)
+                H[pf] = n
+                for i in range(n):
+                    H[pf + 1 + i] = H[f + 69 + i] + 1
+            else:
+                H[pf] = 0
+    for c in range(maxch):
+        n = H[accused + c]
+        if n == 0:
+            continue
+        a = acc + c * acccap
+        pa = prevacc + chslot(vbf, c)
+        pa2 = prevacc2 + chslot(vbf, c)
+        hw = hwacc + vbf * maxch + c
+        hw2 = hwacc2 + vbf * maxch + c
+        # PrevAcc2 := Copy(PrevAcc)
+        k = H[hw]
+        if H[hw2] > k:
+            k = H[hw2]
+        for i in range(k):
+            H[pa2 + i] = H[pa + i]
+        H[hw2] = H[hw]
+        for i in range(n):
+            H[pa + i] = H[a + i]
+            H[a + i] = 0
+        for i in range(n, H[hw]):
+            H[pa + i] = 0
+        if n > H[hw]:
+            H[hw] = n
+        H[accused + c] = 0
+    for c in range(maxch):
+        n = H[clsused + c]
+        if n == 0:
+            continue
+        a = cls_ + c * acccap
+        pa = prevcls + chslot(vbf, c)
+        hw = hwcls + vbf * maxch + c
+        for i in range(n):
+            H[pa + i] = H[a + i]
+            H[a + i] = 0
+        for i in range(n, H[hw]):
+            H[pa + i] = 0
+        if n > H[hw]:
+            H[hw] = n
+        H[clsused + c] = 0
+
+
+def residueof():
+    if vmode == NONE or ev_ch >= s_ch:
+        return NONE
+    m = s_maps + MAP * H[s_modes + 2 * vmode + 1]
+    return H[H[m + 6] + H[H[m + 4] + ev_ch]]
+
+
+def accat(base_, i):
+    """a channel's array read at i: 0 outside"""
+    if i < acccap:
+        return H[base_ + i]
+    return 0
+
+
+def codeclasses(r, prev):
+    """TVbModel.CodeClasses: the class codeword"""
+    global priorst, sel2, sel3
+    cb = H[r + 5]
+    bk = s_books + BK * cb
+    cpc = H[bk]
+    ncls = H[r + 4]
+    bf = vbf
+    c = ev_ch
+    oc = NONE
+    if c > 0:
+        oc = c - 1
+    nb = 0
+    while (1 << nb) < ncls:
+        nb += 1
+    e = 0
+    if curvesready == 0:
+        buildcurves()
+    cm = H[r + 7]
+    pa = prevacc + chslot(bf, c)
+    pcl = prevcls + chslot(bf, c)
+    ccl = cls_ + c * acccap
+    psz = H[r + 3]
+    for k in range(cpc):
+        part = ev_pos + k
+        cells = H[cm + k] + 2 * e * ncls
+        for xx in range(ncls):
+            WL[xx] = H[cells + 2 * xx]
+            WH[xx] = H[cells + 2 * xx + 1]
+        pe = 0
+        j = H[r + 1] + part * psz
+        jn = j + psz
+        if jn > acccap:
+            jn = acccap
+        while j < jn:
+            pe += iabs(H[pa + j])
+            j += 1
+        lvl = 0
+        f = flt + c * FLT
+        if H[f] and H[f + 3] > 0:
+            j = H[r + 1] + part * psz + (psz >> 1)
+            if H[r] == 2:
+                j = j // s_ch
+            if j < H[f + 3]:
+                lvl = H[f + 134 + j]
+        pc1 = 0
+        if part >= 1:
+            pc1 = accat(ccl, part - 1)
+        pc2 = 0
+        if part >= 2:
+            pc2 = accat(ccl, part - 2)
+        pp = accat(pcl, part)
+        pn = 64 * accat(pcl, part + 1)
+        if part >= 1:
+            pn += accat(pcl, part - 1)
+        ocl = 0
+        if oc != NONE:
+            ocl = accat(cls_ + oc * acccap, part)
+        bh = hash3(cb | (bf << 8), 55, 21)
+        mp = magq(pe)
+        CTX[0] = hash3(bh, pp, 1)
+        CTX[1] = hash3(bh, pp | (pc1 << 8), 2)
+        CTX[2] = hash3(bh, pc1 | (pc2 << 8), 3)
+        CTX[3] = hash3(bh, pp | (pn << 8), 4)
+        CTX[4] = hash3(bh, ocl | (pp << 8), 5)
+        CTX[5] = hash3(bh, mp | (pp << 8), 6)
+        CTX[6] = hash3(bh, mp | ((lvl >> 3) << 8), 7)
+        CTX[7] = hash3(bh, part | (pp << 16), 8)
+        CTX[8] = hash3(bh, k | (e << 4), prev + 12)
+        CTX[9] = hash3(bh, (lvl >> 4) | (pp << 8) | (pc1 << 16), 14)
+        CTX[10] = hash3(bh, mp | (pc1 << 8), 15)
+        CTX[11] = hash3(bh, 0, 16)
+        setslots()
+        hv = 0
+        node = 1
+        b = nb
+        while b > 0:
+            b -= 1
+            l0 = 0
+            h0 = 0
+            l1 = 0
+            h1 = 0
+            for xx in range(ncls):
+                if (xx >> (b + 1)) == hv:
+                    if (xx >> b) & 1:
+                        l1 += WL[xx]
+                        if l1 < WL[xx]:
+                            h1 += 1
+                        h1 += WH[xx]
+                    else:
+                        l0 += WL[xx]
+                        if l0 < WL[xx]:
+                            h0 += 1
+                        h0 += WH[xx]
+            z0 = l0 == 0 and h0 == 0
+            z1 = l1 == 0 and h1 == 0
+            if z0 and z1:
+                xb = 0
+                if (hv * 2) * (1 << b) >= ncls:
+                    xb = 1
+            elif z1:
+                xb = 0
+            elif z0:
+                xb = 1
+            else:
+                priorst = priorof(l1, h1, l0, h0)
+                sel = 256 + (node & 15) + 16 * (mp >> 2)
+                if sel > 383:
+                    sel = 383
+                sel2 = 768 + (((cb & 15) * 16 + (node & 15)) & 255)
+                sel3 = 768 + ((pp * 16 + (node & 15)) & 255)
+                xb = codebit(node, sel)
+            hv = hv * 2 + xb
+            node = node * 2 + xb
+        if hv >= ncls:
+            hv = ncls - 1
+        e = e * ncls + hv
+        if part < acccap:
+            H[ccl + part] = hv + 1
+        if H[clsused + c] <= part:
+            H[clsused + c] = part + 1
+    priorst = 0
+    return e
+
+
+def spanof():
+    """SpanOf: j0, step and s into SPAN[0 .. 2]"""
+    m = s_maps + MAP * H[s_modes + 2 * vmode + 1]
+    mx = H[m + 4]
+    sm = H[mx + ev_ch]
+    r = s_res + RES * H[H[m + 6] + sm]
+    s = 1
+    if H[r] == 2:
+        nch = 0
+        for c in range(s_ch):
+            if H[mx + c] == sm:
+                nch += 1
+        if nch > 0:
+            s = nch
+    dims = H[s_books + BK * ev_book]
+    if H[r] == 0:
+        SPAN[1] = H[r + 3] // dims
+        SPAN[0] = H[r + 1] + ev_pos * H[r + 3] + ev_sub
+    else:
+        SPAN[1] = 1
+        SPAN[0] = H[r + 1] + ev_pos * H[r + 3] + ev_sub * dims
+    SPAN[2] = s
+
+
+def codedigits(j0, step, s, prev):
+    """TVbModel.CodeDigits: the entry, one digit at a time"""
+    global priorst, sel2, sel3
+    bk = s_books + BK * ev_book
+    m = s_maps + MAP * H[s_modes + 2 * vmode + 1]
+    mx = H[m + 4]
+    sm = H[mx + ev_ch]
+    bf = vbf
+    lv = H[bk + 7]
+    vq = H[bk + 13]
+    rk = H[bk + 14]
+    nch = 0
+    if s > 1:
+        for c in range(s_ch):
+            if H[mx + c] == sm:
+                CHS[nch] = c
+                nch += 1
+    if nch == 0:
+        nch = 1
+        CHS[0] = ev_ch
+        s = 1
+    a_ = acc + ev_ch * acccap
+    pa = prevacc + chslot(bf, ev_ch)
+    pa2 = prevacc2 + chslot(bf, ev_ch)
+    z = 0
+    for d in range(1, lv):
+        if iabs(H[vq + H[rk + d]]) < iabs(H[vq + H[rk + z]]):
+            z = d
+    if curvesready == 0:
+        buildcurves()
+    e = 0
+    pw = 1
+    nzc = 0
+    ms = H[bk + 15]
+    for k in range(H[bk]):
+        j = j0 + k * step
+        if s > 1:
+            ci = j % nch
+            bin_ = j // nch
+        else:
+            ci = 0
+            bin_ = j
+        c = CHS[ci]
+        flv = curveat(c, bin_)
+        if flv == NONE:
+            flv = 0
+        cells = H[ms + k]
+        for d in range(lv):
+            t = cells + 2 * (e + H[rk + d] * pw)
+            WL[d] = H[t]
+            WH[d] = H[t + 1]
+        zl = WL[z]
+        zh = WH[z]
+        nl = 0
+        nh = 0
+        nv = 0
+        xd = 0
+        for d in range(lv):
+            if d != z:
+                nl += WL[d]
+                if nl < WL[d]:
+                    nh += 1
+                nh += WH[d]
+        if zl == 0 and zh == 0 and nl == 0 and nh == 0:
+            WL[z] = 1
+            zl = 1
+        for d in range(lv):
+            if WL[d] or WH[d]:
+                nv += 1
+                xd = d
+        if nv <= 1:
+            if nv == 0:
+                xd = z
+            d = xd
+        else:
+            a1 = 0
+            if j >= s:
+                a1 = accat(a_, j - s)
+            a2 = 0
+            if j >= 2 * s:
+                a2 = accat(a_, j - 2 * s)
+            a3 = 0
+            if j >= 3 * s:
+                a3 = accat(a_, j - 3 * s)
+            ap_ = 0
+            if nch > 1:
+                if ci > 0:
+                    ap_ = accat(a_, j - 1)
+                else:
+                    ap_ = accat(a_, j + 1)
+            e0 = H[a_ + j]
+            e1 = accat(a_, j + s)
+            pv = accat(pa, j)
+            pvn = iabs(accat(pa, j + s))
+            if j >= s:
+                pvn += iabs(accat(pa, j - s))
+            pz = priorof(nl, nh, zl, zh)
+            bh = hash3(ev_book | (ci << 16) | ((ev_pass & 7) << 20), 77, 13)
+            sqa1 = sq(a1)
+            sqpv = sq(pv)
+            CTX[2] = hash3(bh, e | (k << 24), prev * 3 + 3)
+            CTX[3] = hash3(bh, (bin_ >> 1) | ((e == 0) << 20), 4)
+            CTX[4] = hash3(bh, sqa1 | (sq(a2) << 6) | (sq(a3) << 12), 5)
+            CTX[5] = hash3(bh, sq(e0) | (sq(e1) << 6), 6)
+            CTX[6] = hash3(bh, sqpv | (magq(pvn) << 6), 7)
+            CTX[7] = hash3(bh, sq(ap_) | (sqa1 << 6), 8)
+            CTX[8] = hash3(bh, bin_ >> 3, sqpv + 64 * sqa1 + 99)
+            CTX[9] = hash3(bh, nzc | (k << 4) | (sqpv << 8), 14)
+            CTX[10] = hash3(bh, sq(accat(pa2, j)) | (sqpv << 6) | (sqa1 << 12), 15)
+            CTX[11] = hash3(bh, magq(iabs(a1) + iabs(a2) + iabs(a3) + iabs(ap_)) | ((flv >> 3) << 6) | (magq(pvn) << 11), 16)
+            CTX[1] = hash3(bh, bin_ >> 2, sq(e0) + 64 * sq(ap_) + 98)
+            CTX[0] = hash3(bh, e | (k << 24), (bin_ >> 5) + 1)
+            setslots()
+            mg = magq(iabs(a1) + iabs(ap_) + iabs(pv))
+            if mg > 15:
+                mg = 15
+            xx = magq(iabs(e0) + iabs(pv))
+            if xx > 31:
+                xx = 31
+            sel3 = ((pz + 2048) >> 7) * 32 + xx
+            d = z
+            sel = 208 + mg
+            if zl == 0 and zh == 0:
+                bit = 1
+            elif nl == 0 and nh == 0:
+                bit = 0
+            else:
+                priorst = pz
+                sel2 = (ev_book & 15) * 64 + ((bin_ >> 4) & 63)
+                bit = codebit(0, sel)
+            if bit:
+                ul = 0
+                uh = 0
+                dl = 0
+                dh = 0
+                for xx in range(lv):
+                    if xx > z:
+                        ul += WL[xx]
+                        if ul < WL[xx]:
+                            uh += 1
+                        uh += WH[xx]
+                    elif xx < z:
+                        dl += WL[xx]
+                        if dl < WL[xx]:
+                            dh += 1
+                        dh += WH[xx]
+                sel = 224 + mg
+                if dl == 0 and dh == 0:
+                    up = 1
+                elif ul == 0 and uh == 0:
+                    up = 0
+                else:
+                    priorst = priorof(ul, uh, dl, dh)
+                    sel2 = (ev_book & 31) * 32 + 1 + (sgt(ap_, 0)) + 2 * (slt(ap_, 0))
+                    up = codebit(1, sel)
+                sel = 240 + mg
+                if up:
+                    fl_ = ul
+                    fh = uh
+                else:
+                    fl_ = dl
+                    fh = dh
+                i = 0
+                while 1:
+                    if up:
+                        dd = z + 1 + i
+                    else:
+                        dd = z - 1 - i
+                    tl = WL[dd]
+                    th = WH[dd]
+                    if fl_ < tl:
+                        fh -= 1
+                    fl_ -= tl
+                    fh -= th
+                    if fl_ == 0 and fh == 0:
+                        break
+                    if tl or th:
+                        priorst = priorof(fl_, fh, tl, th)
+                        sel2 = (ev_book & 31) * 32 + 4 + 2 * (i & 7) + up + 16 * (i > 7)
+                        if i < 12:
+                            b2 = codebit(2 + 2 * i + up, sel)
+                        else:
+                            b2 = codebit(26 + up, sel)
+                        if b2 == 0:
+                            break
+                    i += 1
+                if up:
+                    d = z + 1 + i
+                else:
+                    d = z - 1 - i
+        d = H[rk + d]
+        e = e + d * pw
+        pw = pw * lv
+        v = H[vq + d]
+        if v != 0 and nzc < 15:
+            nzc += 1
+        t = H[a_ + j] + v
+        if sgt(iabs(t), 16777216):
+            t = 0
+        H[a_ + j] = t
+        if H[accused + ev_ch] <= j:
+            H[accused + ev_ch] = j + 1
+    priorst = 0
+    return e
+
+
+def placekey(withch):
+    c = 0
+    if withch:
+        c = ev_ch
+    return hash3(ev_tag | (ev_pass << 8) | (c << 16) | (vbf << 24), ev_pos | (ev_sub << 16), ev_book & 65535)
+
+
+def vmevent(tag, iscode, c, pass_, book):
+    """TVbModelSource: the event's value from the model (CodeEvent)"""
+    global ev_tag, ev_code, ev_ch, ev_pass, ev_book, ev_pos, ev_sub, sel2, sel3, vbf, vmode
+    ev_tag = tag
+    ev_code = iscode
+    ev_ch = c & 255
+    ev_pass = pass_ & 255
+    ev_book = book & 65535
+    ev_pos = curpos & 65535
+    ev_sub = cursub & 65535
+    kp = placekey(1)
+    kc = placekey(0)
+    hp_ = kp >> 14
+    hc = kc >> 14
+    prev = PREVVAL[hp_]
+    other = 0
+    if CURSTAMP[hc] == stamp and CURCH[hc] != ev_ch:
+        other = CURVAL[hc]
+    li = ev_ch * 8 + (ev_pass & 7)
+    l1 = LAST1[li]
+    l2 = LAST2[li]
+    bh = tag | ((ev_book & 65535) << 8) | (iscode << 24)
+    digit = 0
+    if tag == TAG_RESVEC and iscode and vmode != NONE:
+        bk = s_books + BK * ev_book
+        if H[bk + 12] and H[bk + 7] <= 64 and H[bk + 16] == H[bk]:
+            spanof()
+            if SPAN[0] < 1048576:
+                digit = 1
+    ri = NONE
+    if digit == 0 and tag == TAG_RESCLASS and iscode:
+        ri = residueof()
+        if ri != NONE:
+            r = s_res + RES * ri
+            if H[r + 7] == 0 or H[r + 5] != ev_book or H[r + 4] > 64:
+                ri = NONE
+    if digit:
+        v = codedigits(SPAN[0], SPAN[1], SPAN[2], prev)
+    elif ri != NONE:
+        v = codeclasses(s_res + RES * ri, prev)
+    else:
+        CTX[0] = hash3(bh, ev_pos | (ev_sub << 16), ev_pass + 100)
+        CTX[1] = hash3(bh, l1, 200)
+        CTX[2] = hash3(bh, prev, 300 + vbf)
+        CTX[3] = hash3(bh, other, 400)
+        CTX[4] = hash3(bh, l1 | (l2 << 16), 500)
+        CTX[5] = hash3(bh, prev | (other << 16), 600)
+        CTX[6] = hash3(bh, prev | (l1 << 16), 700)
+        CTX[7] = hash3(bh, ev_pos | (ev_sub << 12) | (ev_pass << 20), prev + 52428800)
+        fctx = 0
+        f = flt + ev_ch * FLT
+        if tag == TAG_FLOORY:
+            if H[f] and ev_pos >= 2 and ev_pos < H[H[f + 1] + 14]:
+                flooradvance(ev_ch, ev_pos)
+                fctx = floorpredict(ev_ch, ev_pos) | 65536
+        elif tag == TAG_RESCLASS or tag == TAG_RESVEC:
+            fctx = (residuelevel() >> 2) | (ev_pass << 8) | 131072
+        CTX[8] = hash3(bh, fctx, 1200)
+        if tag == TAG_FLOORY and fctx != 0:
+            fp = floorexpect(ev_ch, ev_pos, vbf)
+            fo = floorexpect(ev_ch, ev_pos, 1 - vbf)
+            fc = 0
+            if ev_ch > 0:
+                g = f - FLT
+                if H[g] and ev_pos < H[H[g + 1] + 14] and H[H[g + 1] + 14] == H[H[f + 1] + 14]:
+                    flooradvance(ev_ch - 1, ev_pos + 1)
+                    fc = foldof(ev_ch, ev_pos, H[g + 69 + ev_pos]) + 1
+            CTX[9] = hash3(bh, fc | (fp << 11), 1400)
+            CTX[10] = hash3(bh, fo | (fp << 11), 1500)
+            CTX[11] = hash3(bh, fp | (fc << 11), l1 + 1600)
+        else:
+            CTX[9] = hash3(bh, l1 | (other << 16), 1400)
+            CTX[10] = hash3(bh, ev_pos, fctx + 1500)
+            CTX[11] = hash3(bh, 0, 1600)
+        sel = tag * 16
+        setslots()
+        if iscode:
+            bk = s_books + BK * ev_book
+            tr = H[bk + 5]
+            node = 0
+            depth = 0
+            while 1:
+                t = tr + 2 * node
+                if H[t] == 0:
+                    bit = 1
+                elif H[t + 1] == 0:
+                    bit = 0
+                else:
+                    i = depth
+                    if i > 15:
+                        i = 15
+                    sel2 = (ev_book & 31) * 32 + i * 2 + (l1 != 0)
+                    sel3 = tag * 64 + i * 4 + (prev != 0) + 2 * (other != 0)
+                    bit = codebit(node, sel + i)
+                nx = H[t + bit]
+                depth += 1
+                if slt(nx, 0):
+                    v = 0 - nx - 1
+                    break
+                if nx == 0:
+                    error()
+                node = nx
+        else:
+            v = 0
+            node = 1
+            depth = book
+            while depth > 0:
+                depth -= 1
+                i = depth
+                if i > 15:
+                    i = 15
+                sel2 = 512 + tag * 32 + i * 2 + (l1 != 0)
+                sel3 = tag * 64 + 32 + i * 2 + (prev != 0)
+                bit = codebit(node, sel + i)
+                v = v | (bit << depth)
+                node = (node << 1) | bit
+                if node > 16777215:
+                    node = (node & 65535) | 65536
+    PREVVAL[hp_] = v + 1
+    CURVAL[hc] = v + 1
+    CURCH[hc] = ev_ch
+    CURSTAMP[hc] = stamp
+    LAST2[li] = l1
+    LAST1[li] = v + 1
+    if tag == TAG_MODE:
+        if v < s_nmodes:
+            vbf = H[s_modes + 2 * v]
+            vmode = v
+    elif tag == TAG_FLOORNZ:
+        if v:
+            floorstart(ev_ch)
+        else:
+            H[flt + ev_ch * FLT] = 0
+    elif tag == TAG_FLOORY0 or tag == TAG_FLOORY1 or tag == TAG_FLOORY:
+        f = flt + ev_ch * FLT
+        if H[f] and ev_pos < H[H[f + 1] + 14]:
+            flooradvance(ev_ch, ev_pos)
+            H[f + 4 + ev_pos] = v
+            flooradvance(ev_ch, ev_pos + 1)
+    return v
+
+
+def codetail(nbits):
+    """TVbModel.CodeTail: the bits written after the packet's"""
+    prevbit = 0
+    t = base(TAILT)
+    for i in range(nbits):
+        tc = nbits - i
+        if tc > 15:
+            tc = 15
+        tc = tc * 2 + prevbit
+        if nbits > 64:
+            tc += 64
+        bit = decode(H[t + tc] & 65535)
+        tupdate(t, tc, bit)
+        bwbit(bit)
+        prevbit = bit

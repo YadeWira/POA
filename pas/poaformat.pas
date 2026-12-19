@@ -90,6 +90,27 @@ function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
   packet): the key FMOD's FSB5 files give for each sound. }
 function PoaDictSetup(crc: LongWord; out setup: TBytes): Boolean;
 
+{ The zpaq-std plugin's codec, poa1: the stream its ZPAQL decoder reads
+  (pas/plugin/zpaql/). PoaPluginTakes: 1 if the file is Ogg with a Vorbis
+  stream that poa1 takes (every stream Vorbis or kept as bytes), 2 if it
+  is Ogg poa1 does not
+  take, 0 if it is not Ogg. PoaPluginEncode: the stream (the coder's
+  bytes, nothing around them), or False if the file needs numbers of more
+  than 32 bits; rawAudio codes the audio packets as bytes (tests).
+  PoaPluginDecode: the file back from the stream and its size. }
+function PoaPluginTakes(const a: TBytes): Integer;
+type
+  TPoaStream = record
+    Codec: TOggCodec;
+    NPk: SizeInt;
+    Pk: array of TBytes;
+  end;
+  TStreams = array of TPoaStream;
+{ The logical streams of an Ogg file as the coder splits them. }
+function PoaSplit(const a: TBytes): TStreams;
+function PoaPluginEncode(const a: TBytes; out body: TBytes; rawAudio: Boolean = False): Boolean;
+function PoaPluginDecode(const body: TBytes; size: QWord): TBytes;
+
 implementation
 
 {$I poadict.inc}
@@ -152,7 +173,11 @@ type
       packet's or FLAC frame's flag was coded (format 3); without them the stream is format 1's, byte for byte, and
       is written as format 1 (a release that reads only 1 opens it) }
     NeedFormat: Integer;
-    constructor Create(size: QWord);
+    { the zpaq-std plugin's stream (poa1): no setup dictionary, no covers,
+      what its ZPAQL decoder reads; RawAudio (tests only) codes every
+      Vorbis packet as bytes }
+    Plugin, RawAudio: Boolean;
+    constructor Create(size: QWord; aPlugin: Boolean = False);
     destructor Destroy; override;
     procedure CodeStreams;
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
@@ -172,14 +197,15 @@ type
 
 { ---- the coder ---- }
 
-constructor TCoder.Create(size: QWord);
+constructor TCoder.Create(size: QWord; aPlugin: Boolean);
 begin
   inherited Create;
   TabBits := TableBits(size);
   Format := POA_FORMAT;
   NeedFormat := 1;
+  Plugin := aPlugin;
   Side := TSideModels.Create(TabBits);
-  Side.SetDict(@VORBIS_DICT[0], Length(VORBIS_DICT));
+  if not Plugin then Side.SetDict(@VORBIS_DICT[0], Length(VORBIS_DICT));
   Vm := nil;
   VmSrc := nil;
   OutCap := High(QWord);
@@ -785,7 +811,7 @@ begin
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
     if Ac.Encoding then
-      if (Length(pk) > 0) and ((pk[0] and 1) = 0) and
+      if (Length(pk) > 0) and ((pk[0] and 1) = 0) and not RawAudio and
          (VorbisReadAudio(s^, pk, 0, Length(pk), vp) = vsOk) then
         kind := KIND_VORBIS;
     kind := Side.CodeFlag(Ac, kind, 1);
@@ -849,7 +875,7 @@ begin
   begin
     { a comment header: its pictures apart (poacover), the rest as bytes }
     covers := nil;
-    withCovers := (Streams[k].Codec in [ocVorbis, ocOpus]) and (idx = 1);
+    withCovers := (Streams[k].Codec in [ocVorbis, ocOpus]) and (idx = 1) and not Plugin;
     if withCovers then
     begin
       CodeCovers(pk, covers);
@@ -1362,6 +1388,100 @@ begin
     cd.Free;
   end;
   SetLength(Result, outLen);
+end;
+
+function PoaPluginTakes(const a: TBytes): Integer;
+var
+  sc: TOggScan;
+  ps: TIntArray;
+  st: TStreamArray;
+  i: SizeInt;
+  vorbis: Boolean;
+begin
+  OggScan(a, sc);
+  if Length(sc.Pages) = 0 then Exit(0);
+  Result := 2;
+  st := Split(a, sc, ps);
+  vorbis := False;
+  for i := 0 to High(st) do
+    case st[i].Codec of
+      ocVorbis: vorbis := True;
+      ocOpus, ocFlac, ocSpeex, ocTheora: Exit;
+    end;
+  if vorbis then Result := 1;
+end;
+
+function PoaSplit(const a: TBytes): TStreams;
+var
+  sc: TOggScan;
+  ps: TIntArray;
+  st: TStreamArray;
+  k: SizeInt;
+begin
+  OggScan(a, sc);
+  st := Split(a, sc, ps);
+  Result := nil;
+  SetLength(Result, Length(st));
+  for k := 0 to High(st) do
+  begin
+    Result[k].Codec := st[k].Codec;
+    Result[k].NPk := st[k].NPk;
+    Result[k].Pk := st[k].Pk;
+  end;
+end;
+
+function PoaPluginEncode(const a: TBytes; out body: TBytes; rawAudio: Boolean): Boolean;
+var
+  cd: TCoder;
+  sc: TOggScan;
+  ps: TIntArray;
+  dummy: TBytes;
+  dl: SizeInt;
+begin
+  body := nil;
+  if PoaPluginTakes(a) <> 1 then Exit(False);
+  OggScan(a, sc);
+  cd := TCoder.Create(Length(a), True);
+  try
+    cd.RawAudio := rawAudio;
+    cd.Streams := Split(a, sc, ps);
+    cd.Ac.InitEncode;
+    cd.CodeStreams;
+    dummy := nil;
+    dl := 0;
+    CodePages(cd, a, sc, ps, dummy, dl);
+    body := cd.Ac.Finish;
+    Result := not cd.Side.Wide;
+  finally
+    cd.Free;
+  end;
+  if not Result then body := nil;
+end;
+
+function PoaPluginDecode(const body: TBytes; size: QWord): TBytes;
+var
+  cd: TCoder;
+  sc: TOggScan;
+  ps: TIntArray;
+  outLen: SizeInt;
+begin
+  Result := nil;
+  SetLength(Result, size);
+  outLen := 0;
+  sc.Clear;
+  ps := nil;
+  cd := TCoder.Create(size, True);
+  try
+    cd.OutCap := size;
+    cd.Budget := size;
+    cd.Side.MaxBytes := size;
+    cd.Ac.InitDecode(body, 0);
+    cd.CodeStreams;
+    CodePages(cd, nil, sc, ps, Result, outLen);
+  finally
+    cd.Free;
+  end;
+  if QWord(outLen) <> size then raise EPoaFormat.Create('damaged: size differs');
 end;
 
 function PoaDecode(const c: TBytes): TBytes;
