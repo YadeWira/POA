@@ -123,6 +123,10 @@ type
     OutCap, Budget: QWord;
     { the format of the stream (decoding: the header's) }
     Format: Integer;
+    { encoding: a SILK or hybrid packet went to CodeOpus, which format 1
+      does not do; without one the stream is format 1's, byte for byte,
+      and is written as format 1 (a release that reads only 1 opens it) }
+    UsedFormat2: Boolean;
     constructor Create(size: QWord);
     destructor Destroy; override;
     procedure CodeStreams;
@@ -491,7 +495,11 @@ begin
   if (Streams[k].Codec = ocOpus) and (idx >= 2) then
   begin
     if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= OPUS_MAX_PACKET) then
-      if (OpusIsCelt(pk[0]) or (Format >= 2)) and OpusFrames(pk, Length(pk), fr) then kind := KIND_OPUS;
+      if (OpusIsCelt(pk[0]) or (Format >= 2)) and OpusFrames(pk, Length(pk), fr) then
+      begin
+        kind := KIND_OPUS;
+        if not OpusIsCelt(pk[0]) then UsedFormat2 := True;
+      end;
     if Side.CodeFlag(Ac, Ord(kind = KIND_OPUS), 200) <> 0 then
     begin
       CodeOpus(pk);
@@ -994,6 +1002,7 @@ var
   body, dummy: TBytes;
   dl: SizeInt;
   h: THash16;
+  fmt: Byte;
 begin
   OggScan(a, sc);
   cd := TCoder.Create(Length(a));
@@ -1006,6 +1015,7 @@ begin
     CodePages(cd, a, sc, ps, dummy, dl);
     body := cd.Ac.Finish;
     st := cd.Stats;
+    if cd.UsedFormat2 then fmt := 2 else fmt := 1;
     st.Streams := Length(cd.Streams);
   finally
     cd.Free;
@@ -1014,12 +1024,13 @@ begin
   SetLength(Result, POA_HEADER + Length(body));
   FillChar(Result[0], POA_HEADER, 0);
   Move(MAGIC[0], Result[0], 4);
-  Result[4] := POA_FORMAT;
+  Result[4] := fmt;
   Result[5] := 0;
   if Length(body) >= Length(a) then
   begin
     body := a;
     SetLength(Result, POA_HEADER + Length(body));
+    Result[4] := 1;   { stored: what format 1 reads as well }
     Result[5] := FLAG_STORED;
   end;
   Wr64(Result, 6, Length(a));

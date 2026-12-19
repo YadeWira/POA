@@ -43,6 +43,15 @@ for f in tests/poa*/*.poa; do
 done
 [ "$nref" -ge 28 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
+# a file without SILK or hybrid Opus is written as format 1, which 0.1.0
+# reads (doc/STABILITY.md); one with them, as format 2
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2; do
+  o=${c%:*}; want=${c#*:}
+  "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
+  got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
+  [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
+done
+echo "the oldest format that holds a file: 1 without SILK, 2 with"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)
