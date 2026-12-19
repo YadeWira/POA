@@ -29,6 +29,8 @@ step "$T/test_theora" tests/ogg/*.ogv
 step "$T/test_thmodel" tests/ogg/*.ogv
 step "$T/test_speex" tests/ogg/*.spx
 step "$T/test_sxmodel" tests/ogg/*.spx
+step "$T/test_flac" tests/ogg/*.oga
+step "$T/test_flmodel" tests/ogg/*.oga
 step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest
 step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
@@ -48,15 +50,15 @@ done
 [ "$nref" -ge 28 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
-# reads (doc/STABILITY.md); one with them, as format 2; one with Theora or
-# Speex, 3
-for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3; do
+# reads (doc/STABILITY.md); one with them, as format 2; one with Theora,
+# Speex or FLAC, 3
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:3; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
   [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
 done
-echo "the oldest format that holds a file: 1 without SILK, Theora or Speex, 2 with SILK, 3 with Theora or Speex"
+echo "the oldest format that holds a file: 1 without SILK, Theora, Speex or FLAC, 2 with SILK, 3 with Theora, Speex or FLAC"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)
@@ -79,7 +81,7 @@ echo "== libpoa"
 # fails without a word (from PJA's test.sh)
 case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 # a few samples of each codec: the test runs each one several ways
-LIBSET="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_chained.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_64k_st.opus tests/ogg/opus_silk_st_fec.opus tests/ogg/opus_hybrid_fec.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv"
+LIBSET="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_chained.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_64k_st.opus tests/ogg/opus_silk_st_fec.opus tests/ogg/opus_hybrid_fec.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv tests/ogg/flac_mono.oga"
 sh pas/lib/build.sh "$OUT/lib" > "$OUT/lib.log" 2>&1 || { cat "$OUT/lib.log"; echo "FAIL: libpoa did not build"; exit 1; }
 LIBF=$(tail -1 "$OUT/lib.log")
 # its C objects call no library either (the DLL has no C runtime)

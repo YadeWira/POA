@@ -67,8 +67,10 @@ comes back byte for byte, and nothing is written unless it verified.
   pitch, gains, codebook indices, in every layer) with the mode of its
   stream's header, through a context model: 5 Speex files (6.3 MB) to
   77.62%, where 0.2.1 gave 89.45%.
-- **FLAC**: its packets through a byte model that predicts each packet
-  from the earlier ones; not yet to its symbols.
+- **FLAC** in Ogg (since 0.3.0): each frame read to its fields and
+  residuals (its CRCs worked out, not stored), the residuals through a
+  context model with a match model for repeated audio: 18 Ogg FLAC files
+  of libFLAC and ffmpeg (126 MB) to 89.55%, where 0.2.1 gave 92.83%.
 
 A file POA does not make smaller is stored as it is (30 bytes larger); a
 file with no Ogg page is refused. `poa info` says what POA does with a

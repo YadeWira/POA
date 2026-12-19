@@ -385,13 +385,15 @@ begin
   n.Num('theora_frames_as_bytes', r.stats.TheoraRawFrames);
   n.Num('speex_packets_modelled', r.stats.SpeexPackets);
   n.Num('speex_packets_as_bytes', r.stats.SpeexRawPackets);
+  n.Num('flac_frames_modelled', r.stats.FlacFrames);
+  n.Num('flac_frames_as_bytes', r.stats.FlacRawFrames);
   n.Num('packets_as_bytes', r.stats.VorbisRaw + r.stats.OtherPackets);
   if r.stored then line := 'takes it: stored as is (the coded stream would not be smaller), '
   else line := 'takes it: ';
   line := line + IntToStr(Length(d)) + ' B -> ' + IntToStr(Length(poa)) + ' B';
   if Length(d) > 0 then line := line + ' (' + DotNumber(100 * Length(poa) / Length(d), 2) + '%)';
   if (r.stats.VorbisEvents > 0) or
-     (r.stats.OpusFrames + r.stats.SilkFrames + r.stats.OpusRepeats + r.stats.TheoraFrames + r.stats.SpeexPackets = 0) then
+     (r.stats.OpusFrames + r.stats.SilkFrames + r.stats.OpusRepeats + r.stats.TheoraFrames + r.stats.SpeexPackets + r.stats.FlacFrames = 0) then
     line := line + ', ' + IntToStr(r.stats.VorbisEvents) + ' Vorbis packets modelled';
   if r.stats.OpusFrames + r.stats.OpusRawFrames + r.stats.OpusRepeats > 0 then
     line := line + ', ' + IntToStr(r.stats.OpusFrames) + ' Opus frames modelled (' +
@@ -406,6 +408,9 @@ begin
   if r.stats.SpeexPackets + r.stats.SpeexRawPackets > 0 then
     line := line + ', ' + IntToStr(r.stats.SpeexPackets) + ' Speex packets modelled (' +
             IntToStr(r.stats.SpeexRawPackets) + ' as bytes)';
+  if r.stats.FlacFrames + r.stats.FlacRawFrames > 0 then
+    line := line + ', ' + IntToStr(r.stats.FlacFrames) + ' FLAC frames modelled (' +
+            IntToStr(r.stats.FlacRawFrames) + ' as bytes)';
   line := line + ', ' + IntToStr(r.stats.VorbisRaw + r.stats.OtherPackets) + ' packets as bytes';
 end;
 

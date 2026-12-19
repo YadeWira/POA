@@ -21,7 +21,9 @@
        Theora model (poatheora reads it with the codebooks of its stream's
        setup header, poathmodel codes its symbols; the bytes after them as
        bytes), and so does a Speex packet (poaspeex reads its fields with
-       the mode of its stream's header, poasxmodel codes them). An Opus
+       the mode of its stream's header, poasxmodel codes them) and a FLAC
+       frame (poaflac reads its fields and residuals, poaflmodel codes
+       them; its CRCs are worked out, not coded). An Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -40,7 +42,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -64,6 +66,7 @@ type
     OpusRepeats: SizeInt;                 { Opus packets equal to an earlier one }
     TheoraFrames, TheoraRawFrames: SizeInt;   { Theora frames through the model, and kept as bytes }
     SpeexPackets, SpeexRawPackets: SizeInt;   { Speex packets through the model, and kept as bytes }
+    FlacFrames, FlacRawFrames: SizeInt;       { FLAC frames through the model, and kept as bytes }
     Covers: SizeInt;              { pictures in comment headers coded through PJA or PPA }
   end;
 
@@ -116,6 +119,8 @@ type
     ThReady: Boolean;           { Theora: the setup read too }
     Sx: TSxSetup;               { Speex: what its header says }
     SxReady: Boolean;           { Speex: the header read }
+    Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
+    FlReady: Boolean;           { FLAC: the STREAMINFO read }
   end;
 
   TCoder = class
@@ -129,6 +134,9 @@ type
     Tc: TThCoder;               { the Theora reader, of one stream at a time }
     SpxM: TSxModel;
     SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
+    FlM: TFlModel;
+    FlC: TFlCoder;              { the FLAC reader, set to each stream's STREAMINFO }
+    FlStream: Integer;          { the stream FlC predicts frame numbers for }
     Streams: array of TStreamInfo;
     States: array of TCodecState;
     Stats: TPoaStats;
@@ -141,7 +149,7 @@ type
     Format: Integer;
     { encoding: the oldest format that holds the stream. A SILK or hybrid
       packet went to CodeOpus (format 2), a Theora frame's or Speex
-      packet's flag was coded (format 3); without them the stream is format 1's, byte for byte, and
+      packet's or FLAC frame's flag was coded (format 3); without them the stream is format 1's, byte for byte, and
       is written as format 1 (a release that reads only 1 opens it) }
     NeedFormat: Integer;
     constructor Create(size: QWord);
@@ -158,6 +166,8 @@ type
     procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeSpeex(k: Integer; var pk: TPacket);
     function SpeexCoder(k: Integer): TSxCoder;
+    procedure CodeFlac(k: Integer; var pk: TPacket);
+    function FlacCoder(k: Integer): TFlCoder;
   end;
 
 { ---- the coder ---- }
@@ -182,6 +192,8 @@ begin
   Tc.Free;
   SpxC.Free;
   SpxM.Free;
+  FlC.Free;
+  FlM.Free;
   for k := 0 to High(States) do States[k].Th.Free;
   Tm.Free;
   Side.Free;
@@ -344,6 +356,8 @@ const
   KIND_THEORA = 3;
   KIND_SPEEX = 4;
   SPEEX_MAX_PACKET = 1 shl 20;
+  KIND_FLAC = 5;
+  FLAC_MAX_PACKET = 1 shl 24;
   OPUS_MAX_PACKET = 1 shl 20;
   THEORA_MAX_PACKET = 1 shl 26;
 
@@ -585,6 +599,67 @@ begin
   Inc(Stats.SpeexPackets);
 end;
 
+{ The FLAC reader, set to stream k's STREAMINFO; a new stream starts its
+  frame number prediction over. }
+function TCoder.FlacCoder(k: Integer): TFlCoder;
+begin
+  if FlC = nil then
+  begin
+    FlC := TFlCoder.Create(States[k].Fl);
+    FlStream := -1;
+  end;
+  if FlStream <> k then
+  begin
+    FlC.Info := States[k].Fl;
+    FlC.HaveLast := False;
+    FlC.LastNum := 0;
+    FlC.LastBlock := 0;
+    FlStream := k;
+  end;
+  Result := FlC;
+end;
+
+{ A FLAC frame that comes back exact: its length, its fields and residuals
+  through the model, then the bytes after it. }
+procedure TCoder.CodeFlac(k: Integer; var pk: TPacket);
+var
+  n, used: SizeInt;
+  c: TFlCoder;
+begin
+  n := Side.CodeNum(Ac, Length(pk), 210);
+  if not Ac.Encoding then
+  begin
+    if (n < 6) or (n > FLAC_MAX_PACKET) or (QWord(n) > Budget) then
+      raise EPoaFormat.Create('damaged stream (FLAC length)');
+    Dec(Budget, n);
+    pk := nil;
+    SetLength(pk, n);
+    FillChar(pk[0], n, 0);
+  end;
+  if FlM = nil then
+  begin
+    if TabBits < 20 then FlM := TFlModel.Create(TabBits) else FlM := TFlModel.Create(20);
+    FlM.Ac := @Ac;
+  end;
+  c := FlacCoder(k);
+  c.Hook := FlM;
+  try
+    if Ac.Encoding then c.InitDecode(@pk[0], n) else c.InitEncode(n);
+    c.Frame;
+    if not Ac.Encoding then
+    begin
+      used := c.OutBytes;
+      if used > n then raise EFlac.Create('frame past the end');
+      Move(c.Out[0], pk[0], used);
+    end;
+  except
+    on e: EFlac do raise EPoaFormat.Create('damaged stream (FLAC frame: ' + e.Message + ')');
+  end;
+  used := c.OutBytes;
+  if used < n then CodeSome(pk, used, n - used, 1112);
+  Inc(Stats.FlacFrames);
+end;
+
 const
   OPUS_SEEN = 4096;
 
@@ -694,6 +769,19 @@ begin
     end;
     Inc(Stats.SpeexRawPackets);
   end;
+  { a FLAC frame: through the model when it comes back exact }
+  if (Streams[k].Codec = ocFlac) and (Format >= 3) and States[k].FlReady and (idx >= 1) then
+  begin
+    if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) and FlacIsFrame(@pk[0], Length(pk)) then
+      if FlacRoundTrip(FlacCoder(k), @pk[0], Length(pk)) then kind := KIND_FLAC;
+    NeedFormat := 3;
+    if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
+    begin
+      CodeFlac(k, pk);
+      Exit;
+    end;
+    if (Length(pk) > 0) and (pk[0] = $FF) then Inc(Stats.FlacRawFrames);
+  end;
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
     if Ac.Encoding then
@@ -794,7 +882,9 @@ begin
   else if Streams[k].Codec = ocTheora then
     NoteTheoraPacket(k, pk, idx)
   else if (Streams[k].Codec = ocSpeex) and (idx = 0) and (Length(pk) > 0) then
-    States[k].SxReady := SpeexReadHeader(@pk[0], Length(pk), States[k].Sx);
+    States[k].SxReady := SpeexReadHeader(@pk[0], Length(pk), States[k].Sx)
+  else if (Streams[k].Codec = ocFlac) and (idx = 0) and (Length(pk) > 0) then
+    States[k].FlReady := FlacReadInfo(@pk[0], Length(pk), States[k].Fl);
 end;
 
 procedure TCoder.CodeStreams;
