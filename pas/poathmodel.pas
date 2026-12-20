@@ -47,6 +47,7 @@ type
     Mx, Mx2: TMixer;
     Ap1, Ap2: TApm;
     Sel2: Integer;
+    Core: TM8Core;
     { the last values of each element (and context) }
     Prev: array[TThElem, 0..7, 0..1] of LongInt;
     { per fragment: the coefficient magnitudes (capped at 15) when it was
@@ -116,6 +117,13 @@ begin
   Mx2.Init(TM_INPUTS + 1, 4096);
   Ap1.Init(4096);
   Ap2.Init(65536);
+  for i := 0 to TM_INPUTS - 1 do Core.Tab[i] := @T[i].S[0];
+  Core.Mask := TabMask;
+  Core.Rate := @RateTab[0];
+  Core.Stretch := @StretchTab[0];
+  Core.Squash := @SquashTab[-2047];
+  Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0];
+  Core.Ap1 := @Ap1.T[0]; Core.Ap2 := @Ap2.T[0];
   FillChar(Prev, SizeOf(Prev), 0);
   FillChar(LastTok, SizeOf(LastTok), 0);
   NFrags := 0;
@@ -125,7 +133,10 @@ procedure TThModel.SetSlots;
 var i: Integer;
 begin
   for i := 0 to TM_INPUTS - 1 do
+  begin
     SlotBase[i] := T[i].Slot(Hash3(Cx[i], LongWord(i), 11)) and not SizeInt(15);
+    Core.Base[i] := SlotBase[i];
+  end;
 end;
 
 { Codes one decision in slot Sub (0..15) after SlotBase of every table. }
@@ -138,6 +149,13 @@ var
   w, w2: PInteger;
   v: LongWord;
 begin
+  if not Stat then
+  begin
+    p := poa_m8_predict(Core, Sub, MixSel, Sel2, ApCtx);
+    Bit := Ac^.Code(Bit, p shl 4);
+    poa_m8_update(Core, Bit);
+    Exit(Bit);
+  end;
   w := @Mx.W[(MixSel and 4095) * Mx.NIn];
   w2 := @Mx2.W[(Sel2 and 4095) * Mx2.NIn];
   dot := 0; dot2 := 0;

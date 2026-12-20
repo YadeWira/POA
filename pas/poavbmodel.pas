@@ -61,6 +61,7 @@ type
     Mx2, Mx3: TMixer;                 { more weight sets, chosen by other contexts }
     Wf: array[0..63, 0..3] of Integer;   { second layer: the three mixers and a bias }
     Sel2, Sel3: Integer;
+    Core: TVbCore;
     Apm1, Apm2, Apm3: TApm;
     PrevVal: array of LongWord;       { hash(place, block size) -> value + 1 }
     CurVal: array of LongWord;        { hash(place without channel) -> value + 1, this packet }
@@ -131,6 +132,8 @@ function TableBits(n: QWord): Integer;
 var
   { Statistics for tuning: bits spent per tag (only when VbStats is set). }
   VbStats: Boolean = False;
+  { the bit in C (poacore.c), the same as in Pascal; False: in Pascal }
+  VbC: Boolean = True;
   VbLimit: Integer = 60;
   VbDigits: Boolean = True;
   VbMix2Rate: Integer = 2;
@@ -152,6 +155,7 @@ type
   end;
 
 implementation
+
 
 
 function TableBits(n: QWord): Integer;
@@ -190,6 +194,15 @@ begin
   Apm1.Init(16 * 64);
   Apm2.Init(1 shl 14);
   Apm3.Init(1 shl 13);
+  for i := 0 to VM_INPUTS - 1 do Core.Tab[i] := TabPtr[i];
+  Core.Mask := TabMask;
+  Core.Rate := @RateTab[0];
+  Core.Stretch := @StretchTab[0];
+  Core.Squash := @SquashTab[-2047];
+  Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0]; Core.W3 := @Mx3.W[0];
+  Core.Wf := @Wf[0, 0];
+  Core.Apm1 := @Apm1.T[0]; Core.Apm2 := @Apm2.T[0]; Core.Apm3 := @Apm3.T[0];
+  Core.Limit := VbLimit; Core.ApmMode := VbApm; Core.MixRate := VbMixRate; Core.Mix2Rate := VbMix2Rate;
   SetLength(PrevVal, 1 shl VM_HIST_BITS);
   SetLength(CurVal, 1 shl VM_HIST_BITS);
   SetLength(CurCh, 1 shl VM_HIST_BITS);
@@ -849,7 +862,10 @@ var
   i: Integer;
 begin
   for i := 0 to VM_INPUTS - 1 do
+  begin
     SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 7));
+    Core.Base[i] := SlotBase[i];
+  end;
 end;
 
 function TVbModel.CodeBit(var ac: TArith; bit, node, sel: Integer): Integer;
@@ -862,6 +878,14 @@ var
   v: LongWord;
   dc: Double;
 begin
+  if VbC then
+  begin
+    Core.PriorSt := PriorSt;
+    q := poa_vb_predict(Core, node, sel, Sel2, Sel3);
+    Result := ac.Code(bit, q * 16);
+    poa_vb_update(Core, Result);
+    Exit;
+  end;
   dot := 0; dot2 := 0; dot3 := 0;
   w := @Mx.W[sel * Mx.NIn];
   w2 := @Mx2.W[(Sel2 and 1023) * Mx2.NIn];

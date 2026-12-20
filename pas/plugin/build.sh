@@ -35,6 +35,7 @@ LDN=
 if [ -z "$WIN" ] && [ "$(uname -s)" = Darwin ]; then EXT=dylib; LDN="-k-install_name -k@rpath/poa.dylib"; fi
 CC="$CC" sh "$VPPA/build_c.sh" "$OUT/c" $PIC
 CC="$CC" sh "$VEND/build_c.sh" "$OUT/c" $PIC
+CC="$CC" sh "$PAS/build_c.sh" "$OUT/c" $PIC
 CG=; [ -n "$PIC" ] && CG=-Cg
 MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*' $FPC ${FPCFLAGS:-} -O3 -dPOA_FAST -dPJA_FAST -dPPA_FAST $CG $LDN -Fu"$PAS" -Fi"$PAS" -Fu"$HERE" -Fi"$HERE" -Fu"$VEND" -Fi"$VEND" -Fu"$VPPA" -Fi"$VPPA" -Fo"$OUT/c" -FU"$OUT/u" -o"$OUT/$NAME.$EXT" "$HERE/poa_zpaqstd.pas" \
   > "$OUT/fpc.log" 2>&1 || { cat "$OUT/fpc.log"; exit 1; }

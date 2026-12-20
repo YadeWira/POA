@@ -22,6 +22,11 @@ step "$T/test_side"
 step "$T/test_ogg" tests/ogg/*
 step "$T/test_vorbis" tests/ogg/*.og?
 step "$T/test_vbmodel" tests/ogg/*.og?
+# the Vorbis model's bit in C (poacore.c) and in Pascal: the same streams
+VC=$("$T/test_vbmodel" tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_51.ogg | tail -1)
+VP=$(VBNOC=1 "$T/test_vbmodel" tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_51.ogg | tail -1)
+[ "$VC" = "$VP" ] || { echo "FAIL: the Vorbis bit in C ($VC) and in Pascal ($VP) differ"; exit 1; }
+echo "the Vorbis bit in C and in Pascal: $VC"
 step "$T/test_opus" tests/ogg/*.opus
 step "$T/test_silk" tests/ogg/*.opus
 step "$T/test_opmodel" tests/ogg/*.opus

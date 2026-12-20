@@ -25,6 +25,8 @@ case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 # which replaces those PJA objects with POA's PJA: objects found through -Fo
 sh vendor/ppa/pas/build_c.sh "$OUT/c" > "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
 sh vendor/pja/pas/build_c.sh "$OUT/c" >> "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
+# POA's own C (the models' bit)
+sh pas/build_c.sh "$OUT/c" >> "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
 V="-Fuvendor/pja/pas -Fivendor/pja/pas -Fuvendor/ppa/pas -Fivendor/ppa/pas -Fo$OUT/c"
 # -B: the program is rebuilt every time, so that it takes the commit and the date
 $FPC -B -O3 -dPOA_FAST -dPJA_FAST -dPPA_FAST $V -Fu"$HERE/pas" -FU"$OUT/rel" -o"$OUT/poa$EXE" "$HERE/pas/poa.pas" > "$OUT/fpc.log" 2>&1 \

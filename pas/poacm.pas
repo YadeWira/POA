@@ -65,6 +65,57 @@ type
     procedure Update(bit: Integer);
   end;
 
+  { poacore.c's state for the Vorbis model's bit (the same layout) }
+  TVbCore = record
+    Tab: array[0..12 - 1] of PLongWord;
+    Mask: PtrInt;
+    Rate: PLongInt;
+    Stretch, Squash: PSmallInt;
+    W1, W2, W3, Wf: PLongInt;
+    Apm1, Apm2, Apm3: PWord;
+    Limit, ApmMode, MixRate, Mix2Rate: LongInt;
+    Base: array[0..12 - 1] of PtrInt;
+    PriorSt: LongInt;
+    Sp: array[0..12 - 1] of PLongWord;
+    St: array[0..12 + 1] of LongInt;
+    W, X2, X3, Wl: PLongInt;
+    S1, S2, S3, P1, P2, P3, Pr: LongInt;
+    I1, I2, I3: PtrInt;
+  end;
+
+  { poacore.c's state for the FLAC, Theora and Speex models' bit }
+  TM8Core = record
+    Tab: array[0..7] of PLongWord;
+    Mask: PtrInt;
+    Rate: PLongInt;
+    Stretch, Squash: PSmallInt;
+    W1, W2: PLongInt;
+    Ap1, Ap2: PWord;
+    Base: array[0..7] of PtrInt;
+    Sp: array[0..7] of PLongWord;
+    St: array[0..8] of LongInt;
+    W, X2: PLongInt;
+    Pr1, Pr2: LongInt;
+    I1, I2: PtrInt;
+  end;
+
+  { poacore.c's state for the Opus model's bit }
+  TO8Core = record
+    Tab: array[0..7] of PLongWord;
+    Mask: PtrInt;
+    Rate: PLongInt;
+    Stretch, Squash: PSmallInt;
+    W1, W2, W3, Wf: PLongInt;
+    Ap1, Ap2: PWord;
+    Base: array[0..7] of PtrInt;
+    Prior: LongInt;
+    Sp: array[0..7] of PLongWord;
+    St: array[0..9] of LongInt;
+    W, X2, X3, Wl: PLongInt;
+    S1, S2, S3, Pr1, Pr2, Pr3, Pm: LongInt;
+    I1, I2: PtrInt;
+  end;
+
   { Adaptive probability map: refines a probability given a small context. }
   TApm = record
     T: array of Word;
@@ -77,6 +128,12 @@ type
 function Stretch(p12: Integer): Integer; inline;     { ln(p/(1-p)), scaled by 256, p in 12 bits }
 function Squash(d: Integer): Integer;        { inverse; returns 12 bits }
 function Hash3(a, b, c: LongWord): LongWord;
+function poa_vb_predict(var c: TVbCore; node, sel, sel2, sel3: LongInt): LongInt; cdecl; external;
+procedure poa_vb_update(var c: TVbCore; bit: LongInt); cdecl; external;
+function poa_m8_predict(var c: TM8Core; sub, mixSel, sel2, apCtx: LongInt): LongInt; cdecl; external;
+procedure poa_m8_update(var c: TM8Core; bit: LongInt); cdecl; external;
+function poa_o8_predict(var c: TO8Core; sub, mixSel, sel2, sel3, apCtx: LongInt): LongInt; cdecl; external;
+procedure poa_o8_update(var c: TO8Core; bit: LongInt); cdecl; external;
 
 var
   RateTab: array[0..255] of Integer;   { counter learning rate by hit count, in 1/65536 }
@@ -84,6 +141,8 @@ var
   SquashTab: array[-2047..2047] of SmallInt;
 
 implementation
+
+{$L poacore.o}
 
 
 

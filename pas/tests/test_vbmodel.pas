@@ -72,6 +72,7 @@ var
   tg: TVbTag;
 begin
   VbStats := GetEnvironmentVariable('VBSTATS') <> '';
+  VbC := GetEnvironmentVariable('VBNOC') = '';
   VbDigits := GetEnvironmentVariable('VBNODIG') = '';
   if GetEnvironmentVariable('VBLIMIT') <> '' then VbLimit := StrToInt(GetEnvironmentVariable('VBLIMIT'));
   if GetEnvironmentVariable('VBAPM') <> '' then VbApm := StrToInt(GetEnvironmentVariable('VBAPM'));

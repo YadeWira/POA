@@ -60,7 +60,8 @@ type
     PrevTheta: array[0..CELT_NB - 1, 0..31] of LongInt;  { last angle, in 1/64 of a quarter turn }
     Mx2, Mx3: TMixer;
     Wf: array[0..255, 0..3] of Integer;   { second layer: the three mixers }   { coarse energy symbol of each band this frame (channel 0) }
-    Sel2, Sel3: Integer;             { second and third mixers' weight sets }
+    Sel2, Sel3: Integer;
+    Core: TO8Core;             { second and third mixers' weight sets }
     procedure SetSlots;
     function CodeBit(Bit, Sub, MixSel, ApCtx: Integer): Integer;
     function SymKey(El: TOpElem; Band, Info: Integer): Integer;
@@ -128,6 +129,14 @@ begin
   FillChar(PrevTheta, SizeOf(PrevTheta), 0);
   Ap1.Init(1024);
   Ap2.Init(4096);
+  for i := 0 to OM_INPUTS - 1 do Core.Tab[i] := @T[i].S[0];
+  Core.Mask := TabMask;
+  Core.Rate := @RateTab[0];
+  Core.Stretch := @StretchTab[0];
+  Core.Squash := @SquashTab[-2047];
+  Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0]; Core.W3 := @Mx3.W[0];
+  Core.Wf := @Wf[0, 0];
+  Core.Ap1 := @Ap1.T[0]; Core.Ap2 := @Ap2.T[0];
   FillChar(PrevSym, SizeOf(PrevSym), 0);
   FillChar(PrevMag, SizeOf(PrevMag), 0);
   FillChar(PrevN, SizeOf(PrevN), 0);
@@ -151,7 +160,10 @@ var
   i: Integer;
 begin
   for i := 0 to OM_INPUTS - 1 do
+  begin
     SlotBase[i] := T[i].Slot(Hash3(Ctx[i], LongWord(i), 11)) and not SizeInt(15);
+    Core.Base[i] := SlotBase[i];
+  end;
 end;
 
 { Codes one decision in slot Sub (0..15) after SlotBase of every table;
@@ -165,6 +177,14 @@ var
   w, w2, w3, wl: PInteger;
   v: LongWord;
 begin
+  if not Stat then
+  begin
+    Core.Prior := Prior;
+    p := poa_o8_predict(Core, Sub, MixSel, Sel2, Sel3, ApCtx);
+    Bit := Ac^.Code(Bit, p shl 4);
+    poa_o8_update(Core, Bit);
+    Exit(Bit);
+  end;
   w := @Mx.W[MixSel * Mx.NIn];
   w2 := @Mx2.W[(Sel2 and 4095) * Mx2.NIn];
   w3 := @Mx3.W[(Sel3 and 4095) * Mx3.NIn];

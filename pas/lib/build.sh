@@ -38,6 +38,7 @@ if [ -z "$WIN" ] && [ "$(uname -s)" = Darwin ]; then EXT=dylib; LDN="-k-install_
 CC="$CC" sh "$VPPA/build_c.sh" "$OUT/c" $PIC
 # shellcheck disable=SC2086
 CC="$CC" sh "$VEND/build_c.sh" "$OUT/c" $PIC
+CC="$CC" sh "$PAS/build_c.sh" "$OUT/c" $PIC
 FLAGS="-O3 -fwrapv -ffp-contract=off -fno-stack-protector"
 # no memset or memcpy calls: the DLL has no C runtime
 if $CC --version 2>/dev/null | grep -qi clang; then

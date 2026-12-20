@@ -20,7 +20,7 @@ mkdir -p "$W/$NAME"
 # sources, the ZPAQL tools, the vendored PJA and PPA, the BSD licences
 git archive "$C" LICENSE NOTICE pas/plugin tools/zpaql vendor/pja vendor/ppa \
   doc/opus-COPYING doc/speex-COPYING doc/theora-COPYING \
-  $(git ls-tree --name-only "$C" pas/ | grep -E '\.(pas|inc)$') | tar -x -C "$W/$NAME"
+  $(git ls-tree --name-only "$C" pas/ | grep -E '\.(pas|inc|c)$|build_c\.sh$') | tar -x -C "$W/$NAME"
 PCOMP=$(git show "$C:pas/plugin/poa1zpaql.inc" | sed -n 's/.*POA1_PCOMP_BYTES = \([0-9]*\);.*/\1/p')
 sed -e "s/@COMMIT@/$C/" -e "s/@TAG@/${TAG:+ (tag \`$TAG\`)}/" -e "s/@PCOMP@/${PCOMP:-?}/" \
   "$W/$NAME/pas/plugin/VENDOR.md" > "$W/$NAME/VENDOR.md"
