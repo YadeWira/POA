@@ -23,7 +23,9 @@
        bytes), and so does a Speex packet (poaspeex reads its fields with
        the mode of its stream's header, poasxmodel codes them) and a FLAC
        frame (poaflac reads its fields and residuals, poaflmodel codes
-       them; its CRCs are worked out, not coded). An Opus
+       them; its CRCs are worked out, not coded). From format 4 a FLAC
+       residual is coded less what the residuals before it predict
+       (poaflpred). An Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -42,13 +44,14 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflmodel, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
     SILK and hybrid Opus frames as bytes, format 2 models them, format 3
-    models Theora frames }
-  POA_FORMAT = 3;
+    models Theora and Speex packets and FLAC frames, format 4 codes a FLAC
+    residual less what the residuals before it predict (poaflpred) }
+  POA_FORMAT = 4;
   POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
@@ -142,6 +145,7 @@ type
     SxReady: Boolean;           { Speex: the header read }
     Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
     FlReady: Boolean;           { FLAC: the STREAMINFO read }
+    FlPred: TFlPred;            { FLAC, format 4: the residuals' prediction }
   end;
 
   TCoder = class
@@ -170,8 +174,10 @@ type
     Format: Integer;
     { encoding: the oldest format that holds the stream. A SILK or hybrid
       packet went to CodeOpus (format 2), a Theora frame's or Speex
-      packet's or FLAC frame's flag was coded (format 3); without them the stream is format 1's, byte for byte, and
-      is written as format 1 (a release that reads only 1 opens it) }
+      packet's or FLAC frame's flag was coded (format 3), a FLAC frame
+      went through the model (format 4); without them the stream is
+      format 1's, byte for byte, and is written as format 1 (a release
+      that reads only 1 opens it) }
     NeedFormat: Integer;
     { the zpaq-std plugin's stream (poa1): no setup dictionary, no covers,
       what its ZPAQL decoder reads; RawAudio (tests only) codes every
@@ -220,7 +226,11 @@ begin
   SpxM.Free;
   FlC.Free;
   FlM.Free;
-  for k := 0 to High(States) do States[k].Th.Free;
+  for k := 0 to High(States) do
+  begin
+    States[k].Th.Free;
+    States[k].FlPred.Free;
+  end;
   Tm.Free;
   Side.Free;
   Vm.Free;
@@ -667,6 +677,12 @@ begin
     if TabBits < 20 then FlM := TFlModel.Create(TabBits) else FlM := TFlModel.Create(20);
     FlM.Ac := @Ac;
   end;
+  if Format >= 4 then
+  begin
+    if States[k].FlPred = nil then States[k].FlPred := TFlPred.Create;
+    FlM.Pred := States[k].FlPred;
+  end
+  else FlM.Pred := nil;
   c := FlacCoder(k);
   c.Hook := FlM;
   try
@@ -773,7 +789,7 @@ begin
   begin
     if Ac.Encoding and (Length(pk) > 0) and (pk[0] and $80 = 0) then
       if TheoraRoundTrip(TheoraCoder(k), @pk[0], Length(pk)) then kind := KIND_THEORA;
-    NeedFormat := 3;
+    if NeedFormat < 3 then NeedFormat := 3;
     if Side.CodeFlag(Ac, Ord(kind = KIND_THEORA), 206) <> 0 then
     begin
       CodeTheora(k, pk);
@@ -787,7 +803,7 @@ begin
   begin
     if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= SPEEX_MAX_PACKET) then
       if SpeexRoundTrip(SpeexCoder(k), @pk[0], Length(pk)) then kind := KIND_SPEEX;
-    NeedFormat := 3;
+    if NeedFormat < 3 then NeedFormat := 3;
     if Side.CodeFlag(Ac, Ord(kind = KIND_SPEEX), 209) <> 0 then
     begin
       CodeSpeex(k, pk);
@@ -800,7 +816,10 @@ begin
   begin
     if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) and FlacIsFrame(@pk[0], Length(pk)) then
       if FlacRoundTrip(FlacCoder(k), @pk[0], Length(pk)) then kind := KIND_FLAC;
-    NeedFormat := 3;
+    if NeedFormat < 3 then NeedFormat := 3;
+    { a frame through the model is format 4's (its residuals less the
+      prediction); without one, format 3 reads the stream the same }
+    if (kind = KIND_FLAC) and (Format >= 4) then NeedFormat := 4;
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);

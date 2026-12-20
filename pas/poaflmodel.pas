@@ -23,7 +23,7 @@ unit poaflmodel;
 
 interface
 
-uses SysUtils, poacm, poaflac;
+uses SysUtils, poacm, poaflac, poaflpred;
 
 const
   FM_INPUTS = 8;
@@ -40,6 +40,9 @@ type
     CostRes, CostRaw: Double;
     MatchFlags, MatchHits: Int64;
     Cost: array[TFlElem] of Double;
+    { format 4: the residuals less what this says they should be (the
+      stream's own, set before each frame); nil (format 3): as they are }
+    Pred: TFlPred;
     constructor Create(TabBits: Integer);
     procedure Sym(C: TFlCoder; El: TFlElem; Ctx, Bits: Integer; var V: Int64); override;
     procedure Res(C: TFlCoder; var V: Int64); override;
@@ -277,6 +280,7 @@ begin
   Last[El][fc][ch] := LongInt(V);
   LastEl := El;
   LastV := LongInt(V);
+  if Pred <> nil then Pred.Field(C, El, Ctx, V);
 end;
 
 { Keeps a coded residual and follows or looks for a match. }
@@ -318,10 +322,14 @@ var
   m, pm: QWord;
   nb, kq, ch, h1, h2, h3, aq, aq2, oth, i, j, b, node, sub, mix, sg, pref, pos, ml, pnb, pb: Integer;
   base: LongWord;
-  pv: LongInt;
+  pv, ex, r0: Int64;
 begin
   enc := not C.Encoding;
   StatRes := True;
+  { format 4: what is coded is the residual less the prediction }
+  if Pred <> nil then ex := Pred.Expect(C) else ex := 0;
+  r0 := V;
+  if enc then V := V - ex;
   ch := C.Chan and 7;
   if C.RiceK >= 0 then kq := C.RiceK else kq := 32 + IMin(C.EscBits, 15);
   h1 := Hn1[ch]; h2 := Hn2[ch]; h3 := Hn3[ch];
@@ -333,8 +341,8 @@ begin
   mp := MatchLen > 0;
   if mp then
   begin
-    pv := Hist[MatchPtr and ((1 shl FM_HIST_BITS) - 1)];
-    pm := QWord(Abs(Int64(pv)));
+    pv := Int64(Hist[MatchPtr and ((1 shl FM_HIST_BITS) - 1)]) - ex;
+    pm := QWord(Abs(pv));
     pnb := BitLen(pm);
     ml := IMin(BitLen(MatchLen), 15);
   end
@@ -381,7 +389,7 @@ begin
     node := node * 2 + b;
     if not enc then nb := nb * 2 + b;
   end;
-  if not enc and (nb > 41) then raise EFlac.Create('residual out of range');
+  if not enc and (nb > 41 + Ord(Pred <> nil)) then raise EFlac.Create('residual out of range');
   { the bits below the top one: against the match's while they agree }
   if not enc and (nb > 0) then m := 1;
   onTrack := mp and (nb = pnb);
@@ -432,7 +440,9 @@ begin
   Ema[ch] := Ema[ch] + ((Int64(IMin(m, 1 shl 40)) * 16 - Ema[ch]) div 8);
   Ema2[ch] := Ema2[ch] + ((Int64(IMin(m, 1 shl 40)) * 16 - Ema2[ch]) div 64);
   if (ch = 0) and (pos < FM_MAXBLOCK) then Other[pos] := nb;
+  if enc then V := r0 else V := V + ex;
   Remember(V);
+  if Pred <> nil then Pred.Residual(C, V);
 end;
 
 end.
