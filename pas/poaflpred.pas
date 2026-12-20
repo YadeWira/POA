@@ -23,7 +23,7 @@ unit poaflpred;
 
 interface
 
-uses poaflac;
+uses poaflac, poacm;
 
 const
   FP_N1 = 32;                    { the first filter's order }
@@ -35,10 +35,12 @@ const
   FP_EMA = 256;                  { the running means' length }
   FP_LIM = Int64(1) shl 40;      { every value kept is clamped to this }
   FP_WLIM = 1 shl 24;            { and every weight to this }
+  FP_PLIM = 1 shl 20;            { and every filter's prediction to this }
   FP_MAXBLOCK = 65536;
 
 type
-  { a sign-sign LMS filter over 16-bit inputs }
+  { a sign-sign LMS filter over 16-bit inputs; poacore.c's FpFilter (the
+    same layout) does its work }
   TFpFilter = record
     N, Sh: Integer;
     W: array[0..FP_N1 - 1] of LongInt;
@@ -76,6 +78,10 @@ type
 
 implementation
 
+{ poacore.c's (poacm links it), on a TFpFilter }
+function poa_fp_predict(var f: TFpFilter): LongInt; cdecl; external;
+procedure poa_fp_update(var f: TFpFilter; err, v: LongInt); cdecl; external;
+
 function Clamp(V: Int64): Int64; inline;
 begin
   if V > FP_LIM then Result := FP_LIM
@@ -103,6 +109,13 @@ begin
   else Result := V;
 end;
 
+function ClampP(V: Int64): LongInt; inline;
+begin
+  if V > FP_PLIM then Result := FP_PLIM
+  else if V < -FP_PLIM then Result := -FP_PLIM
+  else Result := LongInt(V);
+end;
+
 function Sign(V: LongInt): LongInt; inline;
 begin
   if V > 0 then Result := 1 else if V < 0 then Result := -1 else Result := 0;
@@ -119,38 +132,19 @@ begin
   Avg := 0;
 end;
 
+{ the dot product, rounded, clamped to FP_PLIM }
 function TFpFilter.Predict: LongInt;
-var
-  i: Integer;
-  d: Int64;
 begin
-  d := 0;
-  for i := 0 to N - 1 do d := d + Int64(W[i]) * X[i];
-  Result := LongInt(Clamp(SarInt64(d + (Int64(1) shl (Sh - 1)), Sh)));
+  Result := poa_fp_predict(Self);
 end;
 
-{ the weights a step toward the error's sign, then V in }
+{ the weights a step toward the error's sign (each clamped to FP_WLIM),
+  then V in, with its step: larger for an input large against the recent
+  ones (8, 16 or 32, by the running mean of their magnitude); the steps
+  of the second and the ninth input halve as they pass }
 procedure TFpFilter.Update(Err, V: LongInt);
-var
-  i, m, av: Integer;
 begin
-  if Err > 0 then
-    for i := 0 to N - 1 do W[i] := ClampW(W[i] + A[i])
-  else if Err < 0 then
-    for i := 0 to N - 1 do W[i] := ClampW(W[i] - A[i]);
-  for i := N - 1 downto 1 do begin X[i] := X[i - 1]; A[i] := A[i - 1]; end;
-  X[0] := V;
-  { the step: larger for an input large against the recent ones }
-  av := Abs(V);
-  if av > Avg * 3 then m := 32
-  else if av > (Avg * 4) div 3 then m := 16
-  else if av > 0 then m := 8
-  else m := 0;
-  if V < 0 then m := -m;
-  A[0] := m;
-  A[1] := A[1] div 2;
-  A[8] := A[8] div 2;
-  Avg := Avg + (av - Avg) div 16;
+  poa_fp_update(Self, Err, V);
 end;
 
 { ---- the residuals ---- }
@@ -221,7 +215,7 @@ begin
     if n > 0 then sp^.X3[0] := R0[n - 1] else sp^.X3[0] := 0;
     sp^.X3[1] := R0[n];
     if n + 1 < Bs then sp^.X3[2] := R0[n + 1] else sp^.X3[2] := 0;
-    sp^.P3 := LongInt(SarInt64(Int64(sp^.W3[0]) * sp^.X3[0] + Int64(sp^.W3[1]) * sp^.X3[1] +
+    sp^.P3 := ClampP(SarInt64(Int64(sp^.W3[0]) * sp^.X3[0] + Int64(sp^.W3[1]) * sp^.X3[1] +
       Int64(sp^.W3[2]) * sp^.X3[2] + (1 shl (FP_SH3 - 1)), FP_SH3));
   end;
   sp^.E := Int64(sp^.P1) + sp^.P2 + sp^.P3;

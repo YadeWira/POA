@@ -1,6 +1,7 @@
 /* The models' bit in C (poacm.pas declares it): the Vorbis model's
    (poavbmodel.pas, TVbModel.CodeBit), the FLAC, Theora and Speex models'
-   (the same in the three) and the Opus model's. The same integer
+   (the same in the three) and the Opus model's; and format 4's FLAC
+   residual filters (poaflpred.pas). The same integer
    arithmetic as the Pascal, step for step, so the same bits on every
    platform (the Pascal stays: the tests' statistics run it); FreePascal
    makes slow code of these loops (Vorbis: 30% of the time). No library
@@ -350,4 +351,55 @@ void poa_o8_update(O8Core *c, int32_t bit)
   c->wl[3] += (int32_t)(((int64_t)256 * err) >> 14);
   apm_update(c->ap1, c->i1, bit);
   apm_update(c->ap2, c->i2, bit);
+}
+
+/* The FLAC residuals' filters (poaflpred.pas, TFpFilter: the same layout):
+   sign-sign LMS over 16-bit inputs, weights bounded to 2^24, predictions
+   to 2^20. */
+#define FP_N 32
+#define FP_WLIM (1 << 24)
+#define FP_PLIM (1 << 20)
+
+typedef struct {
+  int32_t n, sh;
+  int32_t w[FP_N], x[FP_N], a[FP_N];
+  int32_t avg;
+} FpFilter;
+
+int32_t poa_fp_predict(FpFilter *f)
+{
+  int64_t d = 0;
+  int32_t i;
+  for (i = 0; i < f->n; i++) d += (int64_t)f->w[i] * f->x[i];
+  d = (d + ((int64_t)1 << (f->sh - 1))) >> f->sh;
+  if (d > FP_PLIM) d = FP_PLIM;
+  if (d < -FP_PLIM) d = -FP_PLIM;
+  return (int32_t)d;
+}
+
+void poa_fp_update(FpFilter *f, int32_t err, int32_t v)
+{
+  int32_t i, m, av, n = f->n;
+  if (err > 0)
+    for (i = 0; i < n; i++) {
+      int32_t u = f->w[i] + f->a[i];
+      f->w[i] = u > FP_WLIM ? FP_WLIM : u < -FP_WLIM ? -FP_WLIM : u;
+    }
+  else if (err < 0)
+    for (i = 0; i < n; i++) {
+      int32_t u = f->w[i] - f->a[i];
+      f->w[i] = u > FP_WLIM ? FP_WLIM : u < -FP_WLIM ? -FP_WLIM : u;
+    }
+  for (i = n - 1; i >= 1; i--) { f->x[i] = f->x[i - 1]; f->a[i] = f->a[i - 1]; }
+  f->x[0] = v;
+  av = v < 0 ? -v : v;
+  if (av > f->avg * 3) m = 32;
+  else if (av > (f->avg * 4) / 3) m = 16;
+  else if (av > 0) m = 8;
+  else m = 0;
+  if (v < 0) m = -m;
+  f->a[0] = m;
+  f->a[1] = f->a[1] / 2;
+  f->a[8] = f->a[8] / 2;
+  f->avg = f->avg + (av - f->avg) / 16;
 }
