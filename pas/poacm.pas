@@ -32,6 +32,9 @@ const
   MIX_RATE = 10;               { mixer learning rate, in 1/16384 }
 
 type
+  { a .poa that is damaged, or not one (poaside and poaformat name it too) }
+  EPoaFormat = class(Exception);
+
   TArith = record
     Encoding: Boolean;
     X1, X2, X: LongWord;
@@ -274,6 +277,11 @@ begin
       X := (X shl 8);
       if BufPos < Length(Buf) then X := X or Buf[BufPos];
       Inc(BufPos);
+      { a coded stream is read at most 4 bytes past its end (the decoder
+        reads 4 ahead of the encoder): past that, damage, which would
+        otherwise go on decoding from zeros up to the output's cap }
+      if BufPos > Length(Buf) + 8 then
+        raise EPoaFormat.Create('damaged stream (read past its end)');
     end;
     X1 := X1 shl 8;
     X2 := (X2 shl 8) or 255;

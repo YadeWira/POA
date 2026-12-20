@@ -198,10 +198,19 @@ type
     procedure CodeSpeex(k: Integer; var pk: TPacket);
     function SpeexCoder(k: Integer): TSxCoder;
     procedure CodeFlac(k: Integer; var pk: TPacket);
+    function Num(v: QWord; ctx: Integer; hi: QWord): QWord;
     function FlacCoder(k: Integer): TFlCoder;
   end;
 
 { ---- the coder ---- }
+
+{ A number through the side models; decoding, one past hi (what the
+  variable it goes to holds) is a damaged stream, not a range error. }
+function TCoder.Num(v: QWord; ctx: Integer; hi: QWord): QWord;
+begin
+  Result := Side.CodeNum(Ac, v, ctx);
+  if Result > hi then raise EPoaFormat.Create('damaged stream (a number out of range)');
+end;
 
 constructor TCoder.Create(size: QWord; aPlugin: Boolean);
 begin
@@ -291,7 +300,7 @@ var
   pst: TCodecStats;
 begin
   if Ac.Encoding then c := CoverFind(pk);
-  m := Side.CodeNum(Ac, Length(c), 60);
+  m := Num(Length(c), 60, QWord(High(m)));
   if not Ac.Encoding then
   begin
     if QWord(m) > Budget div 4 then raise EPoaFormat.Create('damaged stream (covers)');
@@ -300,11 +309,11 @@ begin
   prevEnd := 0;
   for i := 0 to m - 1 do
   begin
-    c[i].Pos := prevEnd + SizeInt(Side.CodeNum(Ac, c[i].Pos - prevEnd, 61));
+    c[i].Pos := prevEnd + SizeInt(Num(c[i].Pos - prevEnd, 61, QWord(High(SizeInt) - prevEnd)));
     { the block's fields }
     hdr := nil;
     if Ac.Encoding then hdr := Copy(c[i].Block, 0, c[i].DataPos);
-    hl := Side.CodeNum(Ac, Length(hdr), 62);
+    hl := Num(Length(hdr), 62, QWord(High(hl)));
     if not Ac.Encoding and (QWord(hl) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
     Side.CodeBytes(Ac, hdr, hl, 1200);
     { the image }
@@ -329,11 +338,11 @@ begin
       end;
     end;
     { the image's way: JPEG through PJA, PNG through PPA, or bytes }
-    mode := Side.CodeNum(Ac, mode, 64);
+    mode := Num(mode, 64, QWord(High(mode)));
     if mode > IMG_PPA then raise EPoaFormat.Create('damaged stream (cover kind)');
     if mode = IMG_PJA then
     begin
-      il := Side.CodeNum(Ac, Length(st), 63);
+      il := Num(Length(st), 63, QWord(High(il)));
       if not Ac.Encoding and (QWord(il) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
       Side.CodeBytes(Ac, st, il, 1201);
       if not Ac.Encoding then
@@ -345,7 +354,7 @@ begin
     end
     else if mode = IMG_PPA then
     begin
-      il := Side.CodeNum(Ac, Length(st), 66);
+      il := Num(Length(st), 66, QWord(High(il)));
       if not Ac.Encoding and (QWord(il) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
       Side.CodeBytes(Ac, st, il, 1203);
       if not Ac.Encoding then
@@ -355,7 +364,7 @@ begin
     end
     else
     begin
-      il := Side.CodeNum(Ac, Length(img), 65);
+      il := Num(Length(img), 65, QWord(High(il)));
       if not Ac.Encoding and (QWord(il) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
       Side.CodeBytes(Ac, img, il, 1202);
     end;
@@ -421,7 +430,7 @@ var
 begin
   fr := Default(TOpFrames);
   red := 0;
-  n := Side.CodeNum(Ac, Length(pk), 201);
+  n := Num(Length(pk), 201, QWord(High(n)));
   if not Ac.Encoding then
   begin
     if (n < 1) or (n > OPUS_MAX_PACKET) or (QWord(n) > Budget) then
@@ -433,7 +442,7 @@ begin
   end
   else if not OpusFrames(pk, n, fr) then
     raise EPoaFormat.Create('Opus framing');
-  head := Side.CodeNum(Ac, fr.HeadLen, 202);
+  head := Num(fr.HeadLen, 202, QWord(High(head)));
   if not Ac.Encoding and ((head < 1) or (head > n)) then
     raise EPoaFormat.Create('damaged stream (Opus framing)');
   CodeSome(pk, 0, head, 1100);
@@ -549,7 +558,7 @@ var
   n, used: SizeInt;
   c: TThCoder;
 begin
-  n := Side.CodeNum(Ac, Length(pk), 207);
+  n := Num(Length(pk), 207, QWord(High(n)));
   if not Ac.Encoding then
   begin
     if (n < 1) or (n > THEORA_MAX_PACKET) or (QWord(n) > Budget) then
@@ -601,7 +610,7 @@ var
   n, used: SizeInt;
   c: TSxCoder;
 begin
-  n := Side.CodeNum(Ac, Length(pk), 208);
+  n := Num(Length(pk), 208, QWord(High(n)));
   if not Ac.Encoding then
   begin
     if (n < 1) or (n > SPEEX_MAX_PACKET) or (QWord(n) > Budget) then
@@ -662,7 +671,7 @@ var
   n, used: SizeInt;
   c: TFlCoder;
 begin
-  n := Side.CodeNum(Ac, Length(pk), 210);
+  n := Num(Length(pk), 210, QWord(High(n)));
   if not Ac.Encoding then
   begin
     if (n < 6) or (n > FLAC_MAX_PACKET) or (QWord(n) > Budget) then
@@ -740,7 +749,7 @@ begin
   end;
   if Side.CodeFlag(Ac, Ord(back > 0), 204) <> 0 then
   begin
-    back := Side.CodeNum(Ac, back, 205);
+    back := Num(back, 205, QWord(High(back)));
     if not Ac.Encoding then
     begin
       if (back < 1) or (back > idx - 2) then raise EPoaFormat.Create('damaged stream (Opus repeat)');
@@ -859,7 +868,7 @@ begin
         raise EPoaFormat.Create('damaged stream (Vorbis packet)');
       tailBits := 0;
     end;
-    tailBits := Side.CodeNum(Ac, tailBits, 2);
+    tailBits := Num(tailBits, 2, QWord(High(tailBits)));
     if not Ac.Encoding and (QWord(tailBits) div 8 > Budget) then
       raise EPoaFormat.Create('damaged stream (Vorbis tail)');
     if Ac.Encoding then
@@ -900,7 +909,7 @@ begin
       CodeCovers(pk, covers);
       if Ac.Encoding and (Length(covers) > 0) then pk := CoverStrip(pk, covers);
     end;
-    n := Side.CodeNum(Ac, Length(pk), 3 + Ord(Streams[k].Codec) * 4);
+    n := Num(Length(pk), 3 + Ord(Streams[k].Codec) * 4, QWord(High(n)));
     if not Ac.Encoding then
     begin
       if (n > 1 shl 30) or (QWord(n) > Budget) then raise EPoaFormat.Create('damaged stream (length)');
@@ -940,7 +949,7 @@ var
   cv, pkSum: QWord;
 begin
   pkSum := 0;
-  total := Side.CodeNum(Ac, Length(Streams), 4);
+  total := Num(Length(Streams), 4, QWord(High(total)));
   if not Ac.Encoding then
   begin
     if (total > 1 shl 20) or (QWord(total) > OutCap) then raise EPoaFormat.Create('damaged stream (streams)');
@@ -950,11 +959,11 @@ begin
   for k := 0 to High(Streams) do
     with Streams[k] do
     begin
-      Serial := Side.CodeNum(Ac, Serial, 5);
-      cv := Side.CodeNum(Ac, Ord(Codec), 6);
+      Serial := Num(Serial, 5, QWord(High(Serial)));
+      cv := Num(Ord(Codec), 6, QWord(High(cv)));
       if cv > Ord(High(TOggCodec)) then raise EPoaFormat.Create('damaged stream (codec)');
       Codec := TOggCodec(cv);
-      NPk := Side.CodeNum(Ac, NPk, 7);
+      NPk := Num(NPk, 7, QWord(High(NPk)));
       if not Ac.Encoding then
       begin
         { a packet takes a lacing byte of the output at least }
@@ -1114,6 +1123,7 @@ procedure CodePages(cd: TCoder; const a: TBytes; const sc: TOggScan; const pageS
   var outb: TBytes; var outLen: SizeInt);
 var
   nItems, it, k, prevK, prevKind, nseg, i, j: SizeInt;
+  kq: QWord;
   cur: array of TCursor;
   pg: TOggPage;
   isPage: Integer;
@@ -1148,7 +1158,7 @@ begin
       cur[k] := Default(TCursor);
       cur[k].LastGran := 0;
     end;
-    nItems := Side.CodeNum(Ac, Length(sc.Items), 20);
+    nItems := Num(Length(sc.Items), 20, QWord(High(nItems)));
     { an item gives a byte of the output at least }
     if not enc and ((nItems > 1 shl 30) or (QWord(nItems) > cd.OutCap)) then
       raise EPoaFormat.Create('damaged stream (items)');
@@ -1167,7 +1177,7 @@ begin
           with sc.Gaps[sc.Items[it].Index] do
             gap := Copy(a, Pos, Len);
         end;
-        i := Side.CodeNum(Ac, Length(gap), 21);
+        i := Num(Length(gap), 21, QWord(High(i)));
         Side.CodeBytes(Ac, gap, i, 900);
         Emit(gap, 0, Length(gap));
         Inc(Stats.Gaps);
@@ -1184,18 +1194,19 @@ begin
         pg := Default(TOggPage);
         k := 0;
       end;
-      k := Side.CodeNum(Ac, LongWord(k xor prevK), 22) xor QWord(prevK);
-      if k >= Length(Streams) then raise EPoaFormat.Create('damaged stream (page stream)');
+      kq := Num(LongWord(k xor prevK), 22, High(LongWord)) xor QWord(LongWord(prevK));
+      if kq >= QWord(Length(Streams)) then raise EPoaFormat.Create('damaged stream (page stream)');
+      k := kq;
       prevK := k;
       { segment count }
-      nseg := Side.CodeNum(Ac, pg.NSeg, 23 + 8 * Ord(Streams[k].Codec));
+      nseg := Num(pg.NSeg, 23 + 8 * Ord(Streams[k].Codec), QWord(High(nseg)));
       if nseg > 255 then raise EPoaFormat.Create('damaged stream (segments)');
       pg.NSeg := nseg;
       { flags }
       predH := 0;
       if cur[k].Off > 0 then predH := predH or OGG_FLAG_CONT;
       if cur[k].Pages = 0 then predH := predH or OGG_FLAG_BOS;
-      v := Side.CodeNum(Ac, pg.HType xor predH, 24);
+      v := Num(pg.HType xor predH, 24, QWord(High(v)));
       if v > 255 then raise EPoaFormat.Create('damaged stream (flags)');
       pg.HType := v xor predH;
       { lacing from the packets }
@@ -1231,7 +1242,7 @@ begin
       if i <> 0 then
         pg.SeqNo := v
       else
-        pg.SeqNo := Side.CodeNum(Ac, pg.SeqNo, 26);
+        pg.SeqNo := Num(pg.SeqNo, 26, QWord(High(pg.SeqNo)));
       cur[k].Seq := pg.SeqNo;
       Inc(cur[k].Pages);
       pg.Serial := Streams[k].Serial;
@@ -1239,7 +1250,7 @@ begin
       i := Side.CodeFlag(Ac, Ord(pg.CrcOk), 71);
       pg.CrcOk := i <> 0;
       if not pg.CrcOk then
-        pg.Crc := Side.CodeNum(Ac, pg.Crc, 27);
+        pg.Crc := Num(pg.Crc, 27, QWord(High(pg.Crc)));
       { the page itself (decoding) }
       if not enc then
       begin

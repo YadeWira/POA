@@ -17,7 +17,7 @@ interface
 uses SysUtils, poacm;
 
 type
-  EPoaFormat = class(Exception);
+  EPoaFormat = poacm.EPoaFormat;
 
   TSideModels = class
     Num: TCtxTable;
