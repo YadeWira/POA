@@ -123,6 +123,7 @@ type
     MbMode: array of ShortInt;     { per macro block; -1 outside }
     Qii: array of Byte;            { per fragment }
     Next: array of Byte;           { per fragment: the next coefficient to read }
+    Live: array of LongInt;        { Tokens: the coded fragments not yet ended }
     Coef: array of SmallInt;       { per fragment * 64: the coefficient values }
     TokenAt: array of ShortInt;    { per fragment * 64: the token that started there, -1 none }
     HuffIdx: array[0..1, 0..1] of Integer;   { [dc/ac][luma/chroma] }
@@ -429,6 +430,7 @@ begin
   SetLength(MbMode, Setup.NMbs);
   SetLength(Qii, Setup.NFrags);
   SetLength(Next, Setup.NFrags);
+  SetLength(Live, Setup.NFrags);
   SetLength(Coef, Int64(Setup.NFrags) * 64);
   SetLength(TokenAt, Int64(Setup.NFrags) * 64);
 end;
@@ -971,18 +973,24 @@ procedure TThCoder.Tokens;
 const
   GROUP_END: array[0..4] of Integer = (1, 6, 15, 28, 64);
 var
-  n, i, zzi, pli, f, grp, tok, table, adv, start, stop: LongInt;
+  n, i, zzi, pli, f, grp, tok, table, adv, start, stop, keep: LongInt;
   eobs: LongInt;
   eb: LongWord;
+  nlive: array[0..2] of LongInt;
 begin
   n := NCodedPlane[0] + NCodedPlane[1] + NCodedPlane[2];
   for i := 0 to n - 1 do
   begin
     f := CodedList[i];
     Next[f] := 0;
+    Live[i] := f;
     FillChar(Coef[f * 64], 64 * SizeOf(SmallInt), 0);
     FillChar(TokenAt[f * 64], 64, $FF);
   end;
+  { each plane's fragments still reading, in coded order: those that ended
+    (Next = 64) leave the list, the rest keep their order, so the tokens
+    come in the order of a walk over every coded fragment }
+  for pli := 0 to 2 do nlive[pli] := NCodedPlane[pli];
   HuffIdx[0][0] := Bits(teHuffIdx, 0, 4);
   HuffIdx[0][1] := Bits(teHuffIdx, 1, 4);
   eobs := 0;
@@ -1000,12 +1008,17 @@ begin
     for pli := 0 to 2 do
     begin
       CurPlane := pli;
-      stop := start + NCodedPlane[pli];
+      stop := start + nlive[pli];
+      keep := start;
       table := grp * 16 + HuffIdx[Ord(zzi > 0)][Ord(pli > 0)];
       for i := start to stop - 1 do
       begin
-        f := CodedList[i];
-        if Next[f] <> zzi then Continue;
+        f := Live[i];
+        if Next[f] <> zzi then
+        begin
+          Live[keep] := f; Inc(keep);
+          Continue;
+        end;
         if eobs > 0 then
         begin
           Next[f] := 64;
@@ -1033,9 +1046,12 @@ begin
           adv := SetCoefs(Self, f, zzi, tok, eb);
           if zzi + adv > 64 then raise ETheora.Create('run past the block');
           Next[f] := zzi + adv;
+          if zzi + adv < 64 then begin Live[keep] := f; Inc(keep); end;
         end;
       end;
-      start := stop;
+      nlive[pli] := keep - start;
+      { each plane keeps its own part of Live }
+      start := start + NCodedPlane[pli];
     end;
   end;
 end;
