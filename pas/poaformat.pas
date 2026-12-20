@@ -1518,4 +1518,11 @@ begin
     if h[i] <> c[14 + i] then raise EPoaFormat.Create('damaged: BLAKE3 differs');
 end;
 
+initialization
+  { PPA (PNG covers) reads test settings from the environment when it
+    starts (PPA_TEST_BAND_BYTES, PPA_TEST_MODEL...): they change the bytes
+    it writes, and PPA_TEST_BAND_BYTES makes streams others cannot read.
+    POA's covers are always PPA's defaults, whatever the environment of
+    poa, or of the program that loads libpoa or the plugin. }
+  ppacodec.ResetTestSettings;
 end.
