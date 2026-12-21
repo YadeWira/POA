@@ -17,6 +17,16 @@ step() {
   "$@" > "$OUT/step.txt" 2>&1 || { cat "$OUT/step.txt"; echo "FAIL: $*"; exit 1; }
   tail -1 "$OUT/step.txt"
 }
+# the plugin and libpoa build beside the first tests (each compiles PJA's
+# and PPA's C again, minutes on one core); waited for where they are used
+sh pas/plugin/build.sh "$OUT/plugin" > "$OUT/plugin.log" 2>&1 & BPLUGIN=$!
+(
+  # a C compiler given by its full path (MSYS2's MinGW-w64 gcc on Windows)
+  # needs its own folder on PATH for its DLLs and its cc1/as; without it, it
+  # fails without a word (from PJA's test.sh)
+  case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
+  exec sh pas/lib/build.sh "$OUT/lib"
+) > "$OUT/lib.log" 2>&1 & BLIB=$!
 step "$T/test_blake3" pas/tests/kat.txt
 step "$T/test_side"
 step "$T/test_ogg" tests/ogg/*
@@ -46,12 +56,15 @@ echo "== the zpaq-std plugin"
 # its sources give, and runs (tools/zpaql, Python: slow, so the smallest
 # sample, alone and twice in one block; on 64-bit Linux only: Python's
 # result does not depend on the platform) on poa1's segment
-sh pas/plugin/build.sh "$OUT/plugin" > "$OUT/plugin.log" 2>&1 || { cat "$OUT/plugin.log"; echo "FAIL: the zpaq-std plugin did not build"; exit 1; }
+wait "$BPLUGIN" || { cat "$OUT/plugin.log"; echo "FAIL: the zpaq-std plugin did not build"; exit 1; }
 tail -1 "$OUT/plugin.log"
 X32=; case "${CC:-} $FPC" in *-m32*|*i386*) X32=1 ;; esac
+POADEC=
 if [ "$(uname -s)" = Linux ] && [ -z "$X32" ] && command -v python3 > /dev/null; then
   step python3 tools/zpaql/gen_poadec.py --check
-  step python3 tools/zpaql/test_poadec.py "$OUT/seg" tests/ogg/vorbis_click.ogg
+  # minutes on one core: beside the steps that follow, its result read at the end
+  python3 tools/zpaql/test_poadec.py "$OUT/seg" tests/ogg/vorbis_click.ogg > "$OUT/poadec.txt" 2>&1 &
+  POADEC=$!
 fi
 echo "== what earlier releases wrote"
 # every .poa a published release wrote still extracts byte for byte
@@ -94,13 +107,15 @@ done
   || { echo "FAIL: the UTF-8 name does not come back"; exit 1; }
 echo "a.json, list and info: the name in UTF-8"
 echo "== libpoa"
-# a C compiler given by its full path (MSYS2's MinGW-w64 gcc on Windows)
-# needs its own folder on PATH for its DLLs and its cc1/as; without it, it
-# fails without a word (from PJA's test.sh)
+# (the test program needs the compiler's own folder on PATH too)
 case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 # a few samples of each codec: the test runs each one several ways
-LIBSET="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_chained.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_64k_st.opus tests/ogg/opus_silk_st_fec.opus tests/ogg/opus_hybrid_fec.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv tests/ogg/flac_mono.oga"
-sh pas/lib/build.sh "$OUT/lib" > "$OUT/lib.log" 2>&1 || { cat "$OUT/lib.log"; echo "FAIL: libpoa did not build"; exit 1; }
+# (in four groups at once, a Vorbis file in each)
+LIBSET1="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_silk_st_fec.opus"
+LIBSET2="tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/opus_64k_st.opus"
+LIBSET3="tests/ogg/vorbis_chained.ogg tests/ogg/theora_vorbis.ogv tests/ogg/opus_hybrid_fec.opus"
+LIBSET4="tests/ogg/vorbis_click.ogg tests/ogg/speex_16k.spx tests/ogg/flac_mono.oga"
+wait "$BLIB" || { cat "$OUT/lib.log"; echo "FAIL: libpoa did not build"; exit 1; }
 LIBF=$(tail -1 "$OUT/lib.log")
 # its C objects call no library either (the DLL has no C runtime)
 # (the objects' own symbols aside: poa7z.o calls poafilter.o)
@@ -120,9 +135,17 @@ if [ "$(uname -s)" = Darwin ]; then
 fi
 # shellcheck disable=SC2086
 ${CC:-cc} -O2 -Ipas/lib pas/lib/test_lib.c -o "$OUT/lib/test_lib$EXE" "$LIBF" $RP
-"$OUT/lib/test_lib$EXE" $LIBSET > "$OUT/lib/test.txt" \
-  || { cat "$OUT/lib/test.txt"; echo "FAIL: libpoa's test"; exit 1; }
-tail -3 "$OUT/lib/test.txt"
+"$OUT/lib/test_lib$EXE" $LIBSET1 > "$OUT/lib/test1.txt" 2>&1 & L1=$!
+"$OUT/lib/test_lib$EXE" $LIBSET2 > "$OUT/lib/test2.txt" 2>&1 & L2=$!
+"$OUT/lib/test_lib$EXE" $LIBSET3 > "$OUT/lib/test3.txt" 2>&1 & L3=$!
+"$OUT/lib/test_lib$EXE" $LIBSET4 > "$OUT/lib/test4.txt" 2>&1 & L4=$!
+n=0; bad=
+for l in $L1 $L2 $L3 $L4; do
+  n=$((n + 1))
+  wait $l || { cat "$OUT/lib/test$n.txt"; bad=1; }
+  tail -1 "$OUT/lib/test$n.txt"
+done
+[ -z "$bad" ] || { echo "FAIL: libpoa's test"; exit 1; }
 # 7-Zip 23 or later (not p7zip, whose IUnknown differs): a copy with the
 # plugin in its Codecs folder (the same word size as the library), an
 # archive written and extracted. Linux: 7-Zip's package; Windows: the
@@ -154,6 +177,11 @@ else
     cmp -s "$f" "$OUT/7x/$(basename "$f")" || { echo "FAIL: 7-Zip: $(basename "$f") does not come back"; exit 1; }
   done
   echo "7-Zip with the POA plugin: every sample back, $(wc -c < "$OUT/a.7z" | tr -d ' ') bytes"
+fi
+
+if [ -n "$POADEC" ]; then
+  wait "$POADEC" || { cat "$OUT/poadec.txt"; echo "FAIL: the ZPAQL decoder"; exit 1; }
+  tail -1 "$OUT/poadec.txt"
 fi
 
 # the .poa of every sample, hashed
