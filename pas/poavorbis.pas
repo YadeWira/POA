@@ -47,6 +47,11 @@ type
     ByRank: array of Integer;     { Grid books: the digits in order of value }
     Mass: array of array of QWord;    { Grid books: [k][e mod LookupValues^(k+1)]: sum of 2^(32 - length)
                                         over the used entries that start so (their codebook probability) }
+    { what Mass says about each decision, for poacore.c's poa_vb_digits:
+      worked out by the model the first time it needs it (PriOff = nil: not yet) }
+    Pri: array of SmallInt;
+    PriOff: array of LongInt;
+    PriZ: Integer;                { the rank of the value nearest zero }
     function Decode(var br: TBitReader): Integer;   { -1: invalid codeword or end of packet }
     procedure Encode(var bw: TBitWriter; e: Integer);
   end;
@@ -190,18 +195,37 @@ const
 { ---- codebooks ---- }
 
 function TVorbisBook.Decode(var br: TBitReader): Integer;
+type
+  TNode = array[0..1] of Integer;
 var
   node, nx: Integer;
-  b: LongWord;
+  pos, last: SizeInt;
+  d: PByte;
+  tr: ^TNode;
 begin
   if Length(Tree) = 0 then Exit(-1);
+  { br.Bit, inline (this runs for every bit of the audio): d is read only
+    below last, and a node of the tree is an index of it }
+  pos := br.Pos;
+  last := br.Len * 8;
+  d := PByte(br.Data) + br.First;
+  tr := @Tree[0];
   node := 0;
   repeat
-    b := br.Bit;
-    if br.Eop then Exit(-1);
-    nx := Tree[node][b];
-    if nx = 0 then Exit(-1);
-    if nx < 0 then Exit(-nx - 1);
+    if pos >= last then
+    begin
+      br.Pos := pos;
+      br.Eop := True;
+      Exit(-1);
+    end;
+    nx := tr[node][(d[pos shr 3] shr (pos and 7)) and 1];
+    Inc(pos);
+    if nx <= 0 then
+    begin
+      br.Pos := pos;
+      if nx = 0 then Exit(-1);
+      Exit(-nx - 1);
+    end;
     node := nx;
   until False;
 end;

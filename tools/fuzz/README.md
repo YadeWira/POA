@@ -9,7 +9,7 @@
 | `p` | the same, through the zpaq-std plugin's stream | the same |
 
 A bug ends in SIGABRT with its backtrace on stderr. The range checks are
-on (no `POA_FAST`).
+on (no `POA_FAST`; `POA_CHECK` in `pas/poacore.c`).
 
 FreePascal has no AFL instrumentation, so AFL++ runs the harness in frida
 mode. Build AFL++ from source, with `frida_mode`:

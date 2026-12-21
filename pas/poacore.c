@@ -1,5 +1,5 @@
 /* The models' bit in C (poacm.pas declares it): the Vorbis model's
-   (poavbmodel.pas, TVbModel.CodeBit), the FLAC, Theora and Speex models'
+   (poavbmodel.pas, TVbModel.CodeBit; and CodeDigits whole), the FLAC, Theora and Speex models'
    (the same in the three) and the Opus model's; and format 4's FLAC
    residual filters (poaflpred.pas). The same integer
    arithmetic as the Pascal, step for step, so the same bits on every
@@ -144,6 +144,248 @@ void poa_vb_update(VbCore *c, int32_t bit)
   apm_update(c->apm1, c->i1, bit);
   if (c->apmMode != 0) { apm_update(c->apm2, c->i2, bit); apm_update(c->apm3, c->i3, bit); }
 }
+
+/* ---- the digits of a residue vector ---- */
+
+/* POA_CHECK (the fuzzing build, tools/fuzz/run.sh): stop at an index out
+   of its array, as the Pascal's range checks do */
+#ifdef POA_CHECK
+#define CHK(x) do { if (!(x)) __builtin_trap(); } while (0)
+#else
+#define CHK(x) do { } while (0)
+#endif
+
+/* The arithmetic coder's state (poacm.pas, TArith); enc: buf has room for
+   what one vector writes. bad: decoding went past the end (8 bytes: poacm.pas). */
+typedef struct {
+  uint32_t x1, x2, x;
+  int32_t enc;
+  uint8_t *buf;
+  intptr_t pos, len;
+  int32_t bad;
+} ArCore;
+
+/* One vector of a grid book (poavbmodel.pas, TVbModel.CodeDigits, which
+   fills this in; the same step for step). */
+typedef struct {
+  int32_t dims, lv, z;             /* values, digits a value has, the rank nearest zero */
+  int32_t s, nch, j0, step;        /* stride between a channel's bins, channels, position */
+  int32_t book, pass, shift;       /* shift: 32 - the tables' bits */
+  int32_t sel2, sel3;
+  uint32_t prev, val;              /* val: the entry, in or out */
+  const int32_t *valq, *byrank;
+  const int16_t *pri;              /* poa_vb_prior's */
+  const int32_t *prioff;           /* where place k begins in it */
+  int32_t *acc;
+  const int32_t *pacc, *pacc2;     /* the last packet's, the one before's */
+  intptr_t nacc, npacc, npacc2;
+  const uint8_t *const *curve;     /* [nch]: the floor's level per bin */
+  const intptr_t *ncurve;
+} DigCore;
+
+/* What a grid book's codeword lengths say about each decision, once a
+   book. For place k and the digits before it (e, below lv^k), lv + 2
+   values: [0] not zero, [1] above zero, [2 + r] farther from zero than
+   rank r; each a stretched probability, or a mark: what the book leaves
+   no choice about is not coded. [2 + z]: the one rank possible, or
+   PRI_NONE when there are more. */
+enum { PRI_NONE = -1, PRI_YES = 3000, PRI_NO = 3001, PRI_END = 3002, PRI_SKIP = 3003 };
+
+/* a / (a + b) in 12 bits, stretched: a long division, bit by bit (a 64-bit
+   one is a library call on 32-bit targets) */
+static int16_t prior_of(const int16_t *stretch, uint64_t a, uint64_t b)
+{
+  uint64_t den = a + b, r = a;
+  int32_t p = 0, i;
+  if (b == 0) return stretch[4095];
+  for (i = 0; i < 12; i++) {
+    r <<= 1; p <<= 1;
+    if (r >= den) { r -= den; p |= 1; }
+  }
+  return stretch[p < 1 ? 1 : p];
+}
+
+void poa_vb_prior(const int16_t *stretch, int32_t lv, int32_t dims, int32_t z, const int32_t *byrank,
+                  const uint64_t *const *mass, int16_t *out)
+{
+  uint32_t pw = 1, e;
+  int32_t k, d, n, only;
+  for (k = 0; k < dims; k++) {
+    for (e = 0; e < pw; e++) {
+      const uint64_t *m = mass[k] + e;
+#define W(r) (m[(uint32_t)byrank[r] * pw])
+      uint64_t up = 0, dn = 0, far;
+      n = 0; only = z;
+      for (d = 0; d < lv; d++) {
+        out[2 + d] = PRI_END;
+        if (W(d)) { n++; only = d; }
+        if (d < z) dn += W(d);
+        if (d > z) up += W(d);
+      }
+      out[0] = PRI_YES; out[1] = PRI_YES;
+      if (n <= 1) out[2 + z] = (int16_t)only;    /* none at all: damaged input, anything decodes */
+      else {
+        out[2 + z] = PRI_NONE;
+        if (W(z)) out[0] = prior_of(stretch, up + dn, W(z));
+        if (up == 0) out[1] = PRI_NO;
+        else if (dn) out[1] = prior_of(stretch, up, dn);
+        for (far = up, d = z + 1; d < lv; d++) {
+          far -= W(d);
+          if (!far) break;
+          out[2 + d] = W(d) ? prior_of(stretch, far, W(d)) : PRI_SKIP;
+        }
+        for (far = dn, d = z - 1; d >= 0; d--) {
+          far -= W(d);
+          if (!far) break;
+          out[2 + d] = W(d) ? prior_of(stretch, far, W(d)) : PRI_SKIP;
+        }
+      }
+#undef W
+      out += lv + 2;
+    }
+    pw *= (uint32_t)lv;
+  }
+}
+
+/* poacm.pas's Hash3; wraps around on purpose */
+static inline uint32_t h3(uint32_t a, uint32_t b, uint32_t c)
+{
+  uint32_t h = a * 2654435761u + b * 2246822519u + c * 3266489917u;
+  h ^= h >> 15; h *= 668265263u; h ^= h >> 13; h *= 2246822519u;
+  return h ^ (h >> 16);
+}
+static inline uint32_t magq(int32_t m)
+{
+  uint32_t l, r;
+  if (m <= 0) return 0;
+  if (m <= 3) return (uint32_t)(m & 1) + 1;
+  l = 31 - (uint32_t)__builtin_clz((uint32_t)m) - 1;
+  r = 2 * l + (((uint32_t)m >> l) & 1) + 1;
+  return r > 31 ? 31 : r;
+}
+static inline uint32_t sq(int32_t v) { return v < 0 ? magq(-v) | 32 : magq(v); }
+static inline int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
+static inline int32_t ar_code(ArCore *a, int32_t bit, int32_t p16)
+{
+  uint32_t mid;
+  if (p16 < 1) p16 = 1;
+  if (p16 > 65535) p16 = 65535;
+  mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * (uint32_t)p16) >> 16);
+  if (!a->enc) bit = a->x <= mid;
+  if (bit) a->x2 = mid; else a->x1 = mid + 1;
+  while (((a->x1 ^ a->x2) & 0xFF000000u) == 0) {
+    if (a->enc) CHK(a->pos < a->len);
+    if (a->enc) a->buf[a->pos++] = (uint8_t)(a->x2 >> 24);
+    else {
+      a->x <<= 8;
+      if (a->pos < a->len) a->x |= a->buf[a->pos];
+      a->pos++;
+      if (a->pos > a->len + 8) a->bad = 1;
+    }
+    a->x1 <<= 8; a->x2 = (a->x2 << 8) | 255;
+  }
+  return bit;
+}
+
+static inline int32_t vb_bit(VbCore *c, ArCore *a, int32_t bit, int32_t node, int32_t sel, int32_t sel2, int32_t sel3)
+{
+  bit = ar_code(a, bit, poa_vb_predict(c, node, sel, sel2, sel3) * 16);
+  poa_vb_update(c, bit);
+  return bit;
+}
+
+void poa_vb_digits(VbCore *c, ArCore *a, DigCore *g)
+{
+  const int32_t lv = g->lv, s = g->s;
+  int32_t *acc = g->acc;
+  const int32_t z = g->z;
+  int32_t d, k, j, ci, bin, flv, x, nzc = 0, bit, i, sel, mg, sel2 = g->sel2, sel3 = g->sel3;
+  uint32_t rest = a->enc ? g->val : 0, e = 0, pw = 1;
+  const int16_t *pr;
+#define ACC(i) ((uintptr_t)(intptr_t)(i) < (uintptr_t)g->nacc ? acc[i] : 0)
+#define PRV(i) ((uintptr_t)(intptr_t)(i) < (uintptr_t)g->npacc ? g->pacc[i] : 0)
+#define BIT(b, node) vb_bit(c, a, b, node, sel, sel2, sel3)
+  for (k = 0; k < g->dims; k++) {
+    j = g->j0 + k * g->step;
+    if (s > 1) { ci = (int32_t)((uint32_t)j % (uint32_t)g->nch); bin = (int32_t)((uint32_t)j / (uint32_t)g->nch); } else { ci = 0; bin = j; }
+    CHK(j >= 0 && j < g->nacc && ci < g->nch && lv >= 1 && z >= 0 && z < lv);
+    flv = bin < g->ncurve[ci] ? g->curve[ci][bin] : 0;
+    pr = g->pri + g->prioff[k] + (intptr_t)e * (lv + 2);
+    if (pr[2 + z] != PRI_NONE) { d = pr[2 + z]; if (a->enc) rest /= (uint32_t)lv; }
+    else {
+      int32_t a1 = ACC(j - s), a2 = ACC(j - 2 * s), a3 = ACC(j - 3 * s), ap, e0 = acc[j], e1 = ACC(j + s);
+      int32_t pv = PRV(j), pvn = iabs(PRV(j - s)) + iabs(PRV(j + s)), pz = pr[0] == PRI_YES ? c->stretch[4095] : pr[0];
+      uint32_t base = h3((uint32_t)g->book | ((uint32_t)ci << 16) | ((uint32_t)(g->pass & 7) << 20), 77, 13);
+      uint32_t qpv = sq(pv), qa1 = sq(a1), qap, qe0 = sq(e0), qpvn = magq(pvn);
+      ap = g->nch > 1 ? (ci > 0 ? ACC(j - 1) : ACC(j + 1)) : 0;
+      qap = sq(ap);
+#define CTX(q, A, B, C) { c->base[q] = (intptr_t)(h3(h3(A, B, C), q, 7) >> g->shift); __builtin_prefetch(c->tab[q] + c->base[q], 1); }
+      CTX(0, base, e | ((uint32_t)k << 24), (uint32_t)(bin >> 5) + 1)
+      CTX(1, base, (uint32_t)(bin >> 2), qe0 + 64 * qap + 98)
+      CTX(2, base, e | ((uint32_t)k << 24), g->prev * 3 + 3)
+      CTX(3, base, (uint32_t)(bin >> 1) | ((uint32_t)(e == 0) << 20), 4)
+      CTX(4, base, qa1 | (sq(a2) << 6) | (sq(a3) << 12), 5)
+      CTX(5, base, qe0 | (sq(e1) << 6), 6)
+      CTX(6, base, qpv | (qpvn << 6), 7)
+      CTX(7, base, qap | (qa1 << 6), 8)
+      CTX(8, base, (uint32_t)(bin >> 3), qpv + 64 * qa1 + 99)
+      CTX(9, base, (uint32_t)nzc | ((uint32_t)k << 4) | (qpv << 8), 14)
+      CTX(10, base, sq(j < g->npacc2 ? g->pacc2[j] : 0) | (qpv << 6) | (qa1 << 12), 15)
+      CTX(11, base, magq(iabs(a1) + iabs(a2) + iabs(a3) + iabs(ap)) | ((uint32_t)(flv >> 3) << 6) | (qpvn << 11), 16)
+      mg = (int32_t)magq(iabs(a1) + iabs(ap) + iabs(pv)); if (mg > 15) mg = 15;
+      x = (int32_t)magq(iabs(e0) + iabs(pv)); if (x > 31) x = 31;
+      sel3 = (int32_t)((uint32_t)(pz + 2048) >> 7) * 32 + x;
+      if (a->enc) {
+        x = (int32_t)(rest % (uint32_t)lv); rest /= (uint32_t)lv;
+        d = 0; while (g->byrank[d] != x) d++;
+      } else d = z;
+      sel = 13 * 16 + mg;
+      if (pr[0] == PRI_YES) bit = 1;
+      else {
+        c->priorSt = pz;
+        sel2 = (g->book & 15) * 64 + ((bin >> 4) & 63);
+        bit = BIT(d != z, 0);
+      }
+      if (!bit) d = z;
+      else {
+        int32_t tv, b2, st, q;
+        sel = 13 * 16 + 16 + mg;
+        if (pr[1] == PRI_YES) bit = 1;
+        else if (pr[1] == PRI_NO) bit = 0;
+        else {
+          c->priorSt = pr[1];
+          sel2 = (g->book & 31) * 32 + 1 + (ap > 0) + 2 * (ap < 0);
+          bit = BIT(d > z, 1);
+        }
+        sel = 13 * 16 + 32 + mg;
+        if (bit) { tv = d - z - 1; st = 1; } else { tv = z - d - 1; st = -1; }
+        for (i = 0;; i++) {
+          q = pr[2 + z + st * (i + 1)];
+          if (q == PRI_END) break;
+          if (q != PRI_SKIP) {
+            c->priorSt = q;
+            sel2 = (g->book & 31) * 32 + 4 + 2 * (i & 7) + bit + 16 * (i > 7);
+            b2 = BIT(tv > i, i < 12 ? 2 + 2 * i + bit : 26 + bit);
+            if (!b2) break;
+          }
+        }
+        d = bit ? z + 1 + i : z - 1 - i;
+      }
+    }
+    CHK(d >= 0 && d < lv);
+    d = g->byrank[d];
+    e += (uint32_t)d * pw; pw *= (uint32_t)lv;
+    d = g->valq[d];
+    if (d != 0 && nzc < 15) nzc++;
+    acc[j] += d;
+    if (iabs(acc[j]) > 1 << 24) acc[j] = 0;
+  }
+  g->val = e; g->sel2 = sel2; g->sel3 = sel3;
+}
+#undef ACC
+#undef PRV
+#undef BIT
+#undef CTX
 
 /* The FLAC, Theora and Speex models' bit (poaflmodel.pas, poathmodel.pas,
    poasxmodel.pas: CodeBit, the same in the three): 8 tables, two mixers

@@ -86,6 +86,27 @@ type
     I1, I2, I3: PtrInt;
   end;
 
+  { poacore.c's view of a TArith, and one residue vector for its
+    poa_vb_digits (what each field is: there) }
+  TArCore = record
+    X1, X2, X: LongWord;
+    Enc: LongInt;
+    Buf: PByte;
+    Pos, Len: PtrInt;
+    Bad: LongInt;
+  end;
+  TDigCore = record
+    Dims, Lv, Z, S, Nch, J0, Step, Book, Pass, Shift, Sel2, Sel3: LongInt;
+    Prev, Val: LongWord;
+    ValQ, ByRank: PLongInt;
+    Pri: PSmallInt;
+    PriOff: PLongInt;
+    Acc, PAcc, PAcc2: PLongInt;
+    NAcc, NPAcc, NPAcc2: PtrInt;
+    Curve: PPByte;
+    NCurve: PPtrInt;
+  end;
+
   { poacore.c's state for the FLAC, Theora and Speex models' bit }
   TM8Core = record
     Tab: array[0..7] of PLongWord;
@@ -133,6 +154,9 @@ function Squash(d: Integer): Integer;        { inverse; returns 12 bits }
 function Hash3(a, b, c: LongWord): LongWord;
 function poa_vb_predict(var c: TVbCore; node, sel, sel2, sel3: LongInt): LongInt; cdecl; external;
 procedure poa_vb_update(var c: TVbCore; bit: LongInt); cdecl; external;
+procedure poa_vb_prior(stretch: PSmallInt; lv, dims, z: LongInt; byrank: PLongInt; mass: Pointer;
+  o: PSmallInt); cdecl; external;
+procedure poa_vb_digits(var c: TVbCore; var a: TArCore; var g: TDigCore); cdecl; external;
 function poa_m8_predict(var c: TM8Core; sub, mixSel, sel2, apCtx: LongInt): LongInt; cdecl; external;
 procedure poa_m8_update(var c: TM8Core; bit: LongInt); cdecl; external;
 function poa_o8_predict(var c: TO8Core; sub, mixSel, sel2, sel3, apCtx: LongInt): LongInt; cdecl; external;

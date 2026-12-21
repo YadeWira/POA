@@ -5,10 +5,13 @@ cd "$(dirname "$0")/../.."
 OUT=${1:?usage: AFL=<AFLplusplus> run.sh OUT [SECONDS]}
 T=${2:-7200}
 : "${AFL:?AFL: the folder AFL++ was built in}"
-mkdir -p "$OUT/u" "$OUT/seed-d" "$OUT/seed-e"
+mkdir -p "$OUT/u" "$OUT/c" "$OUT/seed-d" "$OUT/seed-e"
 OUT=$(cd "$OUT" && pwd)
+# the C objects of the build, POA's own with its index checks on
+cp build/c/*.o "$OUT/c/"
+sh pas/build_c.sh "$OUT/c" -DPOA_CHECK
 fpc -O2 -g -gl -Fuvendor/pja/pas -Fivendor/pja/pas -Fuvendor/ppa/pas -Fivendor/ppa/pas \
-    -Fobuild/c -Fupas -Fupas/plugin -Fipas/plugin -FU"$OUT/u" -o"$OUT/fuzz_poa" \
+    -Fo"$OUT/c" -Fupas -Fupas/plugin -Fipas/plugin -FU"$OUT/u" -o"$OUT/fuzz_poa" \
     pas/tests/fuzz_poa.pas > "$OUT/build.log" || { cat "$OUT/build.log"; exit 1; }
 # seeds: samples of at most 64 KB (a run takes as long as its file)
 find tests/ogg -type f -size -65k -exec cp {} "$OUT/seed-e/" \;

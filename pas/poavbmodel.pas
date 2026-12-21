@@ -480,6 +480,29 @@ begin
   Result := StretchTab[p];
 end;
 
+{ A grid book's Pri, PriOff and PriZ, from its Mass. At most three times
+  as many values as Mass has cells, of a quarter of their size. }
+procedure BookPriors(var bk: TVorbisBook);
+var
+  k, d, n, pw, lv: Integer;
+begin
+  lv := bk.LookupValues;
+  bk.PriZ := 0;
+  for d := 1 to lv - 1 do
+    if Abs(bk.ValQ[bk.ByRank[d]]) < Abs(bk.ValQ[bk.ByRank[bk.PriZ]]) then bk.PriZ := d;
+  SetLength(bk.PriOff, bk.Dims);
+  n := 0;
+  pw := 1;
+  for k := 0 to bk.Dims - 1 do
+  begin
+    bk.PriOff[k] := n;
+    Inc(n, pw * (lv + 2));
+    if k < bk.Dims - 1 then pw := pw * lv;
+  end;
+  SetLength(bk.Pri, n);
+  poa_vb_prior(@StretchTab[0], lv, bk.Dims, bk.PriZ, @bk.ByRank[0], @bk.Mass[0], @bk.Pri[0]);
+end;
+
 { A residue vector of a grid book, coded one value (digit) at a time:
   zero or not, sign, then how far from zero. Each decision has the
   codebook's own probability for it (from the lengths of the entries
@@ -498,6 +521,10 @@ var
   base, e, pw: LongWord;
   bf: Integer;
   wz, wnz, wup, wdn, wthis, wfar: QWord;
+  ar: TArCore;
+  g: TDigCore;
+  cv: array[0..255] of PByte;
+  ncv: array[0..255] of PtrInt;
   pz, pzP: Integer;
 
   function AccAt(i: Integer): Integer; inline;
@@ -523,11 +550,54 @@ begin
   if nch = 0 then begin nch := 1; chs[0] := ev.Ch; s := 1; end;
   if Length(Acc[ev.Ch]) < j0 + step * bk^.Dims + 2 * s + 2 then
     SetLength(Acc[ev.Ch], 2 * (j0 + step * bk^.Dims) + 64);
+  if not CurvesReady then BuildCurves;
+  if VbC then
+  begin
+    { the rest of this procedure, in C (poacore.c) }
+    if bk^.PriOff = nil then BookPriors(bk^);
+    for c := 0 to nch - 1 do
+      if Fl[chs[c]].Used then
+      begin
+        cv[c] := PByte(Fl[chs[c]].Curve);
+        ncv[c] := Length(Fl[chs[c]].Curve);
+      end
+      else
+      begin
+        cv[c] := nil;
+        ncv[c] := 0;
+      end;
+    { a value is at most 65 decisions, of 12 bits at most each }
+    if ac.Encoding and (ac.BufPos + 128 * SizeInt(bk^.Dims) + 64 > Length(ac.Buf)) then
+      SetLength(ac.Buf, 2 * Length(ac.Buf) + 128 * SizeInt(bk^.Dims) + 64);
+    ar.X1 := ac.X1; ar.X2 := ac.X2; ar.X := ac.X;
+    ar.Enc := Ord(ac.Encoding);
+    ar.Buf := PByte(ac.Buf); ar.Pos := ac.BufPos; ar.Len := Length(ac.Buf);
+    ar.Bad := 0;
+    g.Dims := bk^.Dims; g.Lv := lv; g.Z := bk^.PriZ;
+    g.S := s; g.Nch := nch; g.J0 := j0; g.Step := step;
+    g.Book := ev.Book; g.Pass := ev.Pass; g.Shift := 32 - T[0].Bits;
+    g.Sel2 := Sel2; g.Sel3 := Sel3;
+    g.Prev := prev; g.Val := ev.Val;
+    g.ValQ := @bk^.ValQ[0]; g.ByRank := @bk^.ByRank[0];
+    g.Pri := @bk^.Pri[0]; g.PriOff := @bk^.PriOff[0];
+    g.Acc := @Acc[ev.Ch][0]; g.NAcc := Length(Acc[ev.Ch]);
+    g.PAcc := PLongInt(PrevAcc[bf, ev.Ch]); g.NPAcc := Length(PrevAcc[bf, ev.Ch]);
+    g.PAcc2 := PLongInt(PrevAcc2[bf, ev.Ch]); g.NPAcc2 := Length(PrevAcc2[bf, ev.Ch]);
+    g.Curve := @cv[0]; g.NCurve := @ncv[0];
+    poa_vb_digits(Core, ar, g);
+    if ar.Bad <> 0 then raise EPoaFormat.Create('damaged stream (read past its end)');
+    ac.X1 := ar.X1; ac.X2 := ar.X2; ac.X := ar.X; ac.BufPos := ar.Pos;
+    Sel2 := g.Sel2; Sel3 := g.Sel3;
+    j := j0 + (bk^.Dims - 1) * step;
+    if AccUsed[ev.Ch] <= j then AccUsed[ev.Ch] := j + 1;
+    PriorSt := 0;
+    ev.Val := g.Val;
+    Exit;
+  end;
   { z: the rank of the value nearest to zero }
   z := 0;
   for d := 1 to lv - 1 do
     if Abs(bk^.ValQ[bk^.ByRank[d]]) < Abs(bk^.ValQ[bk^.ByRank[z]]) then z := d;
-  if not CurvesReady then BuildCurves;
   if ac.Encoding then rest := ev.Val else rest := 0;
   e := 0;
   pw := 1;
@@ -800,8 +870,9 @@ end;
 
 procedure TVbModel.BuildCurves;
 var
-  ch, n, k, b, x0, x1, y0, y1, mult, v: Integer;
+  ch, n, k, b, e, y0, y1, dy, adx, v, q, r, dq, dr, mult: Integer;
   f: ^TFloor1;
+  cv: PByte;
 begin
   CurvesReady := True;
   if BlockFlag <> 0 then n := Setup^.Block1 div 2 else n := Setup^.Block0 div 2;
@@ -811,29 +882,50 @@ begin
     f := Fl[ch].Fl;
     FloorAdvance(ch, Length(f^.X));
     SetLength(Fl[ch].Curve, n);
+    cv := PByte(Fl[ch].Curve);
     mult := f^.Multiplier;
-    k := 0;
-    x0 := f^.X[f^.Sorted[0]];
-    y0 := Fl[ch].Fin[f^.Sorted[0]] * mult;
-    for b := 0 to n - 1 do
+    { post to post, RenderPoint's values one after the other: the line's
+      y0 +- (|dy| * (b - x0)) div adx, its quotient and remainder carried
+      from bin to bin. The first post is at 0 and no two are at the same
+      place, so the posts cover every bin up to the last one's. }
+    b := 0;
+    for k := 0 to High(f^.Sorted) do
     begin
-      while (k < High(f^.Sorted)) and (f^.X[f^.Sorted[k + 1]] <= b) do
-      begin
-        Inc(k);
-        x0 := f^.X[f^.Sorted[k]];
-        y0 := Fl[ch].Fin[f^.Sorted[k]] * mult;
-      end;
+      if b >= n then Break;
+      y0 := Fl[ch].Fin[f^.Sorted[k]] * mult;
       if k < High(f^.Sorted) then
       begin
-        x1 := f^.X[f^.Sorted[k + 1]];
+        e := f^.X[f^.Sorted[k + 1]];
         y1 := Fl[ch].Fin[f^.Sorted[k + 1]] * mult;
-        v := RenderPoint(x0, y0, x1, y1, b);
       end
       else
-        v := y0;
-      if v < 0 then v := 0;
-      if v > 255 then v := 255;
-      Fl[ch].Curve[b] := v;
+      begin
+        e := n;                      { level from the last post on }
+        y1 := y0;
+      end;
+      adx := e - b;
+      if adx <= 0 then Continue;
+      dy := y1 - y0;
+      dq := Abs(dy) div adx;
+      dr := Abs(dy) mod adx;
+      q := 0;
+      r := 0;
+      if e > n then e := n;
+      while b < e do
+      begin
+        if dy < 0 then v := y0 - q else v := y0 + q;
+        if v < 0 then v := 0;
+        if v > 255 then v := 255;
+        cv[b] := v;
+        Inc(b);
+        Inc(q, dq);
+        Inc(r, dr);
+        if r >= adx then
+        begin
+          Dec(r, adx);
+          Inc(q);
+        end;
+      end;
     end;
   end;
 end;
