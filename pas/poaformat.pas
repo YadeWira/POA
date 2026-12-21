@@ -261,6 +261,9 @@ begin
     if Length(pk) = 0 then Exit;
     if (pk[0] and 1) = 1 then
     begin
+      { a header in the middle of a stream (damage): the model lets go of
+        the floors of the setup it frees }
+      if (Vm <> nil) and Vm.UsesSetup(Vs) and (pk[0] in [1, 5]) then Vm.EndPacket;
       case pk[0] of
         1: begin
              Vs := Default(TVorbisSetup);

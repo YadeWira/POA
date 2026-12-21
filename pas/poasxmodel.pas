@@ -214,6 +214,10 @@ begin
     node := node * 2 + b;
     if not enc then V := V * 2 + b;
   end;
+  { 16 bits of in-band data decode to up to 65535; the encoder never
+    gets there (the same SmallInt), so here it is damage }
+  if not enc and (V > High(SmallInt)) then
+    raise EPoaFormat.Create('damaged stream (Speex field)');
   Prev[El][fc][ly][sb] := lastF;
   Last[El][fc][ly][sb] := V;
   LastEl := El;

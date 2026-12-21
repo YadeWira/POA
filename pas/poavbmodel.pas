@@ -118,6 +118,10 @@ type
     constructor Create(tabBits: Integer = VM_TAB_BITS);
     procedure SetSetup(const s: TVorbisSetup);
     procedure StartPacket;
+    { the packet coded last is done with now, while the setup it was coded
+      with still stands: before a header packet replaces that setup }
+    procedure EndPacket;
+    function UsesSetup(const s: TVorbisSetup): Boolean;
     { Codes ev.Val (encoding) or fills it (decoding). }
     procedure CodeEvent(var ac: TArith; var ev: TVbEvent);
     { The tail of a packet: nbits bits, given (encoding) or read. }
@@ -216,6 +220,20 @@ end;
 procedure TVbModel.SetSetup(const s: TVorbisSetup);
 begin
   Setup := @s;
+end;
+
+procedure TVbModel.EndPacket;
+var
+  c: Integer;
+begin
+  SavePartitions;
+  Mode := -1;
+  for c := 0 to 255 do Fl[c].Used := False;
+end;
+
+function TVbModel.UsesSetup(const s: TVorbisSetup): Boolean;
+begin
+  Result := Setup = @s;
 end;
 
 procedure TVbModel.StartPacket;
