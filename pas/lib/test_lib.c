@@ -281,6 +281,9 @@ static void vorbis_packets(const char *name) {
   free(d); free(pk); free(sz);
 }
 
+static unsigned char *twice;   /* a file POA takes, room for two */
+static size_t twice_n;
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);   /* every line out at once, even if a check hangs */
   printf("%s\n", poa_version());
@@ -323,6 +326,12 @@ int main(int argc, char **argv) {
       }
     }
     poa_free(p);
+    if (!twice && taken) {                  /* the first one taken, for the test of a file with no EOS */
+      twice = malloc(2 * n + 4);
+      memset(twice, 0, 2 * n + 4);
+      memcpy(twice, d, n);
+      twice_n = n;
+    }
     /* the stream: some bytes, a false signature, the file */
     size_t junk = (seed = seed * 1103515245u + 12345u) % 3000;
     all = realloc(all, alln + junk + n + 12);
@@ -373,6 +382,25 @@ int main(int argc, char **argv) {
     check(poa_filter_encode(rd, &in, wr, &e, 1) == POA_OK && e.n == enc.n && memcmp(e.d, enc.d, e.n) == 0,
           "filter: the same stream on 1 thread", "");
     free(e.d);
+  }
+  /* a file with no EOS page, then a copy of it: two records, the same bytes
+     twice (what a coder after the filter in a solid block matches), not one
+     of both files */
+  {
+    size_t cut = twice_n;
+    while (cut > 0 && memcmp(twice + cut, "OggS", 4) != 0) cut--;   /* its last page */
+    memmove(twice + cut, twice, cut);
+    src_t in1 = {twice, cut, 0, 4096}, in2 = {twice, 2 * cut, 0, 4096};
+    dst_t e1 = {0}, e2 = {0}, b = {0};
+    check(cut > 0 && poa_filter_encode(rd, &in1, wr, &e1, 1) == POA_OK && e1.n < cut,
+          "filter: a file with no EOS taken", "");
+    check(poa_filter_encode(rd, &in2, wr, &e2, 2) == POA_OK && e2.n == 2 * e1.n - 6,   /* one magic, one end */
+          "filter: a file with no EOS twice: the same record twice", "");
+    src_t in3 = {e2.d, e2.n, 0, 4096};
+    check(poa_filter_decode(rd, &in3, wr, &b, 1) == POA_OK && b.n == 2 * cut && memcmp(b.d, twice, b.n) == 0,
+          "filter: a file with no EOS twice, round trip", "");
+    printf("filter, a file with no EOS: %zu bytes; twice: %zu\n", e1.n, e2.n);
+    free(e1.d); free(e2.d); free(b.d); free(twice);
   }
   /* damaged filter streams: about 300 bytes spread over the stream
      flipped, one at a time, and cut short at a few places */

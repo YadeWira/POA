@@ -129,17 +129,21 @@ static uint32_t rd32(const uint8_t *p) {
 
 /* p[0..n): an Ogg file that starts with a page that begins a stream. Its
    length: whole pages, one after the other, up to the page after which
-   every stream it began has ended (EOS), or up to where the next bytes are
-   not a whole page (at the end of the input, eof). EXT_MORE if n bytes are
+   every stream it began has ended (EOS), up to where a stream begins after
+   other pages than first ones (Ogg begins all of a file's streams together:
+   that is the next file, after one cut short of its EOS; taken as one, two
+   copies of a file would not come out as the same bytes for the coder after
+   this one), or up to where the next bytes are not a whole page (at the end
+   of the input, eof). EXT_MORE if n bytes are
    not enough to tell. x keeps where it got to between calls on the same
    file with more bytes each time (start it with ext_start), so that a long
    file is walked once. A page whose CRC does not match ends the file
    before it (a false signature, inside other data, has almost never a
    right CRC): what follows goes through as bytes and the search goes on. */
-typedef struct { size_t i; int pages, nopen; uint32_t open[MAX_SERIALS]; } ext_t;
+typedef struct { size_t i; int pages, nopen, data; uint32_t open[MAX_SERIALS]; } ext_t;
 /* field by field: a struct copy or a zeroed array would be a memset or
    memcpy call, and the library has no C runtime */
-static void ext_start(ext_t *x) { x->i = 0; x->pages = 0; x->nopen = 0; }
+static void ext_start(ext_t *x) { x->i = 0; x->pages = 0; x->nopen = 0; x->data = 0; }
 static ptrdiff_t ogg_extent(const uint8_t *p, size_t n, int eof, ext_t *x) {
   size_t i = x->i;
   crc_init();
@@ -171,6 +175,7 @@ static ptrdiff_t ogg_extent(const uint8_t *p, size_t n, int eof, ext_t *x) {
     int k = 0;
     while (k < x->nopen && x->open[k] != serial) k++;
     if (h[5] & 2) {                               /* BOS: a stream begins */
+      if (x->data) return (ptrdiff_t)i;           /* the next file's */
       if (k == x->nopen) {
         /* a new stream once the first page is past and all others ended
            would be the next file; past MAX_SERIALS, the file ends here */
@@ -179,7 +184,8 @@ static ptrdiff_t ogg_extent(const uint8_t *p, size_t n, int eof, ext_t *x) {
       }
     } else if (k == x->nopen) {                   /* a page of no stream begun here */
       return x->pages ? (ptrdiff_t)i : EXT_NOT;
-    }
+    } else
+      x->data = 1;
     if ((h[5] & 4) && k < x->nopen) {             /* EOS */
       x->open[k] = x->open[--x->nopen];
     }
