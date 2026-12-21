@@ -365,6 +365,9 @@ procedure TSxTape.Sym(Coder: TSxCoder; El: TSxElem; Ctx: LongInt; Range: LongWor
 begin
   if not Coder.Encoding then
   begin
+    { 16 bits of in-band data: the model keeps a field in a SmallInt, so
+      such a packet goes as plain bytes, which every release reads }
+    if X > High(SmallInt) then raise ESpeex.Create('field too large for the model');
     if Cnt >= Length(V) then SetLength(V, 2 * Cnt + 256);
     V[Cnt] := X;
     Inc(Cnt);
