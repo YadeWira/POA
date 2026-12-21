@@ -15,7 +15,7 @@ What may always change: speed, the encoder's choices, and the files POA
 takes (more, never fewer). For the same file a later release may write
 other bytes, in a format every later release reads. A release that meets a
 version it does not know refuses it cleanly: `poa x` says "a .poa of
-format 4, which this version does not read (it reads 1 to 3)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
+format 5, which this version does not read (it reads 1 to 4)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
 it never reads it as something else.
 
 ## The `.poa` file
@@ -53,7 +53,7 @@ format, and the old one keeps decoding as it did.
 CELT, with a cover; FLAC, Speex, Theora); `tests/poa2/` holds 15 written
 by 0.2.0 (the same, and Opus SILK and hybrid); `tests/poa3/` holds 3
 written by 0.3.0 (Theora, Speex and FLAC, which format 3 is the first to
-model). `.github/test.sh` extracts
+model); `tests/poa4/` holds the FLAC one as 0.5.0 writes it (format 4). `.github/test.sh` extracts
 each on the six platforms and compares it with its original. A later
 format adds its own folder and keeps these.
 

@@ -78,7 +78,7 @@ for f in tests/poa*/*.poa; do
     || { echo "FAIL: $f does not extract to tests/ogg/$o"; exit 1; }
   nref=$((nref + 1))
 done
-[ "$nref" -ge 31 ] || { echo "FAIL: only $nref reference files"; exit 1; }
+[ "$nref" -ge 32 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
 # reads (doc/STABILITY.md); one with them, as format 2; one with Theora
@@ -89,7 +89,7 @@ for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbi
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
   [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
 done
-echo "the oldest format that holds a file: 1 without SILK, Theora, Speex or FLAC, 2 with SILK, 3 with Theora, Speex or FLAC"
+echo "the oldest format that holds a file: 1 without SILK, Theora, Speex or FLAC, 2 with SILK, 3 with Theora or Speex, 4 with FLAC"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)
