@@ -15,7 +15,7 @@ What may always change: speed, the encoder's choices, and the files POA
 takes (more, never fewer). For the same file a later release may write
 other bytes, in a format every later release reads. A release that meets a
 version it does not know refuses it cleanly: `poa x` says "a .poa of
-format 5, which this version does not read (it reads 1 to 4)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
+format 6, which this version does not read (it reads 1 to 5)", `POA_E_VERSION` in the library, "Unsupported Method" in 7-Zip;
 it never reads it as something else.
 
 ## The `.poa` file
@@ -32,6 +32,7 @@ reader's is a newer POA's.
 | 2 | 0.2.0 | 0.2.0 and later | format 1, and SILK-only and hybrid Opus frames through the Opus model (their SILK layer read to its symbols, the CELT layer of a hybrid frame from band 17; a redundant CELT frame as bytes) where format 1 kept them as bytes |
 | 3 | 0.3.0 | 0.3.0 and later | format 2, and Theora frames through the Theora model (`pas/poatheora.pas` reads a frame to its symbols with the codebooks of its stream's setup header; `pas/poathmodel.pas`, 8 inputs, tables of 2^20; the bytes after the symbols as bytes), and Speex packets through the Speex model (`pas/poaspeex.pas` reads a packet to its fields with the mode of its stream's header; `pas/poasxmodel.pas`, 8 inputs, tables of 2^20), and FLAC frames through the FLAC model (`pas/poaflac.pas` reads a frame to its fields and residuals, its CRCs worked out; `pas/poaflmodel.pas`, 8 inputs, tables of 2^20), where format 2 kept them as bytes |
 | 4 | 0.5.0 | 0.5.0 and later | format 3, and a FLAC residual coded less what the residuals before it predict (`pas/poaflpred.pas`: two sign-sign LMS filters of 32 and 16 taps, a 3-tap filter over the first channel's residuals for the second channel of a stereo frame, one state per left, right, side, mid or channel, used while it makes the residuals shorter) |
+| 5 | 0.6.0 | 0.6.0 and later | format 4, and the pictures of FLAC's metadata packets (a PICTURE block, or METADATA_BLOCK_PICTURE in the VORBIS_COMMENT block) taken apart as format 1 does those of Vorbis and Opus comments: a JPEG through PJA, a PNG through PPA (`pas/poacover.pas`) |
 
 From 0.2.1 a file is written in the oldest format that holds it: one
 without SILK or hybrid Opus packets is format 1, byte for byte what 0.1.0
@@ -41,7 +42,9 @@ stream whose header it reads or a FLAC stream whose STREAMINFO it reads,
 is format 3;
 any other is written as before (format 1 or 2), byte for byte. From
 0.5.0, a file with a FLAC frame that goes through the FLAC model is
-format 4; any other as before (format 1, 2 or 3), byte for byte.
+format 4; any other as before (format 1, 2 or 3), byte for byte. From
+0.6.0, a file with a JPEG or a PNG in FLAC metadata is format 5; any
+other as before (format 1 to 4), byte for byte.
 
 A format's dictionary (`pas/poadict.inc`), its models (contexts, tables,
 mixers, APMs and their constants, bit for bit) and the vendored PJA and

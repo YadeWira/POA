@@ -25,7 +25,9 @@
        frame (poaflac reads its fields and residuals, poaflmodel codes
        them; its CRCs are worked out, not coded). From format 4 a FLAC
        residual is coded less what the residuals before it predict
-       (poaflpred). An Opus
+       (poaflpred). In format 5 the pictures of FLAC's metadata packets are
+       taken apart as those of Vorbis and Opus comments are (poacover). An
+       Opus
        packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
@@ -50,8 +52,9 @@ const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
     SILK and hybrid Opus frames as bytes, format 2 models them, format 3
     models Theora and Speex packets and FLAC frames, format 4 codes a FLAC
-    residual less what the residuals before it predict (poaflpred) }
-  POA_FORMAT = 4;
+    residual less what the residuals before it predict (poaflpred), format
+    5 takes the pictures out of FLAC metadata (poacover) }
+  POA_FORMAT = 5;
   POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
@@ -189,7 +192,8 @@ type
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
-    procedure CodeCovers(const pk: TPacket; var c: TCovers);
+    procedure CodeCovers(const pk: TPacket; var c: TCovers; flac: Boolean);
+    function HasFlacCover: Boolean;
     procedure CodeOpus(var pk: TPacket);
     procedure CodeSome(var pk: TPacket; off, n, salt: SizeInt);
     procedure CodeTheora(k: Integer; var pk: TPacket);
@@ -289,20 +293,22 @@ end;
 { The pictures of a comment header: how many; for each, where its base64
   starts (after the end of the one before), the PICTURE block's fields as
   bytes, and its image: a JPEG through PJA (version 7's model, verified),
-  or anything else as bytes. Decoding fills c (Pos, Len, Block). }
-procedure TCoder.CodeCovers(const pk: TPacket; var c: TCovers);
+  or anything else as bytes. In FLAC metadata, also whether the block is in
+  base64 or as it is. Decoding fills c (Raw, Pos, Len, Block). }
+procedure TCoder.CodeCovers(const pk: TPacket; var c: TCovers; flac: Boolean);
 const
   IMG_BYTES = 0;
   IMG_PJA = 1;
   IMG_PPA = 2;
 var
-  i, m, mode, prevEnd, hl, il: SizeInt;
+  i, m, mode, prevEnd, gap, hl, il: SizeInt;
   hdr, img, st, back: TBytes;
   r: TCodecResult;
   why: string;
   pst: TCodecStats;
 begin
-  if Ac.Encoding then c := CoverFind(pk);
+  if Ac.Encoding then
+    if flac then c := CoverFindFlac(pk) else c := CoverFind(pk);
   m := Num(Length(c), 60, QWord(High(m)));
   if not Ac.Encoding then
   begin
@@ -312,7 +318,11 @@ begin
   prevEnd := 0;
   for i := 0 to m - 1 do
   begin
-    c[i].Pos := prevEnd + SizeInt(Num(c[i].Pos - prevEnd, 61, QWord(High(SizeInt) - prevEnd)));
+    { decoding, c[i].Pos is not known yet: less prevEnd it would be negative }
+    gap := 0;
+    if Ac.Encoding then gap := c[i].Pos - prevEnd;
+    c[i].Pos := prevEnd + SizeInt(Num(gap, 61, QWord(High(SizeInt) - prevEnd)));
+    if flac then c[i].Raw := Side.CodeFlag(Ac, Ord(c[i].Raw), 213) <> 0;
     { the block's fields }
     hdr := nil;
     if Ac.Encoding then hdr := Copy(c[i].Block, 0, c[i].DataPos);
@@ -381,7 +391,7 @@ begin
       if Length(img) > 0 then Move(img[0], back[Length(hdr)], Length(img));
       c[i].Block := back;
       c[i].DataPos := Length(hdr);
-      c[i].Len := ((Length(back) + 2) div 3) * 4;
+      if c[i].Raw then c[i].Len := Length(back) else c[i].Len := ((Length(back) + 2) div 3) * 4;
     end;
     prevEnd := c[i].Pos + c[i].Len;
   end;
@@ -766,11 +776,29 @@ begin
   if Length(pk) > 0 then States[k].Seen[PacketHash(pk) and (OPUS_SEEN - 1)] := idx;
 end;
 
+{ Encoding: whether a FLAC metadata packet carries a JPEG or a PNG, which is
+  what format 5 is for. A file without one is written as format 4 or older. }
+function TCoder.HasFlacCover: Boolean;
+var
+  k: Integer;
+  i: SizeInt;
+begin
+  Result := False;
+  for k := 0 to High(Streams) do
+    if Streams[k].Codec = ocFlac then
+      for i := 1 to High(Streams[k].Pk) do
+      begin
+        { the metadata ends at the first frame }
+        if (Length(Streams[k].Pk[i]) > 0) and (Streams[k].Pk[i][0] = $FF) then Break;
+        if CoverHasImage(CoverFindFlac(Streams[k].Pk[i])) then Exit(True);
+      end;
+end;
+
 procedure TCoder.CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
 var
   kind, salt: Integer;
   covers: TCovers;
-  withCovers: Boolean;
+  withCovers, flacCovers: Boolean;
   vp: TVbPacket;
   i, n, tailBits: SizeInt;
   tail: TBytes;
@@ -831,7 +859,7 @@ begin
     if NeedFormat < 3 then NeedFormat := 3;
     { a frame through the model is format 4's (its residuals less the
       prediction); without one, format 3 reads the stream the same }
-    if (kind = KIND_FLAC) and (Format >= 4) then NeedFormat := 4;
+    if (kind = KIND_FLAC) and (Format >= 4) and (NeedFormat < 4) then NeedFormat := 4;
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);
@@ -906,10 +934,13 @@ begin
   begin
     { a comment header: its pictures apart (poacover), the rest as bytes }
     covers := nil;
-    withCovers := (Streams[k].Codec in [ocVorbis, ocOpus]) and (idx = 1) and not Plugin;
+    flacCovers := (Streams[k].Codec = ocFlac) and (idx >= 1) and (Format >= 5);
+    withCovers := flacCovers or
+                  ((Streams[k].Codec in [ocVorbis, ocOpus]) and (idx = 1) and not Plugin);
     if withCovers then
     begin
-      CodeCovers(pk, covers);
+      if flacCovers then NeedFormat := 5;
+      CodeCovers(pk, covers, flacCovers);
       if Ac.Encoding and (Length(covers) > 0) then pk := CoverStrip(pk, covers);
     end;
     n := Num(Length(pk), 3 + Ord(Streams[k].Codec) * 4, QWord(High(n)));
@@ -1349,6 +1380,7 @@ begin
   cd := TCoder.Create(Length(a));
   try
     cd.Streams := Split(a, sc, ps);
+    if not cd.HasFlacCover then cd.Format := 4;
     cd.Ac.InitEncode;
     cd.CodeStreams;
     dummy := nil;

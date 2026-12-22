@@ -12,7 +12,12 @@
   encoding the decoded block again gives the same text) and the block's
   fields add up to its length. Anything else stays in the packet as it is.
   The packet without those values (Strip) and the blocks give the packet
-  back (Splice). }
+  back (Splice).
+
+  FLAC in Ogg keeps its metadata blocks one to a packet: a PICTURE block
+  (type 6) holds the picture as it is, with no base64 (Raw), and a
+  VORBIS_COMMENT block (type 4) is a comment list that some taggers put
+  METADATA_BLOCK_PICTURE in as well (CoverFindFlac). }
 unit poacover;
 
 {$I poa.inc}
@@ -25,7 +30,8 @@ uses SysUtils;
 
 type
   TCover = record
-    Pos: SizeInt;           { where the base64 value starts in the packet }
+    Raw: Boolean;           { the block is in the packet as it is, not in base64 }
+    Pos: SizeInt;           { where the value starts in the packet }
     Len: SizeInt;           { its length in the packet }
     Block: TBytes;          { the PICTURE block, decoded }
     DataPos: SizeInt;       { where the image starts in Block }
@@ -36,10 +42,17 @@ type
   comment packet that are pictures POA can take apart. }
 function CoverFind(const pk: TBytes): TCovers;
 
-{ The packet without the covers' base64 values. }
+{ The same of a FLAC metadata packet: a PICTURE block, or the pictures of a
+  VORBIS_COMMENT block. }
+function CoverFindFlac(const pk: TBytes): TCovers;
+
+{ Whether one of the pictures is a JPEG or a PNG by its first bytes. }
+function CoverHasImage(const c: TCovers): Boolean;
+
+{ The packet without the covers' values. }
 function CoverStrip(const pk: TBytes; const c: TCovers): TBytes;
 
-{ The packet back: each block's base64 inserted where it was. Positions are
+{ The packet back: each block (its base64, unless Raw) inserted where it was. Positions are
   the original packet's, in increasing order. }
 function CoverSplice(const stripped: TBytes; const c: TCovers): TBytes;
 
@@ -178,24 +191,16 @@ begin
   Result := p;
 end;
 
-function CoverFind(const pk: TBytes): TCovers;
+{ The pictures of the comment list that starts at p. }
+function CommentCovers(const pk: TBytes; p: SizeInt): TCovers;
 var
-  p, n, i, k, vpos: SizeInt;
+  n, i, k, vpos: SizeInt;
   cnt, l: QWord;
   c: TCover;
   ok: Boolean;
 begin
   Result := nil;
   n := Length(pk);
-  if (n >= 7) and (pk[0] = 3) and (pk[1] = Ord('v')) and (pk[2] = Ord('o')) and (pk[3] = Ord('r')) and
-     (pk[4] = Ord('b')) and (pk[5] = Ord('i')) and (pk[6] = Ord('s')) then
-    p := 7
-  else if (n >= 8) and (pk[0] = Ord('O')) and (pk[1] = Ord('p')) and (pk[2] = Ord('u')) and
-          (pk[3] = Ord('s')) and (pk[4] = Ord('T')) and (pk[5] = Ord('a')) and (pk[6] = Ord('g')) and
-          (pk[7] = Ord('s')) then
-    p := 8
-  else
-    Exit;
   if p + 4 > n then Exit;
   l := Rd32LE(pk, p); Inc(p, 4);            { vendor }
   if l > QWord(n - p) then Exit;
@@ -233,6 +238,64 @@ begin
   end;
 end;
 
+function CoverFind(const pk: TBytes): TCovers;
+var
+  n: SizeInt;
+begin
+  Result := nil;
+  n := Length(pk);
+  if (n >= 7) and (pk[0] = 3) and (pk[1] = Ord('v')) and (pk[2] = Ord('o')) and (pk[3] = Ord('r')) and
+     (pk[4] = Ord('b')) and (pk[5] = Ord('i')) and (pk[6] = Ord('s')) then
+    Result := CommentCovers(pk, 7)
+  else if (n >= 8) and (pk[0] = Ord('O')) and (pk[1] = Ord('p')) and (pk[2] = Ord('u')) and
+          (pk[3] = Ord('s')) and (pk[4] = Ord('T')) and (pk[5] = Ord('a')) and (pk[6] = Ord('g')) and
+          (pk[7] = Ord('s')) then
+    Result := CommentCovers(pk, 8);
+end;
+
+function CoverFindFlac(const pk: TBytes): TCovers;
+var
+  n: SizeInt;
+  c: TCover;
+begin
+  Result := nil;
+  n := Length(pk);
+  { the block's header: last-block flag and type, 24-bit length }
+  if (n < 5) or ((SizeInt(pk[1]) shl 16) or (SizeInt(pk[2]) shl 8) or pk[3] <> n - 4) then Exit;
+  case pk[0] and $7F of
+    4: Result := CommentCovers(pk, 4);
+    6:
+      begin
+        c := Default(TCover);
+        c.Raw := True;
+        c.Pos := 4;
+        c.Len := n - 4;
+        c.Block := Copy(pk, 4, n - 4);
+        c.DataPos := PictureDataPos(c.Block);
+        if c.DataPos >= 0 then
+        begin
+          SetLength(Result, 1);
+          Result[0] := c;
+        end;
+      end;
+  end;
+end;
+
+function CoverHasImage(const c: TCovers): Boolean;
+var
+  i, p, n: SizeInt;
+begin
+  Result := False;
+  for i := 0 to High(c) do
+  begin
+    p := c[i].DataPos;
+    n := Length(c[i].Block) - p;
+    if (n > 4) and (c[i].Block[p] = $FF) and (c[i].Block[p + 1] = $D8) then Exit(True);
+    if (n > 8) and (c[i].Block[p] = $89) and (c[i].Block[p + 1] = Ord('P')) and
+       (c[i].Block[p + 2] = Ord('N')) and (c[i].Block[p + 3] = Ord('G')) then Exit(True);
+  end;
+end;
+
 function CoverStrip(const pk: TBytes; const c: TCovers): TBytes;
 var
   i, p, o: SizeInt;
@@ -266,7 +329,7 @@ begin
     take := c[i].Pos - o;
     if (take < 0) or (s + take > Length(stripped)) then
       raise Exception.Create('cover: position out of the packet');
-    e := Base64Encode(c[i].Block);
+    if c[i].Raw then e := c[i].Block else e := Base64Encode(c[i].Block);
     SetLength(Result, o + take + Length(e));
     if take > 0 then Move(stripped[s], Result[o], take);
     Inc(s, take);

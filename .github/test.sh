@@ -83,7 +83,7 @@ echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
 # reads (doc/STABILITY.md); one with them, as format 2; one with Theora
 # or Speex, 3; one with a FLAC frame through the model, 4
-for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:4; do
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:4 flac_covers.oga:5 vorbis_two_covers.ogg:1; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')

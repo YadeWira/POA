@@ -55,7 +55,7 @@ comes back byte for byte, and nothing is written unless it verified.
   model. CELT (music), with libopus's bit allocation: 92 to 98% of real
   music. SILK and hybrid (speech, since 0.2.0): 65 to 94% of a file,
   78.91% over 20 speech files (0.1.0 kept them as bytes: about 87%).
-- **Cover art** in comment headers: a JPEG through
+- **Cover art** of Vorbis, Opus and FLAC streams: a JPEG through
   [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
   [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB
   JPEG cover: 60%).
