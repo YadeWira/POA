@@ -645,3 +645,216 @@ void poa_fp_update(FpFilter *f, int32_t err, int32_t v)
   f->a[8] = f->a[8] / 2;
   f->avg = f->avg + (av - f->avg) / 16;
 }
+
+/* A FLAC residual whole (poaflmodel.pas, TFlModel.Res, and poaflpred.pas,
+   TFlPred.Expect and Residual, step for step): what it should be from the
+   ones before it, the bit length of what is left in the model's contexts,
+   the bits under the top one, the sign, and everything the next one
+   needs. FpState is TFpState and FlCore TFlCore, the same layouts. */
+typedef struct {
+  FpFilter f1, f2;
+  int32_t p1, p2, p3;
+  int32_t w3[3], x3[3];
+  int32_t pad;
+  int64_t lenr, lend, e;
+} FpState;
+
+typedef struct {
+  FpState *ps;                /* the predictor's state for this signal; 0: none (format 3) */
+  int32_t *r0;                /* channel 0's residuals in this frame */
+  int64_t *ema, *ema2;        /* by channel, as the next four */
+  int32_t *hn1, *hn2, *hn3, *lastsign;
+  uint8_t *other;             /* [65536] */
+  uint16_t *mantp;            /* [48][2][4] */
+  uint16_t *signp;            /* [3][16][2] */
+  uint16_t *mbitp;            /* [16][2][2] */
+  uint16_t *msignp;           /* [16][2] */
+  int32_t *hist;              /* [1 << 22] */
+  uint32_t *hashpos;          /* [1 << 20] */
+  uint32_t hpos, matchptr;
+  int32_t matchlen, shift;
+  int32_t ch, assign, subkind, predorder, ricek, escbits, pos;
+  int32_t pch, pnchan, pbs;   /* the predictor's channel, channels and block size */
+  int32_t bad;                /* set: a residual out of range (decoding) */
+} FlCore;
+
+#define FL_HMASK ((1u << 22) - 1)
+#define FL_LIM ((int64_t)1 << 40)
+
+static inline int32_t bitlen(uint64_t v) { return v ? 64 - __builtin_clzll(v) : 0; }
+static inline int32_t min32(int32_t a, int32_t b) { return a < b ? a : b; }
+static inline int32_t clampi(int64_t v, int32_t l) { return v > l ? l : v < -l ? -l : (int32_t)v; }
+static inline int32_t sign3(int32_t v) { return (v > 0) - (v < 0); }
+
+static inline int32_t fl_direct(ArCore *a, int32_t bit, uint16_t *pr)
+{
+  int32_t p = *pr;
+  if (p < 64) p = 64;
+  if (p > 65472) p = 65472;
+  bit = ar_code(a, bit, p);
+  if (bit) *pr = (uint16_t)(*pr + ((65535 - *pr) >> 5)); else *pr = (uint16_t)(*pr - (*pr >> 5));
+  return bit;
+}
+
+static inline void fl_slots(M8Core *c, const uint32_t *cx, int32_t shift)
+{
+  int32_t i;
+  for (i = 0; i < M8_IN; i++) c->base[i] = (intptr_t)(h3(cx[i], (uint32_t)i, 17) >> shift) & ~(intptr_t)15;
+}
+
+static int64_t fp_expect(FpState *s, const FlCore *g)
+{
+  int32_t n = g->pos;
+  s->p1 = poa_fp_predict(&s->f1);
+  s->p2 = poa_fp_predict(&s->f2);
+  s->p3 = 0;
+  if (g->pch == 1 && g->pnchan == 2 && n < g->pbs) {
+    s->x3[0] = n > 0 ? g->r0[n - 1] : 0;
+    s->x3[1] = g->r0[n];
+    s->x3[2] = n + 1 < g->pbs ? g->r0[n + 1] : 0;
+    s->p3 = clampi(((int64_t)s->w3[0] * s->x3[0] + (int64_t)s->w3[1] * s->x3[1] +
+                    (int64_t)s->w3[2] * s->x3[2] + 512) >> 10, FP_PLIM);
+  }
+  s->e = (int64_t)s->p1 + s->p2 + s->p3;
+  return s->lend > s->lenr ? 0 : s->e;
+}
+
+static void fp_residual(FpState *s, const FlCore *g, int64_t r)
+{
+  int32_t i, e, r16, n = g->pos;
+  int64_t d;
+  if (r > FL_LIM) r = FL_LIM;
+  if (r < -FL_LIM) r = -FL_LIM;
+  r16 = clampi(r, 32767);
+  if (g->pch == 0 && n < g->pbs) g->r0[n] = r16;
+  d = r - s->e;
+  if (d > FL_LIM) d = FL_LIM;
+  if (d < -FL_LIM) d = -FL_LIM;
+  s->lenr += ((int64_t)bitlen((uint64_t)(r < 0 ? -r : r)) * 1024 - s->lenr) / 256;
+  s->lend += ((int64_t)bitlen((uint64_t)(d < 0 ? -d : d)) * 1024 - s->lend) / 256;
+  if (g->pch == 1 && g->pnchan == 2) {
+    e = r16 - s->p1 - s->p2 - s->p3;
+    if (e) for (i = 0; i < 3; i++)
+      s->w3[i] = clampi((int64_t)s->w3[i] + (e > 0 ? 4 : -4) * sign3(s->x3[i]), FP_WLIM);
+  }
+  e = r16 - s->p1;
+  poa_fp_update(&s->f2, e - s->p2, e);
+  poa_fp_update(&s->f1, r16 - s->p1, r16);
+}
+
+/* the place in hashpos of the last six residuals, v the newest (not in
+   hist yet, at n) */
+static inline uint32_t fl_hash(const FlCore *g, int32_t v, uint32_t n)
+{
+  uint32_t k, h = (uint32_t)v * 2654435761u + 1;
+  for (k = 1; k <= 5; k++) h = (h + (uint32_t)g->hist[(n - k) & FL_HMASK]) * 2654435761u + 1;
+  return h >> 12;
+}
+
+void poa_fl_res(M8Core *c, ArCore *a, FlCore *g, int64_t *pv0)
+{
+  int32_t enc = a->enc, ch = g->ch, pos = g->pos, i, b, node, on, mp, ml, pnb, nb, kq, h1, h2, h3v, aq, aq2, oth;
+  int32_t mix, sel2, pref, sg;
+  int64_t v = *pv0, r0 = v, ex = g->ps ? fp_expect(g->ps, g) : 0, pv = 0, mm;
+  uint64_t m = 0, pm = 0;
+  uint32_t cx[M8_IN], base, h;
+  /* hashpos and hist are read all over: asked for as early as they are known */
+  if (enc) __builtin_prefetch(&g->hashpos[fl_hash(g, (int32_t)v, g->hpos)]);
+  if (enc) v -= ex;
+  kq = g->ricek >= 0 ? g->ricek : 32 + min32(g->escbits, 15);
+  h1 = g->hn1[ch]; h2 = g->hn2[ch]; h3v = g->hn3[ch];
+  aq = bitlen((uint64_t)g->ema[ch] >> 2);
+  aq2 = bitlen((uint64_t)g->ema2[ch] >> 2);
+  oth = ch > 0 && pos < 65536 ? g->other[pos] : 63;
+  mp = g->matchlen > 0;
+  ml = 0; pnb = 0;
+  if (mp) {
+    pv = (int64_t)g->hist[g->matchptr & FL_HMASK] - ex;
+    pm = (uint64_t)(pv < 0 ? -pv : pv);
+    pnb = bitlen(pm);
+    ml = min32(bitlen((uint64_t)g->matchlen), 15);
+  }
+  base = (uint32_t)ch * 64 + (uint32_t)g->assign * 1024;
+  cx[0] = h3(base, (uint32_t)kq, (uint32_t)h1);
+  cx[1] = h3(base + 1, (uint32_t)(kq * 64 + h1), (uint32_t)h2);
+  cx[2] = h3(base + 2, (uint32_t)kq, (uint32_t)aq);
+  cx[3] = h3(base + 3, (uint32_t)(aq * 64 + h1), 0);
+  cx[4] = h3(base + 4, (uint32_t)(kq * 64) + (uint32_t)min32(pos - g->predorder, 7), (uint32_t)g->subkind);
+  cx[5] = h3(base + 5, (uint32_t)(kq * 64 + aq2), (uint32_t)aq);
+  if (mp) cx[6] = h3(base + 6, (uint32_t)(ml * 64 + pnb), (uint32_t)(kq * 64 + min32(h1, 63)));
+  else cx[6] = h3(base + 6, (uint32_t)(h1 * 64 + h2), (uint32_t)h3v + 65536);
+  cx[7] = h3(base + 7, (uint32_t)(kq * 64 + oth), (uint32_t)h1);
+  sel2 = 2048 + ((aq * 64 + min32(h1, 63)) & 1023) + (ml >= 3 ? 1024 : 0);
+  mix = (kq * 64 + min32(h1, 63)) & 4095;
+  fl_slots(c, cx, g->shift);
+  nb = 0;
+  if (enc) { m = (uint64_t)(v < 0 ? -v : v); nb = bitlen(m); }
+  /* the bit length, 6 bits from the top */
+  node = 1;
+  for (i = 5; i >= 0; i--) {
+    if (node >= 16) {
+      int32_t j;
+      for (j = 0; j < M8_IN; j++) cx[j] = h3(cx[j], (uint32_t)node, 77);
+      fl_slots(c, cx, g->shift);
+      node = 1;
+    }
+    b = enc ? (nb >> i) & 1 : 0;
+    b = ar_code(a, b, poa_m8_predict(c, node, mix, sel2, 2048 + kq * 32 + (5 - i) * 4 + min32(h1, 3)) * 16);
+    poa_m8_update(c, b);
+    node = node * 2 + b;
+    if (!enc) nb = nb * 2 + b;
+  }
+  if (!enc && nb > 41 + (g->ps != 0)) { g->bad = 1; return; }
+  if (!enc && nb > 0) m = 1;
+  on = mp && nb == pnb;
+  pref = 1;
+  for (i = nb - 2; i >= 0; i--) {
+    b = enc ? (int32_t)(m >> i) & 1 : 0;
+    if (on) {
+      int32_t pb = (int32_t)(pm >> i) & 1;
+      b = fl_direct(a, b, g->mbitp + ml * 4 + (i >= nb - 3) * 2 + pb);
+      on = b == pb;
+    } else if (i >= nb - 3) {
+      CHK(nb < 48);
+      b = fl_direct(a, b, g->mantp + nb * 8 + (nb - 2 - i) * 4 + (pref & 3));
+    } else
+      b = ar_code(a, b, 32768);
+    if (i >= nb - 3) pref = pref * 2 + b;
+    if (!enc) m = m * 2 + (uint64_t)b;
+  }
+  /* the sign */
+  if (m) {
+    sg = enc ? v < 0 : 0;
+    if (mp && m == pm) sg = fl_direct(a, sg, g->msignp + ml * 2 + (pv < 0));
+    else sg = fl_direct(a, sg, g->signp + g->lastsign[ch] * 32 + min32(nb, 15) * 2 + (kq >= 32));
+    if (!enc) v = sg ? -(int64_t)m : (int64_t)m;
+    g->lastsign[ch] = 1 + sg;
+  } else {
+    if (!enc) v = 0;
+    g->lastsign[ch] = 0;
+  }
+  g->hn3[ch] = h2; g->hn2[ch] = h1; g->hn1[ch] = nb;
+  mm = (int64_t)m < FL_LIM ? (int64_t)m : FL_LIM;
+  g->ema[ch] += (mm * 16 - g->ema[ch]) / 8;
+  g->ema2[ch] += (mm * 16 - g->ema2[ch]) / 64;
+  if (ch == 0 && pos < 65536) g->other[pos] = (uint8_t)nb;
+  v = enc ? r0 : v + ex;
+  *pv0 = v;
+  /* the match model (TFlModel.Remember) */
+  h = fl_hash(g, (int32_t)v, g->hpos);
+  __builtin_prefetch(&g->hashpos[h]);
+  on = mp && g->hist[g->matchptr & FL_HMASK] == (int32_t)v;
+  g->hist[g->hpos & FL_HMASK] = (int32_t)v;
+  if (g->ps) fp_residual(g->ps, g, v);
+  g->hpos++;
+  if (on) { g->matchptr++; if (g->matchlen < 65535) g->matchlen++; }
+  else g->matchlen = 0;
+  if (g->hpos >= 6) {
+    if (!g->matchlen && g->hashpos[h] && g->hpos - g->hashpos[h] < FL_HMASK) {
+      g->matchptr = g->hashpos[h];
+      g->matchlen = 1;
+      __builtin_prefetch(&g->hist[g->matchptr & FL_HMASK]);
+    }
+    g->hashpos[h] = g->hpos;
+  }
+}

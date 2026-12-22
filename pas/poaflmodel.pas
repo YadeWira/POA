@@ -33,6 +33,23 @@ const
   FM_MATCH_MIN = 6;             { residuals a match starts from }
 
 type
+  { poacore.c's FlCore, the same layout }
+  TFlCore = record
+    Ps: PFpState;
+    R0: PLongInt;
+    Ema, Ema2: PInt64;
+    Hn1, Hn2, Hn3, LastSign: PLongInt;
+    Other: PByte;
+    MantP, SignP, MBitP, MSignP: PWord;
+    Hist: PLongInt;
+    HashPos: PLongWord;
+    HPos, MatchPtr: LongWord;
+    MatchLen, Shift: LongInt;
+    Ch, Assign, SubKind, PredOrder, RiceK, EscBits, Pos: LongInt;
+    PCh, PNChan, PBs: LongInt;
+    Bad: LongInt;
+  end;
+
   TFlModel = class(TFlHook)
   public
     Ac: ^TArith;
@@ -55,6 +72,7 @@ type
     Ap1, Ap2: TApm;
     Sel2: Integer;
     Core: TM8Core;
+    Fl: TFlCore;
     StatRes: Boolean;
     StatEl: TFlElem;
     { fields: the last value per element, context (0..31) and channel }
@@ -87,6 +105,8 @@ type
   end;
 
 implementation
+
+procedure poa_fl_res(var c: TM8Core; var a: TArCore; var g: TFlCore; var v: Int64); cdecl; external;
 
 function IMin(A, B: Int64): Int64; inline;
 begin if A < B then Result := A else Result := B; end;
@@ -130,6 +150,14 @@ begin
   begin
     MatchBitP[i][j][0] := 32768; MatchBitP[i][j][1] := 32768; MatchSignP[i][j] := 32768;
   end;
+  Fl := Default(TFlCore);
+  Fl.Ema := @Ema[0]; Fl.Ema2 := @Ema2[0];
+  Fl.Hn1 := @Hn1[0]; Fl.Hn2 := @Hn2[0]; Fl.Hn3 := @Hn3[0]; Fl.LastSign := @LastSign[0];
+  Fl.Other := @Other[0];
+  Fl.MantP := @MantP[0][0][0]; Fl.SignP := @SignP[0][0][0];
+  Fl.MBitP := @MatchBitP[0][0][0]; Fl.MSignP := @MatchSignP[0][0];
+  Fl.Hist := @Hist[0]; Fl.HashPos := @HashPos[0];
+  Fl.Shift := 32 - TabBits;
 end;
 
 procedure TFlModel.SetSlots;
@@ -323,7 +351,30 @@ var
   nb, kq, ch, h1, h2, h3, aq, aq2, oth, i, j, b, node, sub, mix, sg, pref, pos, ml, pnb, pb: Integer;
   base: LongWord;
   pv, ex, r0: Int64;
+  ar: TArCore;
 begin
+  if not Stat then
+  begin
+    Fl.Ch := C.Chan and 7; Fl.Assign := C.Assign; Fl.SubKind := C.SubKind;
+    Fl.PredOrder := C.PredOrder; Fl.RiceK := C.RiceK; Fl.EscBits := C.EscBits; Fl.Pos := C.ResIdx;
+    if Pred <> nil then Pred.Hand(Fl.Ps, Fl.R0, Fl.PCh, Fl.PNChan, Fl.PBs) else Fl.Ps := nil;
+    { what one residual can take: at most 50 bits, 10 of them of 16 bits' cost }
+    if Ac^.Encoding and (Ac^.BufPos + 256 > Length(Ac^.Buf)) then
+      SetLength(Ac^.Buf, 2 * Length(Ac^.Buf) + 256);
+    ar.X1 := Ac^.X1; ar.X2 := Ac^.X2; ar.X := Ac^.X;
+    ar.Enc := Ord(Ac^.Encoding);
+    ar.Buf := PByte(Ac^.Buf); ar.Pos := Ac^.BufPos; ar.Len := Length(Ac^.Buf);
+    ar.Bad := 0;
+    poa_fl_res(Core, ar, Fl, V);
+    if ar.Bad <> 0 then raise EPoaFormat.Create('damaged stream (read past its end)');
+    if Fl.Bad <> 0 then
+    begin
+      Fl.Bad := 0;
+      raise EFlac.Create('residual out of range');
+    end;
+    Ac^.X1 := ar.X1; Ac^.X2 := ar.X2; Ac^.X := ar.X; Ac^.BufPos := ar.Pos;
+    Exit;
+  end;
   enc := not C.Encoding;
   StatRes := True;
   { format 4: what is coded is the residual less the prediction }

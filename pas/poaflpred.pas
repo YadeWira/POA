@@ -52,13 +52,17 @@ type
     procedure Update(Err, V: LongInt);
   end;
 
+  { poacore.c's FpState, the same layout }
   TFpState = record
     F1, F2: TFpFilter;
     P1, P2, P3: LongInt;         { the filters' predictions for this residual }
     W3, X3: array[0..2] of LongInt;
+    Pad: LongInt;
     LenR, LenD: Int64;           { running means of the residuals' bit length, and of what is coded (x1024) }
     E: Int64;                    { the prediction }
   end;
+
+  PFpState = ^TFpState;
 
   TFlPred = class
   public
@@ -69,6 +73,8 @@ type
     function Expect(C: TFlCoder): Int64;
     { after: the residual }
     procedure Residual(C: TFlCoder; R: Int64);
+    { for poacore.c's poa_fl_res, which does the two whole }
+    procedure Hand(out S: PFpState; out R: PLongInt; out AChan, ANChan, ABs: LongInt);
   private
     NChan, Assign, Bs, Ch, Kind: Integer;
     St: array[0..11] of TFpState;
@@ -198,6 +204,12 @@ begin
   end;
   Ch := C.Chan and 7;
   Kind := KindOf(Ch);
+end;
+
+procedure TFlPred.Hand(out S: PFpState; out R: PLongInt; out AChan, ANChan, ABs: LongInt);
+begin
+  S := @St[Kind]; R := @R0[0];
+  AChan := Ch; ANChan := NChan; ABs := Bs;
 end;
 
 function TFlPred.Expect(C: TFlCoder): Int64;

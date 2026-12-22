@@ -191,26 +191,33 @@ begin
 end;
 
 function TFlCoder.RawRead(N: Integer): QWord;
-var i: Integer;
+var i, room: Integer;
 begin
   Need(N);
   Result := 0;
-  for i := 1 to N do
+  while N > 0 do
   begin
-    Result := (Result shl 1) or ((Data[Pos shr 3] shr (7 - (Pos and 7))) and 1);
-    Inc(Pos);
+    room := 8 - (Pos and 7);                    { bits left in this byte }
+    i := N;
+    if i > room then i := room;
+    Result := (Result shl i) or ((Data[Pos shr 3] shr (room - i)) and ((1 shl i) - 1));
+    Inc(Pos, i);
+    Dec(N, i);
   end;
 end;
 
 procedure TFlCoder.RawWrite(V: QWord; N: Integer);
-var i: Integer;
+var i, room: Integer;
 begin
   Need(N);
-  for i := N - 1 downto 0 do
+  while N > 0 do
   begin
-    if (V shr i) and 1 <> 0 then
-      Out[Pos shr 3] := Out[Pos shr 3] or (1 shl (7 - (Pos and 7)));
-    Inc(Pos);
+    room := 8 - (Pos and 7);
+    i := N;
+    if i > room then i := room;
+    Out[Pos shr 3] := Out[Pos shr 3] or (Byte((V shr (N - i)) and ((1 shl i) - 1)) shl (room - i));
+    Inc(Pos, i);
+    Dec(N, i);
   end;
 end;
 
@@ -373,7 +380,7 @@ begin
         begin
           q := 0;
           repeat
-            Need(1);
+            if Pos >= Int64(Len) * 8 then raise EFlacOverrun.Create('frame overrun');
             if (Data[Pos shr 3] shr (7 - (Pos and 7))) and 1 <> 0 then Break;
             Inc(q);
             Inc(Pos);
