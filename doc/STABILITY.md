@@ -57,7 +57,9 @@ format, and the old one keeps decoding as it did.
 CELT, with a cover; FLAC, Speex, Theora); `tests/poa2/` holds 15 written
 by 0.2.0 (the same, and Opus SILK and hybrid); `tests/poa3/` holds 3
 written by 0.3.0 (Theora, Speex and FLAC, which format 3 is the first to
-model); `tests/poa4/` holds the FLAC one as 0.5.0 writes it (format 4). `.github/test.sh` extracts
+model); `tests/poa4/` holds the FLAC one as 0.5.0 wrote it (format 4);
+`tests/poa5/` holds 4 written by 0.6.0 (FLAC in Ogg, with covers, native,
+native after an ID3 tag). `.github/test.sh` extracts
 each on the six platforms and compares it with its original. A later
 format adds its own folder and keeps these.
 

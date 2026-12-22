@@ -17,7 +17,7 @@ cp -r "$Z64" "$OUT/w64/7z"; cp -r "$Z32" "$OUT/w32/7z"
 rm -rf "$OUT/w64/7z/Codecs" "$OUT/w32/7z/Codecs"
 for a in w64 w32; do
   mkdir -p "$OUT/$a/s"
-  cp "$HERE"/tests/ogg/{vorbis_click.ogg,vorbis_q3_8000_mono.ogg,vorbis_chained.ogg,vorbis_51.ogg,opus_16k_mono.opus,speex_16k.spx,theora_vorbis.ogv,flac_mono.oga,vorbis_q6_44k_st.ogg} "$OUT/$a/s/"
+  cp "$HERE"/tests/ogg/{vorbis_click.ogg,vorbis_q3_8000_mono.ogg,vorbis_chained.ogg,vorbis_51.ogg,opus_16k_mono.opus,speex_16k.spx,theora_vorbis.ogv,flac_mono.oga,flac_native_id3.flac,vorbis_two_covers.ogg,vorbis_q6_44k_st.ogg} "$OUT/$a/s/"
   mkdir -p "$OUT/$a/r"
   # r/poaN/*.poa (one folder per format: the names repeat), r/<original>
   for d in "$HERE"/tests/poa*/; do

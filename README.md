@@ -93,7 +93,7 @@ poa list packed/*.poa                    # sizes and hashes
 
 ## Against other compressors
 
-POA 0.5.0 against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
+POA 0.5.0 (0.6.0 writes the same bytes) against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
 (f7f2ca7), the other lossless recompressor of Ogg Vorbis and Opus, at its
 default effort (`-8`) and its highest (`-20`), and xz and zstd for
 reference; one file at a time on one thread, each set's whole output
