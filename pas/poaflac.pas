@@ -19,6 +19,8 @@ uses SysUtils;
 
 type
   EFlac = class(Exception);
+  { the frame goes on past the bytes there are }
+  EFlacOverrun = class(EFlac);
 
   { What a field is, for the model. }
   TFlElem = (feSync, feBlocking, feBsCode, feSrCode, feChan, feSsCode,
@@ -80,6 +82,9 @@ type
   False when it is not one. }
 function FlacReadInfo(P: PByte; Len: LongInt; out I: TFlInfo): Boolean;
 
+{ The same from STREAMINFO's 34 bytes. }
+function FlacStreamInfo(q: PByte; out I: TFlInfo): Boolean;
+
 { Whether P[0..Len-1] starts like a FLAC frame (an audio packet). }
 function FlacIsFrame(P: PByte; Len: LongInt): Boolean;
 
@@ -126,8 +131,15 @@ begin
   Result := c;
 end;
 
+function FlacStreamInfo(q: PByte; out I: TFlInfo): Boolean;
+begin
+  I.Rate := (LongInt(q[10]) shl 12) or (LongInt(q[11]) shl 4) or (q[12] shr 4);
+  I.Channels := ((q[12] shr 1) and 7) + 1;
+  I.Bps := (((q[12] and 1) shl 4) or (q[13] shr 4)) + 1;
+  Result := I.Bps >= 4;
+end;
+
 function FlacReadInfo(P: PByte; Len: LongInt; out I: TFlInfo): Boolean;
-var q: PByte;
 begin
   Result := False;
   I.Rate := 0; I.Channels := 0; I.Bps := 0;
@@ -135,11 +147,7 @@ begin
   if (Len < 51) or (P[0] <> $7F) or (CompareByte(P[1], PChar('FLAC')^, 4) <> 0) then Exit;
   if CompareByte(P[9], PChar('fLaC')^, 4) <> 0 then Exit;
   if P[13] and $7F <> 0 then Exit;
-  q := P + 17;
-  I.Rate := (LongInt(q[10]) shl 12) or (LongInt(q[11]) shl 4) or (q[12] shr 4);
-  I.Channels := ((q[12] shr 1) and 7) + 1;
-  I.Bps := (((q[12] and 1) shl 4) or (q[13] shr 4)) + 1;
-  Result := I.Bps >= 4;
+  Result := FlacStreamInfo(P + 17, I);
 end;
 
 function FlacIsFrame(P: PByte; Len: LongInt): Boolean;
@@ -179,7 +187,7 @@ end;
 
 procedure TFlCoder.Need(N: Int64);
 begin
-  if (N < 0) or (Pos + N > Int64(Len) * 8) then raise EFlac.Create('frame overrun');
+  if (N < 0) or (Pos + N > Int64(Len) * 8) then raise EFlacOverrun.Create('frame overrun');
 end;
 
 function TFlCoder.RawRead(N: Integer): QWord;

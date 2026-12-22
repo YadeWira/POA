@@ -29,15 +29,21 @@ begin
 end;
 
 procedure DescribePoa(const d: TBytes; n: TInfoNode);
-var h: TPoaHeader; why, flags: string; c, st: TInfoNode; ok: Boolean;
+var h: TPoaHeader; why, flags: string; c, st: TInfoNode; ok, native: Boolean;
 begin
   n.Str('format', '.poa');
   n.Num('size', Length(d));
   c := n.Obj('container');
   ok := PoaOpen(d, h, why);
   c.Num('format', h.format);
+  native := ok and (h.flags = POA_FLAG_NATIVE);
   flags := '';
   if h.flags and POA_FLAG_STORED <> 0 then flags := 'stored';
+  if (h.flags and POA_FLAG_NATIVE <> 0) and (h.format >= 5) then begin
+    if flags <> '' then flags := flags + ', ';
+    flags := flags + 'native FLAC';
+    h.flags := h.flags and not POA_FLAG_NATIVE;
+  end;
   if h.flags and not POA_FLAG_STORED <> 0 then begin
     if flags <> '' then flags := flags + ', ';
     flags := flags + 'unknown ' + IntToStr(h.flags and not POA_FLAG_STORED);
@@ -56,7 +62,8 @@ begin
   st := n.Obj('stream');
   if h.stored then st.Str('kind', 'none: the original stored as is')
   else begin
-    st.Str('kind', 'coded: the Ogg pages rebuilt from the packets, one arithmetic-coded stream');
+    if native then st.Str('kind', 'coded: a native FLAC file, one arithmetic-coded stream')
+    else st.Str('kind', 'coded: the Ogg pages rebuilt from the packets, one arithmetic-coded stream');
     st.Num('coded_bytes', h.payloadSize);
     if h.origSize > 0 then st.Fixed('ratio_percent', 100 * Length(d) / h.origSize);
   end;

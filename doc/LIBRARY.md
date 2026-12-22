@@ -29,7 +29,7 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 | function | what it does |
 |---|---|
 | `poa_version()` | `"poa 0.5.0"` |
-| `poa_compress(in, size, &out, &out_size, threads)` | an Ogg file -> a `.poa` (the same format as the `poa` command), verified by decoding it back. `POA_E_NOT_TAKEN` when it is not Ogg or would not get smaller: the caller stores it its own way |
+| `poa_compress(in, size, &out, &out_size, threads)` | an Ogg file, or a native FLAC one (since 0.6.0) -> a `.poa` (the same format as the `poa` command), verified by decoding it back. `POA_E_NOT_TAKEN` when it is not Ogg or would not get smaller: the caller stores it its own way |
 | `poa_decompress(in, size, &out, &out_size, max_size, threads)` | a `.poa` -> the original, checked against its size and BLAKE3-128. `max_size` caps the original (0: the library's own cap, 2 GiB) |
 | `poa_filter_encode(read, ctx, write, ctx, threads)` | the filter (below) over a stream given by callbacks |
 | `poa_filter_decode(...)` | its stream back |
@@ -87,7 +87,11 @@ solid block ──► POA filter ──► [ raw bytes | Ogg as .poa | raw bytes
 
 ### How it finds a file
 
-By its first page: `OggS`, version 0, with the flag that begins a logical
+A native FLAC file (since 0.6.0) by `fLaC` and its STREAMINFO block, then
+its metadata blocks and frames, each read to its end with its CRCs, up to
+where the next bytes are not a frame.
+
+An Ogg file by its first page: `OggS`, version 0, with the flag that begins a logical
 stream (BOS). Then it walks whole pages (a 27-byte header, the lacing, the
 data), each with a CRC that matches, until every logical stream it began
 has ended (EOS), or until the next bytes are not such a page. A false

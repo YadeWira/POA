@@ -1,6 +1,6 @@
 /* libpoa's filter (poa.h: poa_filter_encode and poa_filter_decode, through
    poalib.pas): the Ogg files inside a stream of any bytes, recompressed by
-   POA; every other byte passed through as it was, for the archiver's own
+   POA, and the native FLAC files; every other byte passed through as it was, for the archiver's own
    compressor. From PPA's ppafilter.c (itself from PJA's pjafilter.c, its
    version 1), with Ogg files.
 
@@ -18,6 +18,8 @@
    The encoder finds a file by its first page (OggS, version 0, the flag
    that begins a logical stream), then walks whole pages (ogg_extent) until
    every stream it began has ended, or until the next bytes are not a page.
+   A native FLAC file by "fLaC" and its STREAMINFO block, then whole
+   metadata blocks and frames, which the host's reader walks (poaflnat).
    A file that POA does not take, that does not come back byte for byte
    (the job verifies) or that does not get smaller stays raw; so do the
    bytes after it, and anything past MAX_FILE.
@@ -69,6 +71,8 @@ typedef struct {
   void (*pool_submit)(void *pool, job_t *job);
   void (*pool_wait)(void *pool, job_t *job);
   void (*pool_close)(void *pool);
+  /* ogg_extent's of a native FLAC file, the same answers; x: ext_t */
+  ptrdiff_t (*flac_extent)(const uint8_t *p, size_t n, int eof, void *x);
 } host_t;
 
 static host_t H;
@@ -98,8 +102,10 @@ enum { EXT_NOT = 0, EXT_MORE = -1 };
 enum { OGG_HDR = 27, MAX_SERIALS = 64 };
 
 /* p[0..n) at least 6 bytes: 0 when an Ogg file starts there (a page,
-   version 0, that begins a logical stream), -1 if not */
+   version 0, that begins a logical stream), 1 a native FLAC one ("fLaC"
+   and a STREAMINFO block), -1 if none */
 static int signature(const uint8_t *p) {
+  if (p[0] == 'f' && p[1] == 'L' && p[2] == 'a' && p[3] == 'C' && !(p[4] & 0x7F) && !p[5]) return 1;
   return (p[0] == 'O' && p[1] == 'g' && p[2] == 'g' && p[3] == 'S' && p[4] == 0 && (p[5] & 2)) ? 0 : -1;
 }
 
@@ -140,10 +146,10 @@ static uint32_t rd32(const uint8_t *p) {
    file is walked once. A page whose CRC does not match ends the file
    before it (a false signature, inside other data, has almost never a
    right CRC): what follows goes through as bytes and the search goes on. */
-typedef struct { size_t i; int pages, nopen, data; uint32_t open[MAX_SERIALS]; } ext_t;
+typedef struct { size_t i, want; int pages, nopen, data; uint32_t open[MAX_SERIALS]; } ext_t;  /* i to data: poalib.pas's TExt */
 /* field by field: a struct copy or a zeroed array would be a memset or
    memcpy call, and the library has no C runtime */
-static void ext_start(ext_t *x) { x->i = 0; x->pages = 0; x->nopen = 0; x->data = 0; }
+static void ext_start(ext_t *x) { x->i = 0; x->want = 0; x->pages = 0; x->nopen = 0; x->data = 0; }
 static ptrdiff_t ogg_extent(const uint8_t *p, size_t n, int eof, ext_t *x) {
   size_t i = x->i;
   crc_init();
@@ -359,7 +365,8 @@ int poafilter_encode(poa_read_fn read, void *read_ctx, poa_write_fn write, void 
     ext_t x;
     ext_start(&x);
     for (;;) {
-      len = ogg_extent(s.buf + c, s.have - c, s.eof, &x);
+      len = kind == 1 ? H.flac_extent(s.buf + c, s.have - c, s.eof, &x)
+                      : ogg_extent(s.buf + c, s.have - c, s.eof, &x);
       if (len != EXT_MORE || s.eof || s.err || s.have - c > MAX_FILE) break;
       fill(&s, &c);
     }

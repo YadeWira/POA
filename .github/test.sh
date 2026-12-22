@@ -83,7 +83,7 @@ echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
 # reads (doc/STABILITY.md); one with them, as format 2; one with Theora
 # or Speex, 3; one with a FLAC frame through the model, 4
-for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:4 flac_covers.oga:5 vorbis_two_covers.ogg:1; do
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:4 flac_covers.oga:5 flac_native.flac:5 flac_native_id3.flac:5 vorbis_two_covers.ogg:1; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
@@ -114,7 +114,7 @@ case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
 LIBSET1="tests/ogg/vorbis_click.ogg tests/ogg/vorbis_51.ogg tests/ogg/opus_16k_mono.opus tests/ogg/opus_silk_st_fec.opus"
 LIBSET2="tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/opus_64k_st.opus"
 LIBSET3="tests/ogg/vorbis_chained.ogg tests/ogg/theora_vorbis.ogv tests/ogg/opus_hybrid_fec.opus"
-LIBSET4="tests/ogg/vorbis_click.ogg tests/ogg/speex_16k.spx tests/ogg/flac_mono.oga"
+LIBSET4="tests/ogg/vorbis_click.ogg tests/ogg/speex_16k.spx tests/ogg/flac_mono.oga tests/ogg/flac_native.flac"
 wait "$BLIB" || { cat "$OUT/lib.log"; echo "FAIL: libpoa did not build"; exit 1; }
 LIBF=$(tail -1 "$OUT/lib.log")
 # its C objects call no library either (the DLL has no C runtime)

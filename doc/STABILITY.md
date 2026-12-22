@@ -32,7 +32,7 @@ reader's is a newer POA's.
 | 2 | 0.2.0 | 0.2.0 and later | format 1, and SILK-only and hybrid Opus frames through the Opus model (their SILK layer read to its symbols, the CELT layer of a hybrid frame from band 17; a redundant CELT frame as bytes) where format 1 kept them as bytes |
 | 3 | 0.3.0 | 0.3.0 and later | format 2, and Theora frames through the Theora model (`pas/poatheora.pas` reads a frame to its symbols with the codebooks of its stream's setup header; `pas/poathmodel.pas`, 8 inputs, tables of 2^20; the bytes after the symbols as bytes), and Speex packets through the Speex model (`pas/poaspeex.pas` reads a packet to its fields with the mode of its stream's header; `pas/poasxmodel.pas`, 8 inputs, tables of 2^20), and FLAC frames through the FLAC model (`pas/poaflac.pas` reads a frame to its fields and residuals, its CRCs worked out; `pas/poaflmodel.pas`, 8 inputs, tables of 2^20), where format 2 kept them as bytes |
 | 4 | 0.5.0 | 0.5.0 and later | format 3, and a FLAC residual coded less what the residuals before it predict (`pas/poaflpred.pas`: two sign-sign LMS filters of 32 and 16 taps, a 3-tap filter over the first channel's residuals for the second channel of a stereo frame, one state per left, right, side, mid or channel, used while it makes the residuals shorter) |
-| 5 | 0.6.0 | 0.6.0 and later | format 4, and the pictures of FLAC's metadata packets (a PICTURE block, or METADATA_BLOCK_PICTURE in the VORBIS_COMMENT block) taken apart as format 1 does those of Vorbis and Opus comments: a JPEG through PJA, a PNG through PPA (`pas/poacover.pas`) |
+| 5 | 0.6.0 | 0.6.0 and later | format 4, and the pictures of FLAC's metadata packets (a PICTURE block, or METADATA_BLOCK_PICTURE in the VORBIS_COMMENT block) taken apart as format 1 does those of Vorbis and Opus comments: a JPEG through PJA, a PNG through PPA (`pas/poacover.pas`). With header flag bit 1, a native FLAC file: one FLAC stream whose packets are the file's parts in order (`pas/poaflnat.pas`: up to the end of STREAMINFO, each metadata block, each frame, other bytes), and no pages |
 
 From 0.2.1 a file is written in the oldest format that holds it: one
 without SILK or hybrid Opus packets is format 1, byte for byte what 0.1.0
@@ -43,7 +43,8 @@ is format 3;
 any other is written as before (format 1 or 2), byte for byte. From
 0.5.0, a file with a FLAC frame that goes through the FLAC model is
 format 4; any other as before (format 1, 2 or 3), byte for byte. From
-0.6.0, a file with a JPEG or a PNG in FLAC metadata is format 5; any
+0.6.0, a native FLAC file, and an Ogg one with a JPEG or a PNG in FLAC
+metadata, is format 5; any
 other as before (format 1 to 4), byte for byte.
 
 A format's dictionary (`pas/poadict.inc`), its models (contexts, tables,

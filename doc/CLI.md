@@ -46,7 +46,7 @@ All warnings and errors go to stderr.
 | exit status | when |
 |---|---|
 | 0 | every file went through (`t`: every `.poa` verified; `selftest`: every check passed) |
-| 1 | a file failed: it is not an Ogg file (no Ogg page in it) or not a `.poa`, it is damaged, it could not be read or written; `selftest`: a check failed |
+| 1 | a file failed: it is neither an Ogg file (no Ogg page in it) nor a FLAC one, or not a `.poa`, it is damaged, it could not be read or written; `selftest`: a check failed |
 | 2 | usage error: an unknown command or option, a value out of range, an option for another command, `--cpu` with a path not here |
 | 3 | a bug in POA: an exception that is not about the file or the system. The run ends with `This is a bug in POA. Please run: poa report FILE and open an issue at https://github.com/YadeWira/POA/issues` |
 | 130, 143, 129, 141 | ended by SIGINT, SIGTERM, SIGHUP or SIGPIPE, after deleting the temporaries it was writing |
@@ -57,7 +57,8 @@ All warnings and errors go to stderr.
   size against `--max-output`, decoding, then the size and the BLAKE3-128.
   `NAME: OK` for each one that verifies, `poa: NAME: ...` on stderr for
   each that does not (exit 1).
-- **`poa info`**: for an Ogg file, its pages (with how many have a CRC that
+- **`poa info`**: for a native FLAC file, its rate, channels, bits, metadata
+  blocks, pictures and frames (counts and sizes only); for an Ogg file, its pages (with how many have a CRC that
   does not match), the bytes between pages, and each logical stream: serial,
   codec, pages, packets, bytes; then what `a` does with it. For a `.poa`,
   its header (format, flags, original size, BLAKE3-128) and whether it

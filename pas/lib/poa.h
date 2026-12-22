@@ -47,7 +47,7 @@ extern "C" {
 
 enum {
   POA_OK = 0,
-  POA_E_NOT_TAKEN = 1,  /* poa_compress: not an Ogg file, or not made smaller (store it as is) */
+  POA_E_NOT_TAKEN = 1,  /* poa_compress: not an Ogg or FLAC file, or not made smaller (store it as is) */
   POA_E_DATA = 2,       /* the input is damaged or not POA's */
   POA_E_MEMORY = 3,     /* out of memory, or over a size limit */
   POA_E_READ = 4,       /* the filter's read callback failed */
@@ -65,7 +65,7 @@ enum {
 /* "poa 0.5.0" */
 const char *POA_CALL poa_version(void);
 
-/* An Ogg file -> a .poa, verified by decoding it back. threads: accepted
+/* An Ogg file, or a native FLAC one (since 0.6.0) -> a .poa, verified by decoding it back. threads: accepted
    (1 to 64) for the family's interface; a file is coded on one thread. On
    POA_OK, *out holds *out_size bytes, to free with poa_free(). */
 int POA_CALL poa_compress(const void *in, size_t in_size, void **out, size_t *out_size, int threads);

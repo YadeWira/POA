@@ -1,6 +1,6 @@
 { Ported from PJA's pas/pjacli.pas via PMPA (pas/pmpacli.pas).
 
-  The poa command: Ogg files to .poa and back. doc/CLI.md has the
+  The poa command: Ogg and FLAC files to .poa and back. doc/CLI.md has the
   switches and the reasons behind them.
 
     poa a [options] FILE...     compress: song.ogg -> song.ogg.poa
@@ -29,7 +29,7 @@ uses
   { the commands for reporting and checking (doc/CLI.md); each format's
     info provider registers itself, the .poa's first (a stored .poa holds
     Ogg pages) }
-  poastage, poainfo, poainfopoa, poainfoogg, poasysinfo, poareport, poabench, poaselftest;
+  poastage, poainfo, poainfopoa, poainfoflac, poainfoogg, poasysinfo, poareport, poabench, poaselftest;
 
 type
   TCommand = (cmNone, cmCompress, cmExtract, cmList, cmTest, cmInfo, cmReport, cmBench, cmSelftest);
@@ -205,7 +205,7 @@ end;
 
 procedure Usage(code: Integer);
 begin
-  Writeln('poa ', POA_VERSION, ' - lossless recompression of Ogg files (Vorbis, Opus, FLAC, Speex, Theora)');
+  Writeln('poa ', POA_VERSION, ' - lossless recompression of Ogg (Vorbis, Opus, FLAC, Speex, Theora) and FLAC files');
   Writeln;
   Writeln('usage: poa a [options] FILE...      compress: NAME -> NAME.poa');
   Writeln('       poa x [options] FILE...      extract:  NAME.poa -> NAME');

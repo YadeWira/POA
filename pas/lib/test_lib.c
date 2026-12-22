@@ -85,12 +85,12 @@ static void versions(const unsigned char *poa, size_t pn) {
   size_t bn = 0;
   int bad = 0;
   memcpy(p, poa, pn);
-  for (int v = 5; v < 256; v++) {
+  for (int v = 6; v < 256; v++) {
     p[4] = (unsigned char)v;
     bad += poa_decompress(p, pn, &back, &bn, 0, 1) != POA_E_VERSION;
     poa_free(back); back = 0;
   }
-  check(bad == 0, "a .poa of format 5 to 255: POA_E_VERSION", "");
+  check(bad == 0, "a .poa of format 6 to 255: POA_E_VERSION", "");
   p[4] = 0;
   check(poa_decompress(p, pn, &back, &bn, 0, 1) == POA_E_DATA, "a .poa of format 0: POA_E_DATA", "");
   poa_free(back);
@@ -108,13 +108,13 @@ static void versions(const unsigned char *poa, size_t pn) {
   }
   check(bad == 0, "filter records 02 to FE: POA_E_VERSION", "");
   bad = 0;
-  for (int v = 5; v < 256; v++) {
+  for (int v = 6; v < 256; v++) {
     /* a file of 100 bytes whose .poa (30 bytes, a header alone) is of format v */
     unsigned char s1[5 + 3 + 30 + 1] = {'P', 'O', 'A', 'F', 1, 0x01, 100, 30, 'P', 'O', 'A', 0x1A, (unsigned char)v, 0, 100};
     s1[sizeof s1 - 1] = 0xFF;
     bad += filter_result(s1, sizeof s1) != POA_E_VERSION;
   }
-  check(bad == 0, "a filter record whose .poa is of format 5 to 255: POA_E_VERSION", "");
+  check(bad == 0, "a filter record whose .poa is of format 6 to 255: POA_E_VERSION", "");
   printf("what a newer POA wrote: POA_E_VERSION (.poa format, filter version and records)\n");
 }
 
@@ -326,7 +326,7 @@ int main(int argc, char **argv) {
       }
     }
     poa_free(p);
-    if (!twice && taken) {                  /* the first one taken, for the test of a file with no EOS */
+    if (!twice && taken && d[0] == 'O') {                  /* the first Ogg one taken, for the test of a file with no EOS */
       twice = malloc(2 * n + 4);
       memset(twice, 0, 2 * n + 4);
       memcpy(twice, d, n);

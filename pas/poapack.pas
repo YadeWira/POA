@@ -19,7 +19,7 @@ unit poapack;
 
 interface
 
-uses SysUtils, poablake3, poaogg, poaformat, poastage, poalimits;
+uses SysUtils, poablake3, poaogg, poaflnat, poaformat, poastage, poalimits;
 
 type
   { The header of a .poa (poaformat): what list and info show. }
@@ -35,7 +35,7 @@ type
     ukOk,
     { not a .poa, or a header this version does not take (detail in why) }
     ukFormat,
-    { no Ogg page in the input }
+    { neither an Ogg page nor a native FLAC file in the input }
     ukNotOgg,
     { the coded stream is damaged (detail in why) }
     ukCodec,
@@ -85,7 +85,7 @@ function TPackResult.Text: string;
 begin
   case err of
     ukOk: Result := 'ok';
-    ukNotOgg: Result := 'not an Ogg file (no Ogg page found)';
+    ukNotOgg: Result := 'not an Ogg or FLAC file (no Ogg page or FLAC frame found)';
     ukTooLarge: Result := 'the original is larger than --max-output';
     ukSizeMismatch: Result := 'damaged: the size differs from the declared one';
     ukHashMismatch: Result := 'damaged: the BLAKE3-128 differs from the declared one';
@@ -126,7 +126,7 @@ begin
            IntToStr(POA_FORMAT_MIN) + ' to ' + IntToStr(POA_FORMAT) + ')';
     Exit;
   end;
-  if (h.flags and not POA_FLAG_STORED) <> 0 then begin why := 'damaged header (flags)'; Exit; end;
+  if not (h.flags in [0, POA_FLAG_STORED]) and not ((h.flags = POA_FLAG_NATIVE) and (h.format >= 5)) then begin why := 'damaged header (flags)'; Exit; end;
   if not h.stored then begin
     if h.payloadSize = 0 then begin why := 'damaged: no coded stream'; Exit; end;
     if h.origSize div MAX_EXPANSION_RATIO > QWord(h.payloadSize) then begin
@@ -148,13 +148,20 @@ begin
   Result := PackFail(ukOk);
   StageEnter(stParse);
   OggScan(original, sc);
-  if Length(sc.Pages) = 0 then begin
+  if (Length(sc.Pages) = 0) and
+     ((Length(original) = 0) or (FlacNativeStart(@original[0], Length(original)) = 0)) then begin
     StageEnter(stNone);
     Exit(PackFail(ukNotOgg));
   end;
   sc.Clear;
   StageEnter(stEncode);
   poa := PoaEncode(original, Result.stats);
+  { "fLaC" and no frame after it }
+  if (Result.stats.Pages = 0) and not Result.stats.Native then begin
+    StageEnter(stNone);
+    poa := nil;
+    Exit(PackFail(ukNotOgg));
+  end;
   Result.stored := (poa[5] and POA_FLAG_STORED) <> 0;
   if verify then begin
     StageEnter(stVerify);

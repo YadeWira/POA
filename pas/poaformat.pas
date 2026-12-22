@@ -37,7 +37,12 @@
        each against a prediction.
 
   Lacing is never stored: a page's lacing follows from the lengths of the
-  packets it carries and its segment count. }
+  packets it carries and its segment count.
+
+  A native FLAC file (.flac, from format 5; header flag bit 1) is one FLAC
+  stream whose packets are the file's parts in order (poaflnat): its frames
+  and pictures go the way those of FLAC in Ogg do, there are no pages, and
+  part 3 is left out. }
 unit poaformat;
 
 {$I poa.inc}
@@ -46,25 +51,29 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
     SILK and hybrid Opus frames as bytes, format 2 models them, format 3
     models Theora and Speex packets and FLAC frames, format 4 codes a FLAC
     residual less what the residuals before it predict (poaflpred), format
-    5 takes the pictures out of FLAC metadata (poacover) }
+    5 takes the pictures out of FLAC metadata (poacover) and holds native
+    FLAC files (poaflnat) }
   POA_FORMAT = 5;
   POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
   { header flags: bit 0, the original stored as it is }
   POA_FLAG_STORED = 1;
+  { bit 1 (format 5), the original is a native FLAC file, not an Ogg one }
+  POA_FLAG_NATIVE = 2;
 
 type
   EPoaFormat = poaside.EPoaFormat;
 
   TPoaStats = record
+    Native: Boolean;              { a native FLAC file: no pages }
     Streams, Pages, Gaps: SizeInt;
     VorbisEvents, VorbisRaw, OtherPackets: SizeInt;
     OpusFrames, OpusRawFrames: SizeInt;   { CELT frames through the model, and kept as bytes }
@@ -124,6 +133,7 @@ implementation
 const
   MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
   FLAG_STORED = POA_FLAG_STORED;
+  FLAG_NATIVE = POA_FLAG_NATIVE;
 
 type
   TPacket = TBytes;
@@ -182,6 +192,7 @@ type
       format 1's, byte for byte, and is written as format 1 (a release
       that reads only 1 opens it) }
     NeedFormat: Integer;
+    Native: Boolean;              { a native FLAC file }
     { the zpaq-std plugin's stream (poa1): no setup dictionary, no covers,
       what its ZPAQL decoder reads; RawAudio (tests only) codes every
       Vorbis packet as bytes }
@@ -972,7 +983,8 @@ begin
   else if (Streams[k].Codec = ocSpeex) and (idx = 0) and (Length(pk) > 0) then
     States[k].SxReady := SpeexReadHeader(@pk[0], Length(pk), States[k].Sx)
   else if (Streams[k].Codec = ocFlac) and (idx = 0) and (Length(pk) > 0) then
-    States[k].FlReady := FlacReadInfo(@pk[0], Length(pk), States[k].Fl);
+    if Native then States[k].FlReady := FlacNativeInfo(@pk[0], Length(pk), States[k].Fl)
+    else States[k].FlReady := FlacReadInfo(@pk[0], Length(pk), States[k].Fl);
 end;
 
 procedure TCoder.CodeStreams;
@@ -1366,6 +1378,29 @@ begin
             (c[2] = MAGIC[2]) and (c[3] = MAGIC[3]);
 end;
 
+{ A native FLAC file as one stream of packets; False when a is not one. }
+function SplitNative(const a: TBytes; out st: TStreamArray): Boolean;
+var
+  cuts: TFlnCuts;
+  metaEnd, frames, i, p: SizeInt;
+begin
+  st := nil;
+  cuts := FlacNativeSplit(a, metaEnd, frames);
+  Result := Length(cuts) > 0;
+  if not Result then Exit;
+  SetLength(st, 1);
+  st[0] := Default(TStreamInfo);
+  st[0].Codec := ocFlac;
+  st[0].NPk := Length(cuts);
+  SetLength(st[0].Pk, Length(cuts));
+  p := 0;
+  for i := 0 to High(cuts) do
+  begin
+    st[0].Pk[i] := Copy(a, p, cuts[i] - p);
+    p := cuts[i];
+  end;
+end;
+
 function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;
 var
   cd: TCoder;
@@ -1376,18 +1411,24 @@ var
   h: THash16;
   fmt: Byte;
 begin
-  OggScan(a, sc);
   cd := TCoder.Create(Length(a));
   try
-    cd.Streams := Split(a, sc, ps);
-    if not cd.HasFlacCover then cd.Format := 4;
+    cd.Native := SplitNative(a, cd.Streams);
+    if cd.Native then cd.NeedFormat := 5
+    else
+    begin
+      OggScan(a, sc);
+      cd.Streams := Split(a, sc, ps);
+      if not cd.HasFlacCover then cd.Format := 4;
+    end;
     cd.Ac.InitEncode;
     cd.CodeStreams;
     dummy := nil;
     dl := 0;
-    CodePages(cd, a, sc, ps, dummy, dl);
+    if not cd.Native then CodePages(cd, a, sc, ps, dummy, dl);
     body := cd.Ac.Finish;
     st := cd.Stats;
+    st.Native := cd.Native;
     fmt := cd.NeedFormat;
     st.Streams := Length(cd.Streams);
   finally
@@ -1399,6 +1440,7 @@ begin
   Move(MAGIC[0], Result[0], 4);
   Result[4] := fmt;
   Result[5] := 0;
+  if st.Native then Result[5] := FLAG_NATIVE;
   if Length(body) >= Length(a) then
   begin
     body := a;
@@ -1418,12 +1460,14 @@ var
   sc: TOggScan;
   ps: TIntArray;
   size, pre: QWord;
-  outLen: SizeInt;
+  outLen, i, n: SizeInt;
+  k: Integer;
 begin
   if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
   if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) then
     raise EPoaFormat.CreateFmt('.poa format %d is not known to this version', [c[4]]);
-  if (c[5] and not FLAG_STORED) <> 0 then raise EPoaFormat.Create('damaged header (flags)');
+  if not (c[5] in [0, FLAG_STORED]) and not ((c[5] = FLAG_NATIVE) and (c[4] >= 5)) then
+    raise EPoaFormat.Create('damaged header (flags)');
   size := Rd64(c, 6);
   if size > QWord(High(SizeInt)) then raise EPoaFormat.Create('damaged header (size)');
   Result := nil;
@@ -1447,8 +1491,23 @@ begin
     cd.Budget := cap;
     cd.Side.MaxBytes := cap;
     cd.Ac.InitDecode(c, POA_HEADER);
+    cd.Native := c[5] = FLAG_NATIVE;
     cd.CodeStreams;
-    CodePages(cd, nil, sc, ps, Result, outLen);
+    if cd.Native then
+    begin
+      { the packets, one after the other }
+      for k := 0 to High(cd.Streams) do
+        for i := 0 to cd.Streams[k].NPk - 1 do
+        begin
+          n := Length(cd.Streams[k].Pk[i]);
+          if n > Length(Result) - outLen then raise EPoaFormat.Create('damaged: longer than its declared size');
+          if n > 0 then Move(cd.Streams[k].Pk[i][0], Result[outLen], n);
+          Inc(outLen, n);
+          cd.Streams[k].Pk[i] := nil;
+        end;
+    end
+    else
+      CodePages(cd, nil, sc, ps, Result, outLen);
   finally
     cd.Free;
   end;

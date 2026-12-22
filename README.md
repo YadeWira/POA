@@ -1,6 +1,6 @@
 # POA
 
-**packOGG Algorithm**: lossless recompression of **Ogg** files (Vorbis,
+**packOGG Algorithm**: lossless recompression of **Ogg** and **FLAC** files (Vorbis,
 Opus, FLAC, Speex, Theora), in FreePascal, with C from the vendored PJA
 and PPA; no libraries. A new member of the pack-algorithm family: a codec
 and format of its own, smaller and verified before anything is written.
@@ -67,14 +67,14 @@ comes back byte for byte, and nothing is written unless it verified.
   pitch, gains, codebook indices, in every layer) with the mode of its
   stream's header, through a context model: 5 Speex files (6.3 MB) to
   77.62%, where 0.2.1 gave 89.45%.
-- **FLAC** in Ogg (since 0.3.0): each frame read to its fields and
+- **FLAC** in Ogg (since 0.3.0) and native `.flac` files (since 0.6.0): each frame read to its fields and
   residuals (its CRCs worked out, not stored); since 0.5.0 a residual is
   coded less what adaptive filters predict from those before it: 18 Ogg
   FLAC files of libFLAC and ffmpeg (126 MB) to 82.68%, where 0.4.0 gave
   89.55%.
 
 A file POA does not make smaller is stored as it is (30 bytes larger); a
-file with no Ogg page is refused. `poa info` says what POA does with a
+file that is neither Ogg nor FLAC is refused. `poa info` says what POA does with a
 file ([details][wHandles]).
 
 ## Install

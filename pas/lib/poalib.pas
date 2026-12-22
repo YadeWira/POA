@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poathread, poacpu, poaformat, poasysinfo, pjamodel, poaogg, poavpk;
+  Classes, SysUtils, poathread, poacpu, poaformat, poaflnat, poasysinfo, pjamodel, poaogg, poavpk;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -59,6 +59,7 @@ type
     poolSubmit: procedure(pool: Pointer; job: PJob); cdecl;
     poolWait: procedure(pool: Pointer; job: PJob); cdecl;
     poolClose: procedure(pool: Pointer); cdecl;
+    flacExtent: function(p: PByte; n: SizeUInt; eof: LongInt; x: Pointer): PtrInt; cdecl;
   end;
   {$packrecords default}
   TReadFn = function(ctx, buf: Pointer; size: SizeUInt): PtrInt; cdecl;
@@ -164,6 +165,22 @@ begin
   else Result := threads;
 end;
 
+const
+  MAX_EXTENT = 256 shl 20;      { poafilter.c's MAX_FILE }
+
+{ Where the native FLAC file at p ends (poafilter.c's flac_extent): the
+  walk is poaflnat's, and x, a TFlnWalk, keeps where it got to. An error
+  is a file not found, never an exception into C. }
+function FlacExtent(p: PByte; n: SizeUInt; eof: LongInt; x: Pointer): PtrInt; cdecl;
+begin
+  try
+    if n > MAX_EXTENT then n := MAX_EXTENT;
+    Result := FlacNativeWalk(p, SizeInt(n), eof <> 0, PFlnWalk(x)^);
+  except
+    Result := 0;
+  end;
+end;
+
 { POA's .poa of a, verified: decoded back and compared. False when POA
   does not take it (not Ogg) or does not make it smaller. }
 function EncodeVerified(const a: TBytes; out c: TBytes): Boolean;
@@ -171,7 +188,7 @@ var st: TPoaStats; back: TBytes;
 begin
   Result := False;
   c := PoaEncode(a, st);
-  if (st.Pages = 0) or (Length(c) >= Length(a)) or (c[5] and POA_FLAG_STORED <> 0) then Exit;
+  if ((st.Pages = 0) and not st.Native) or (Length(c) >= Length(a)) or (c[5] and POA_FLAG_STORED <> 0) then Exit;
   back := PoaDecode(c);
   Result := (Length(back) = Length(a)) and ((Length(a) = 0) or CompareMem(@back[0], @a[0], Length(a)));
 end;
@@ -584,6 +601,7 @@ begin
   host.poolSubmit := @SubmitJob;
   host.poolWait := @WaitJob;
   host.poolClose := @ClosePool;
+  host.flacExtent := @FlacExtent;
   poafilter_host(host);
   host7z.bstr := @MakeBstr;
   host7z.alloc := @HostAlloc;
