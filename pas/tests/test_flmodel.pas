@@ -6,7 +6,7 @@ program test_flmodel;
 
 {$I ../poa.inc}
 
-uses SysUtils, Classes, Math, TypInfo, poaogg, poacm, poaflac, poaflmodel;
+uses SysUtils, Classes, Math, TypInfo, poaogg, poacm, poaflac, poaflpred, poaflmodel;
 
 function LoadFile(const fn: string): TBytes;
 var
@@ -35,7 +35,9 @@ var
   inB, outB, totIn, totOut: Int64;
   totBad: Integer;
   t0: QWord;
-  tabBits: Integer;
+  tabBits, pass: Integer;
+  isNew: Boolean;
+  pr: TFlPred;
   el: TFlElem;
   totCost: array[TFlElem] of Double;
   costRes, costRaw: Double;
@@ -43,7 +45,7 @@ begin
   costRes := 0; costRaw := 0;
   FillChar(totCost, SizeOf(totCost), 0);
   tabBits := 20;
-  if GetEnvironmentVariable('FLBITS') <> '' then tabBits := StrToInt(GetEnvironmentVariable('SXBITS'));
+  if GetEnvironmentVariable('FLBITS') <> '' then tabBits := StrToInt(GetEnvironmentVariable('FLBITS'));
   totIn := 0; totOut := 0; totBad := 0;
   for k := 1 to ParamCount do
   begin
@@ -55,9 +57,14 @@ begin
       if st[s].Codec <> ocFlac then Continue;
       pks := OggStreamPackets(a, sc, st[s].Serial);
       if (Length(pks) < 1) or not FlacReadInfo(@pks[0][0], Length(pks[0]), setup) then Continue;
+      { format 5's model, then the one format 4 is read with }
+      for pass := 0 to 1 do
+      begin
+      isNew := pass = 0;
       c := TFlCoder.Create(setup);
+      pr := TFlPred.Create;
       t0 := GetTickCount64;
-      m := TFlModel.Create(tabBits);
+      m := TFlModel.Create(tabBits, isNew); m.Pred := pr;
       m.Stat := True;
       ar.InitEncode;
       m.Ac := @ar;
@@ -75,11 +82,13 @@ begin
       costRes := costRes + m.CostRes; costRaw := costRaw + m.CostRaw;
       WriteLn(Format('  match: %d predicted, %d right', [m.MatchFlags, m.MatchHits]));
       m.Free;
+      FreeAndNil(pr);
       outB := Length(coded);
       bad := 0;
       if GetEnvironmentVariable('NODEC') = '' then
       begin
-        m := TFlModel.Create(tabBits);
+        pr := TFlPred.Create;
+        m := TFlModel.Create(tabBits, isNew); m.Pred := pr;
         ar.InitDecode(coded, 0);
         m.Ac := @ar;
         c.Hook := m;
@@ -97,11 +106,13 @@ begin
           end;
         end;
         m.Free;
+        FreeAndNil(pr);
       end;
-      WriteLn(Format('%-40s %9d -> %9d  %6.2f%%  bad %d  %.1fs',
+      WriteLn(Format('format %d ', [5 - pass]) + Format('%-40s %9d -> %9d  %6.2f%%  bad %d  %.1fs',
         [ExtractFileName(ParamStr(k)), inB, outB, 100.0 * outB / Max(inB, 1), bad, (GetTickCount64 - t0) / 1000]));
       Inc(totIn, inB); Inc(totOut, outB); Inc(totBad, bad);
       c.Free;
+      end;
     end;
   end;
   for el := Low(TFlElem) to High(TFlElem) do

@@ -37,6 +37,8 @@ const
   FP_WLIM = 1 shl 24;            { and every weight to this }
   FP_PLIM = 1 shl 20;            { and every filter's prediction to this }
   FP_MAXBLOCK = 65536;
+  FL5_LONG = 256;                { format 5's long filter }
+  FL5_BUF = 4096;
 
 type
   { a sign-sign LMS filter over 16-bit inputs; poacore.c's FpFilter (the
@@ -64,6 +66,17 @@ type
 
   PFpState = ^TFpState;
 
+  { format 5: a filter over the last 256 of what the cascade leaves, one
+    for each signal too; poacore.c's FlLong, the same layout, all of its
+    work there }
+  TFlLong = record
+    LR, LD, MR, MD: Int64;
+    At, Avg, P, Ready: LongInt;
+    W: array[0..FL5_LONG - 1] of SmallInt;
+    X, S: array[0..FL5_BUF + FL5_LONG - 1] of SmallInt;
+  end;
+  PFlLong = ^TFlLong;
+
   TFlPred = class
   public
     constructor Create;
@@ -75,7 +88,10 @@ type
     procedure Residual(C: TFlCoder; R: Int64);
     { for poacore.c's poa_fl_res, which does the two whole }
     procedure Hand(out S: PFpState; out R: PLongInt; out AChan, ANChan, ABs: LongInt);
+    { for poa_fl5_res: this signal's long filter }
+    function LongFilter: PFlLong;
   private
+    Lf: array[0..11] of array of TFlLong;   { made when first asked for }
     NChan, Assign, Bs, Ch, Kind: Integer;
     St: array[0..11] of TFpState;
     R0: array of LongInt;        { channel 0's residuals in this frame, 0 where it has none }
@@ -210,6 +226,16 @@ procedure TFlPred.Hand(out S: PFpState; out R: PLongInt; out AChan, ANChan, ABs:
 begin
   S := @St[Kind]; R := @R0[0];
   AChan := Ch; ANChan := NChan; ABs := Bs;
+end;
+
+function TFlPred.LongFilter: PFlLong;
+begin
+  if Lf[Kind] = nil then
+  begin
+    SetLength(Lf[Kind], 1);
+    FillChar(Lf[Kind][0], SizeOf(TFlLong), 0);
+  end;
+  Result := @Lf[Kind][0];
 end;
 
 function TFlPred.Expect(C: TFlCoder): Int64;

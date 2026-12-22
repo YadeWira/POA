@@ -13,7 +13,10 @@
   residuals before it, a running average of their magnitudes, the
   predictor, the other channel's residual at the same sample), then the
   two bits below the top one with a small adaptive model, the rest at even
-  odds, and its sign. }
+  odds, and its sign.
+
+  Format 5 (New): the residuals through poacore.c's poa_fl5_res instead,
+  a model with fewer decisions, described there. }
 unit poaflmodel;
 
 {$I poa.inc}
@@ -31,6 +34,9 @@ const
   FM_HIST_BITS = 22;            { the residuals kept for the match model }
   FM_HASH_BITS = 20;
   FM_MATCH_MIN = 6;             { residuals a match starts from }
+  FM5_IN = 5;                   { format 5: contexts of a residual's decisions }
+  FM5_TAB = 1 shl 18;
+  FM5_FIELD_BITS = 16;          { and the fields' tables: a few of them a frame }
 
 type
   { poacore.c's FlCore, the same layout }
@@ -50,6 +56,15 @@ type
     Bad: LongInt;
   end;
 
+  { poacore.c's Fl5Core, the same layout }
+  TFl5Core = record
+    Rate: PLongInt;
+    Stretch, Squash: PSmallInt;
+    T: array[0..FM5_IN - 1] of PLongWord;
+    W: PLongInt;
+    Mant: PWord;
+  end;
+
   TFlModel = class(TFlHook)
   public
     Ac: ^TArith;
@@ -60,7 +75,7 @@ type
     { format 4: the residuals less what this says they should be (the
       stream's own, set before each frame); nil (format 3): as they are }
     Pred: TFlPred;
-    constructor Create(TabBits: Integer);
+    constructor Create(TabBits: Integer; ANew: Boolean = False);
     procedure Sym(C: TFlCoder; El: TFlElem; Ctx, Bits: Integer; var V: Int64); override;
     procedure Res(C: TFlCoder; var V: Int64); override;
   private
@@ -73,6 +88,11 @@ type
     Sel2: Integer;
     Core: TM8Core;
     Fl: TFlCore;
+    New: Boolean;
+    F5: TFl5Core;
+    T5: array of LongWord;       { FM5_IN tables of FM5_TAB }
+    W5: array of LongInt;        { [128][FM5_IN + 1] }
+    M5: array of Word;           { [64][16] }
     StatRes: Boolean;
     StatEl: TFlElem;
     { fields: the last value per element, context (0..31) and channel }
@@ -106,6 +126,7 @@ type
 
 implementation
 
+procedure poa_fl5_res(var f: TFl5Core; var a: TArCore; var g: TFlCore; var l: TFlLong; var v: Int64); cdecl; external;
 procedure poa_fl_res(var c: TM8Core; var a: TArCore; var g: TFlCore; var v: Int64); cdecl; external;
 
 function IMin(A, B: Int64): Int64; inline;
@@ -117,10 +138,12 @@ begin
   while X <> 0 do begin Inc(Result); X := X shr 1; end;
 end;
 
-constructor TFlModel.Create(TabBits: Integer);
+constructor TFlModel.Create(TabBits: Integer; ANew: Boolean);
 var i, j, k: Integer;
 begin
   inherited Create;
+  New := ANew;
+  if New and (TabBits > FM5_FIELD_BITS) then TabBits := FM5_FIELD_BITS;
   for i := 0 to FM_INPUTS - 1 do T[i].Init(TabBits);
   TabMask := (SizeInt(1) shl TabBits) - 1;
   Mx.Init(FM_INPUTS + 1, 4096);
@@ -158,6 +181,19 @@ begin
   Fl.MBitP := @MatchBitP[0][0][0]; Fl.MSignP := @MatchSignP[0][0];
   Fl.Hist := @Hist[0]; Fl.HashPos := @HashPos[0];
   Fl.Shift := 32 - TabBits;
+  if New then
+  begin
+    SetLength(T5, FM5_IN * FM5_TAB);
+    for i := 0 to High(T5) do T5[i] := 32768;
+    SetLength(W5, 128 * (FM5_IN + 1));
+    for i := 0 to High(W5) do
+      if i mod (FM5_IN + 1) < FM5_IN then W5[i] := 13107;
+    SetLength(M5, 64 * 16);
+    for i := 0 to High(M5) do M5[i] := 32768;
+    F5.Rate := @RateTab[0]; F5.Stretch := @StretchTab[0]; F5.Squash := @SquashTab[-2047];
+    for i := 0 to FM5_IN - 1 do F5.T[i] := @T5[i * FM5_TAB];
+    F5.W := @W5[0]; F5.Mant := @M5[0];
+  end;
 end;
 
 procedure TFlModel.SetSlots;
@@ -353,19 +389,21 @@ var
   pv, ex, r0: Int64;
   ar: TArCore;
 begin
-  if not Stat then
+  if New or not Stat then
   begin
+    if New and (Pred = nil) then raise EFlac.Create('no predictor');
     Fl.Ch := C.Chan and 7; Fl.Assign := C.Assign; Fl.SubKind := C.SubKind;
     Fl.PredOrder := C.PredOrder; Fl.RiceK := C.RiceK; Fl.EscBits := C.EscBits; Fl.Pos := C.ResIdx;
     if Pred <> nil then Pred.Hand(Fl.Ps, Fl.R0, Fl.PCh, Fl.PNChan, Fl.PBs) else Fl.Ps := nil;
-    { what one residual can take: at most 50 bits, 10 of them of 16 bits' cost }
+    { what one residual can take: at most 100 decisions, 16 bits the dearest }
     if Ac^.Encoding and (Ac^.BufPos + 256 > Length(Ac^.Buf)) then
       SetLength(Ac^.Buf, 2 * Length(Ac^.Buf) + 256);
     ar.X1 := Ac^.X1; ar.X2 := Ac^.X2; ar.X := Ac^.X;
     ar.Enc := Ord(Ac^.Encoding);
     ar.Buf := PByte(Ac^.Buf); ar.Pos := Ac^.BufPos; ar.Len := Length(Ac^.Buf);
     ar.Bad := 0;
-    poa_fl_res(Core, ar, Fl, V);
+    if New then poa_fl5_res(F5, ar, Fl, Pred.LongFilter^, V)
+    else poa_fl_res(Core, ar, Fl, V);
     if ar.Bad <> 0 then raise EPoaFormat.Create('damaged stream (read past its end)');
     if Fl.Bad <> 0 then
     begin

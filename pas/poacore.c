@@ -858,3 +858,238 @@ void poa_fl_res(M8Core *c, ArCore *a, FlCore *g, int64_t *pv0)
     g->hashpos[h] = g->hpos;
   }
 }
+
+/* ---- format 5's FLAC residual ----
+
+   Fewer decisions than poa_fl_res, so less time. What the cascade
+   expects plus, while it helps, a filter over the 256 residuals before;
+   then the bit length of what is left coded up or down from the one the
+   running mean says, each step a decision of five contexts read straight
+   from small tables and mixed once; the four bits under the top one; the
+   rest at even odds; the sign. The match model follows its match past a
+   residual that differs. No Pascal twin: this is the definition. FlLong
+   is TFlLong and Fl5Core TFl5Core (poaflmodel.pas), the same layouts. */
+#define FL5_IN 5
+#define FL5_LONG 256
+#define FL5_BUF 4096
+
+typedef struct {
+  int64_t lr, ld;             /* running means of the bit length (flog), without the filter and with it */
+  int64_t mr, md;             /* and of the magnitude */
+  int32_t at, avg, p, ready;
+  int16_t w[FL5_LONG];        /* the weights; x[at] the newest input, s its step */
+  int16_t x[FL5_BUF + FL5_LONG], s[FL5_BUF + FL5_LONG];
+} FlLong;
+
+typedef struct {
+  const int32_t *rate;
+  const int16_t *stretch, *squash;
+  uint32_t *t[FL5_IN];        /* [1 << 18] each: a probability and its count */
+  int32_t *w;                 /* [128][FL5_IN + 1] */
+  uint16_t *mant;             /* [64][16] */
+} Fl5Core;
+
+/* a magnitude on a scale of a quarter of a bit, 0 to 163 up to FL_LIM */
+static inline int32_t flog(int64_t v)
+{
+  int32_t n = bitlen((uint64_t)v);
+  if (n < 3) return (int32_t)v;
+  return n * 4 + (int32_t)((v >> (n - 3)) & 3);
+}
+
+static inline int64_t abs64(int64_t v) { return v < 0 ? -v : v; }
+static inline int32_t clamp3(int32_t v, int32_t l) { return v > l ? l : v < -l ? -l : v; }
+
+static int32_t fl5_dot(const int16_t *restrict w, const int16_t *restrict x)
+{
+  int32_t i, d = 0;
+  for (i = 0; i < FL5_LONG; i++) d += (int32_t)w[i] * x[i];
+  return d;
+}
+
+static void fl5_step(int16_t *restrict w, const int16_t *restrict s, int32_t up)
+{
+  int32_t i;
+  if (up) for (i = 0; i < FL5_LONG; i++) w[i] = (int16_t)(w[i] + s[i]);
+  else for (i = 0; i < FL5_LONG; i++) w[i] = (int16_t)(w[i] - s[i]);
+}
+
+static int64_t fl5_expect(FlLong *l)
+{
+  if (!l->ready) { l->ready = 1; l->at = FL5_BUF; }
+  CHK(l->at >= 0 && l->at <= FL5_BUF);
+  l->p = (int32_t)(((int64_t)fl5_dot(l->w, l->x + l->at) + 8192) >> 14);
+  return l->ld >= l->lr || l->md > l->mr ? 0 : l->p;
+}
+
+/* r: the residual less what the cascade expects */
+static void fl5_update(FlLong *l, int64_t r)
+{
+  int32_t v = clampi(r, 32767), av = v < 0 ? -v : v, k;
+  int64_t d, m;
+  if (r > FL_LIM) r = FL_LIM;
+  if (r < -FL_LIM) r = -FL_LIM;
+  d = r - l->p;
+  m = abs64(r);
+  l->mr += (m * 256 - l->mr) / 512;
+  l->lr += ((int64_t)flog(m) * 1024 - l->lr) / 512;
+  m = abs64(d);
+  l->md += (m * 256 - l->md) / 512;
+  l->ld += ((int64_t)flog(m) * 1024 - l->ld) / 512;
+  if (d) fl5_step(l->w, l->s + l->at, d > 0);
+  if (--l->at < 0) {
+    for (k = FL5_LONG - 2; k >= 0; k--) {
+      l->x[FL5_BUF - FL5_LONG + 1 + k] = l->x[k];
+      l->s[FL5_BUF - FL5_LONG + 1 + k] = l->s[k];
+    }
+    l->at = FL5_BUF - FL5_LONG;
+  }
+  l->x[l->at] = (int16_t)v;
+  k = av > l->avg * 3 ? 4 : av > l->avg ? 2 : av ? 1 : 0;
+  l->s[l->at] = (int16_t)(v < 0 ? -k : k);
+  l->avg += (av - l->avg) / 16;
+}
+
+static inline int32_t fl5_bit(const Fl5Core *f, ArCore *a, int32_t bit, const uint32_t *s, int32_t sub, int32_t sel)
+{
+  int32_t i, st[FL5_IN], p, e, n;
+  uint32_t *sp[FL5_IN], v;
+  int32_t *w = f->w + (sel * 16 + sub) * (FL5_IN + 1);
+  int64_t d;
+  CHK(sel >= 0 && sel < 8 && sub >= 0 && sub < 16);
+  d = (int64_t)256 * w[FL5_IN];
+  for (i = 0; i < FL5_IN; i++) {
+    CHK(s[i] + (uint32_t)sub < 1u << 18);
+    sp[i] = f->t[i] + s[i] + sub;
+    st[i] = f->stretch[(*sp[i] & 0xFFFF) >> 4];
+    d += (int64_t)st[i] * w[i];
+  }
+  d >>= 16;
+  if (d > 2047) d = 2047;
+  if (d < -2047) d = -2047;
+  p = f->squash[d + 2047];
+  if (p < 1) p = 1;
+  if (p > 4095) p = 4095;
+  bit = ar_code(a, bit, p * 16);
+  e = ((bit << 12) - p) * 6;
+  for (i = 0; i < FL5_IN; i++) {
+    w[i] += (st[i] * e) >> 14;
+    v = *sp[i];
+    p = (int32_t)(v & 0xFFFF);
+    n = (int32_t)(v >> 16);
+    if (bit) {
+      p += (int32_t)(((uint32_t)(65535 - p) * (uint32_t)f->rate[n]) >> 16);
+      if (p > 65503) p = 65503;
+    } else {
+      p -= (int32_t)(((uint32_t)p * (uint32_t)f->rate[n]) >> 16);
+      if (p < 32) p = 32;
+    }
+    if (n < 127) n++;
+    *sp[i] = (uint32_t)p | ((uint32_t)n << 16);
+  }
+  w[FL5_IN] += (256 * e) >> 14;
+  return bit;
+}
+
+void poa_fl5_res(Fl5Core *f, ArCore *a, FlCore *g, FlLong *l, int64_t *pv0)
+{
+  int32_t enc = a->enc, ch = g->ch, pos = g->pos, i, b, c, on, mp, ml = 0, pnb = 0, nb = 0;
+  int32_t kq, h1, h2, h3v, e, q1, q2, oth, sel, sg, pref, rel;
+  int64_t v = *pv0, r0 = v, ex0 = fp_expect(g->ps, g), ex = ex0 + fl5_expect(l), pv = 0, mm;
+  uint64_t m = 0, pm = 0;
+  uint32_t s[FL5_IN], h;
+  uint16_t *q;
+  if (enc) {
+    __builtin_prefetch(&g->hashpos[fl_hash(g, (int32_t)v, g->hpos)]);
+    v -= ex;
+    m = (uint64_t)abs64(v);
+    nb = bitlen(m);
+  }
+  kq = g->ricek >= 0 ? g->ricek : 32 + min32(g->escbits, 15);
+  h1 = g->hn1[ch]; h2 = g->hn2[ch]; h3v = g->hn3[ch];
+  q1 = flog(g->ema[ch] * 4);  /* ema is x16, ema2 x64 */
+  q2 = flog(g->ema2[ch]);
+  e = min32(bitlen((uint64_t)g->ema2[ch] >> 6), 40);
+  oth = ch > 0 && pos < 65536 ? g->other[pos] : 63;
+  mp = g->matchlen > 0;
+  if (mp) {
+    pv = (int64_t)g->hist[g->matchptr & FL_HMASK] - ex;
+    pm = (uint64_t)abs64(pv);
+    pnb = bitlen(pm);
+    ml = min32(bitlen((uint64_t)g->matchlen), 15);
+  }
+  s[0] = ((uint32_t)(q2 & 255) * 32 + (uint32_t)(clamp3(q1 - q2, 15) + 15)) * 16;
+  s[1] = ((uint32_t)((clamp3(h1 - e, 5) + 5) * 121 + (clamp3(h2 - e, 5) + 5) * 11 + clamp3(h3v - e, 5) + 5) * 4 +
+          (uint32_t)(q2 & 3)) * 16;
+  s[2] = ((uint32_t)kq * 64 + (uint32_t)e) * 16;
+  s[3] = ((uint32_t)(oth & 63) * 64 + (uint32_t)e) * 16;
+  s[4] = (mp ? 1 + (uint32_t)ml * 32 + (uint32_t)(clamp3(pnb - e, 15) + 15) : 0) * 16;
+  sel = (ch != 0) * 2 + (ml >= 3) + (pos - g->predorder >= 63) * 4;
+  /* the bit length: above e or not, then one step at a time */
+  c = e;
+  if (fl5_bit(f, a, nb > e, s, 0, sel)) {
+    for (c++, i = 1; c < 43 && fl5_bit(f, a, nb > c, s, min32(i, 7), sel); i++) c++;
+  } else {
+    for (i = 8; c > 0 && fl5_bit(f, a, nb < c, s, min32(i, 15), sel); i++) c--;
+  }
+  nb = c;
+  if (!enc) {
+    if (nb > 42) { g->bad = 1; return; }
+    if (nb > 0) m = 1;
+  }
+  /* the bits under the top one: against the match's while they agree */
+  on = mp && nb == pnb;
+  rel = (clamp3(nb - e, 7) + 8) * 4 + (q2 & 3);
+  pref = 1;
+  for (i = nb - 2; i >= 0; i--) {
+    b = enc ? (int32_t)(m >> i) & 1 : 0;
+    if (on) {
+      int32_t pb = (int32_t)(pm >> i) & 1;
+      b = fl_direct(a, b, g->mbitp + ml * 4 + (i >= nb - 3) * 2 + pb);
+      on = b == pb;
+    } else if (i >= nb - 4)
+      b = fl_direct(a, b, f->mant + rel * 16 + pref);
+    else
+      b = ar_code(a, b, 32768);
+    if (i >= nb - 4) pref = pref * 2 + b;
+    if (!enc) m = m * 2 + (uint64_t)b;
+  }
+  /* the sign */
+  if (m) {
+    sg = enc ? v < 0 : 0;
+    if (mp && m == pm) sg = fl_direct(a, sg, g->msignp + ml * 2 + (pv < 0));
+    else {
+      q = g->signp + g->lastsign[ch] * 32 + min32(nb, 15) * 2;
+      sg = ar_code(a, sg, *q < 64 ? 64 : *q > 65472 ? 65472 : *q);
+      if (sg) *q = (uint16_t)(*q + ((65535 - *q) >> 7)); else *q = (uint16_t)(*q - (*q >> 7));
+    }
+    if (!enc) v = sg ? -(int64_t)m : (int64_t)m;
+    g->lastsign[ch] = 1 + sg;
+  } else if (!enc) v = 0;
+  g->hn3[ch] = h2; g->hn2[ch] = h1; g->hn1[ch] = nb;
+  mm = (int64_t)m < FL_LIM ? (int64_t)m : FL_LIM;
+  g->ema[ch] += (mm * 16 - g->ema[ch]) / 8;
+  g->ema2[ch] += (mm * 64 - g->ema2[ch]) / 32;
+  if (ch == 0 && pos < 65536) g->other[pos] = (uint8_t)nb;
+  v = enc ? r0 : v + ex;
+  *pv0 = v;
+  h = fl_hash(g, (int32_t)v, g->hpos);
+  __builtin_prefetch(&g->hashpos[h]);
+  on = mp && g->hist[g->matchptr & FL_HMASK] == (int32_t)v;
+  g->hist[g->hpos & FL_HMASK] = (int32_t)v;
+  fl5_update(l, v - ex0);
+  fp_residual(g->ps, g, v);
+  /* the match model */
+  g->hpos++;
+  if (on) { g->matchptr++; if (g->matchlen < 65535) g->matchlen++; }
+  else if (g->matchlen >= 16) { g->matchptr++; g->matchlen >>= 2; }
+  else g->matchlen = 0;
+  if (g->hpos >= 6) {
+    if (!g->matchlen && g->hashpos[h] && g->hpos - g->hashpos[h] < FL_HMASK) {
+      g->matchptr = g->hashpos[h];
+      g->matchlen = 1;
+      __builtin_prefetch(&g->hist[g->matchptr & FL_HMASK]);
+    }
+    g->hashpos[h] = g->hpos;
+  }
+}

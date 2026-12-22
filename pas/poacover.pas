@@ -46,9 +46,6 @@ function CoverFind(const pk: TBytes): TCovers;
   VORBIS_COMMENT block. }
 function CoverFindFlac(const pk: TBytes): TCovers;
 
-{ Whether one of the pictures is a JPEG or a PNG by its first bytes. }
-function CoverHasImage(const c: TCovers): Boolean;
-
 { The packet without the covers' values. }
 function CoverStrip(const pk: TBytes; const c: TCovers): TBytes;
 
@@ -278,21 +275,6 @@ begin
           Result[0] := c;
         end;
       end;
-  end;
-end;
-
-function CoverHasImage(const c: TCovers): Boolean;
-var
-  i, p, n: SizeInt;
-begin
-  Result := False;
-  for i := 0 to High(c) do
-  begin
-    p := c[i].DataPos;
-    n := Length(c[i].Block) - p;
-    if (n > 4) and (c[i].Block[p] = $FF) and (c[i].Block[p + 1] = $D8) then Exit(True);
-    if (n > 8) and (c[i].Block[p] = $89) and (c[i].Block[p + 1] = Ord('P')) and
-       (c[i].Block[p + 2] = Ord('N')) and (c[i].Block[p + 3] = Ord('G')) then Exit(True);
   end;
 end;
 

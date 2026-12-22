@@ -187,8 +187,8 @@ type
     Format: Integer;
     { encoding: the oldest format that holds the stream. A SILK or hybrid
       packet went to CodeOpus (format 2), a Theora frame's or Speex
-      packet's or FLAC frame's flag was coded (format 3), a FLAC frame
-      went through the model (format 4); without them the stream is
+      packet's or FLAC frame's flag was coded (format 3), a FLAC stream
+      was there (format 5: its model, its covers); without them the stream is
       format 1's, byte for byte, and is written as format 1 (a release
       that reads only 1 opens it) }
     NeedFormat: Integer;
@@ -204,7 +204,6 @@ type
     procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeCovers(const pk: TPacket; var c: TCovers; flac: Boolean);
-    function HasFlacCover: Boolean;
     procedure CodeOpus(var pk: TPacket);
     procedure CodeSome(var pk: TPacket; off, n, salt: SizeInt);
     procedure CodeTheora(k: Integer; var pk: TPacket);
@@ -707,7 +706,7 @@ begin
   end;
   if FlM = nil then
   begin
-    if TabBits < 20 then FlM := TFlModel.Create(TabBits) else FlM := TFlModel.Create(20);
+    if TabBits < 20 then FlM := TFlModel.Create(TabBits, Format >= 5) else FlM := TFlModel.Create(20, Format >= 5);
     FlM.Ac := @Ac;
   end;
   if Format >= 4 then
@@ -787,24 +786,6 @@ begin
   if Length(pk) > 0 then States[k].Seen[PacketHash(pk) and (OPUS_SEEN - 1)] := idx;
 end;
 
-{ Encoding: whether a FLAC metadata packet carries a JPEG or a PNG, which is
-  what format 5 is for. A file without one is written as format 4 or older. }
-function TCoder.HasFlacCover: Boolean;
-var
-  k: Integer;
-  i: SizeInt;
-begin
-  Result := False;
-  for k := 0 to High(Streams) do
-    if Streams[k].Codec = ocFlac then
-      for i := 1 to High(Streams[k].Pk) do
-      begin
-        { the metadata ends at the first frame }
-        if (Length(Streams[k].Pk[i]) > 0) and (Streams[k].Pk[i][0] = $FF) then Break;
-        if CoverHasImage(CoverFindFlac(Streams[k].Pk[i])) then Exit(True);
-      end;
-end;
-
 procedure TCoder.CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
 var
   kind, salt: Integer;
@@ -868,9 +849,8 @@ begin
     if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) and FlacIsFrame(@pk[0], Length(pk)) then
       if FlacRoundTrip(FlacCoder(k), @pk[0], Length(pk)) then kind := KIND_FLAC;
     if NeedFormat < 3 then NeedFormat := 3;
-    { a frame through the model is format 4's (its residuals less the
-      prediction); without one, format 3 reads the stream the same }
-    if (kind = KIND_FLAC) and (Format >= 4) and (NeedFormat < 4) then NeedFormat := 4;
+    { a frame through the model: format 5's (4 and 3 have their own) }
+    if (kind = KIND_FLAC) and (Format >= 4) and (NeedFormat < Format) then NeedFormat := Format;
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);
@@ -1419,7 +1399,6 @@ begin
     begin
       OggScan(a, sc);
       cd.Streams := Split(a, sc, ps);
-      if not cd.HasFlacCover then cd.Format := 4;
     end;
     cd.Ac.InitEncode;
     cd.CodeStreams;
