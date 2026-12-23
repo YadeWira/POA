@@ -24,7 +24,7 @@ unit poaopus;
 
 interface
 
-uses SysUtils;
+uses SysUtils, poacm;
 
 const
   CELT_NB = 21;            { bands }
@@ -832,93 +832,6 @@ end;
 { ---------------------------------------------------------------- PVQ }
 
 {$push}{$R-}{$Q-}
-procedure UNext(var U: array of LongWord; Base, Len: Integer; Ui0: LongWord);
-var
-  ui1: LongWord;
-  j: Integer;
-begin
-  j := 1;
-  repeat
-    ui1 := U[Base + j] + U[Base + j - 1] + Ui0;
-    U[Base + j - 1] := Ui0;
-    Ui0 := ui1;
-    Inc(j);
-  until j >= Len;
-  U[Base + j - 1] := Ui0;
-end;
-
-procedure UPrev(var U: array of LongWord; N: Integer; Ui0: LongWord);
-var
-  ui1: LongWord;
-  j: Integer;
-begin
-  j := 1;
-  repeat
-    ui1 := U[j] - U[j - 1] - Ui0;
-    U[j - 1] := Ui0;
-    Ui0 := ui1;
-    Inc(j);
-  until j >= N;
-  U[j - 1] := Ui0;
-end;
-
-{ V(N,K); U[0..K+1] = U(N, 0..K+1). }
-function NcwrsURow(N, K: Integer; var U: array of LongWord): LongWord;
-var
-  kk: Integer;
-begin
-  U[0] := 0;
-  U[1] := 1;
-  for kk := 2 to K + 1 do U[kk] := LongWord(kk shl 1) - 1;
-  for kk := 2 to N - 1 do UNext(U, 1, K + 1, 1);
-  Result := U[K] + U[K + 1];
-end;
-
-procedure Cwrsi(N, K: Integer; I: LongWord; var Y: array of LongInt; var U: array of LongWord);
-var
-  j, yj: Integer;
-  p: LongWord;
-  s: LongInt;
-begin
-  for j := 0 to N - 1 do
-  begin
-    p := U[K + 1];
-    if I >= p then s := -1 else s := 0;
-    I := I - (p and LongWord(s));
-    yj := K;
-    p := U[K];
-    while p > I do begin Dec(K); p := U[K]; end;
-    I := I - p;
-    yj := yj - K;
-    Y[j] := (yj + s) xor s;
-    UPrev(U, K + 2, 0);
-  end;
-end;
-
-function Icwrs(N, K: Integer; out Nc: LongWord; const Y: array of LongInt; var U: array of LongWord): LongWord;
-var
-  i: LongWord;
-  j, kk: Integer;
-begin
-  U[0] := 0;
-  for kk := 1 to K + 1 do U[kk] := LongWord(kk shl 1) - 1;
-  kk := Abs(Y[N - 1]);
-  i := Ord(Y[N - 1] < 0);
-  j := N - 2;
-  i := i + U[kk];
-  kk := kk + Abs(Y[j]);
-  if Y[j] < 0 then i := i + U[kk + 1];
-  while j > 0 do
-  begin
-    Dec(j);
-    UNext(U, 0, K + 2, 0);
-    i := i + U[kk];
-    kk := kk + Abs(Y[j]);
-    if Y[j] < 0 then i := i + U[kk + 1];
-  end;
-  Nc := U[kk] + U[kk + 1];
-  Result := i;
-end;
 {$pop}
 
 procedure TOpCoder.PulseVec(Band, Depth, N, K: Integer; var Y: array of LongInt);
@@ -931,9 +844,9 @@ begin
   SetLength(u, K + 2);
   if not Encoding then
   begin
-    nc := NcwrsURow(N, K, u);
+    nc := poa_op_urow(N, K, @u[0]);
     idx := DUInt(nc);
-    Cwrsi(N, K, idx, Y, u);
+    poa_op_unrank(N, K, idx, @Y[0], @u[0]);
     if Hook <> nil then Hook.Pulses(Self, Band, Depth, N, K, Y);
   end
   else
@@ -943,7 +856,7 @@ begin
     s := 0;
     for j := 0 to N - 1 do Inc(s, Abs(Y[j]));
     if s <> K then raise EOpus.Create('damaged stream (Opus pulses)');
-    idx := Icwrs(N, K, nc, Y, u);
+    idx := poa_op_rank(N, K, @Y[0], @u[0], nc);
     EUInt(idx, nc);
   end;
 end;

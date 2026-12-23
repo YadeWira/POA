@@ -48,6 +48,7 @@ type
     Ap1, Ap2: TApm;
     Sel2: Integer;
     Core: TM8Core;
+    Sy: TM8Sym;
     { the last values of each element (and context) }
     Prev: array[TThElem, 0..7, 0..1] of LongInt;
     { per fragment: the coefficient magnitudes (capped at 15) when it was
@@ -124,6 +125,11 @@ begin
   Core.Squash := @SquashTab[-2047];
   Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0];
   Core.Ap1 := @Ap1.T[0]; Core.Ap2 := @Ap2.T[0];
+  Sy := Default(TM8Sym);
+  Sy.Salt := 11;
+  Sy.Shift := 32 - TabBits;
+  Sy.NodeId := @NodeId[0];
+  Sy.Leaf := @LeafTok[0];
   FillChar(Prev, SizeOf(Prev), 0);
   FillChar(LastTok, SizeOf(LastTok), 0);
   NFrags := 0;
@@ -270,6 +276,7 @@ var
   f, z, pl, j, nz, lastMag, prevTok, n, x, y, left, up, lc, uc, pc, pcn, qi, ft, zb: LongInt;
   b, node, k, id, grp, curGrp: Integer;
   base: LongWord;
+  ar: TArCore;
 
   { what is known at coefficient z of fragment N: 0-5 its magnitude class,
     6 not known yet, 7 not coded this frame, 8 outside }
@@ -323,6 +330,22 @@ begin
   Cx[7] := Hash3(base + 112, LongWord(C.Qii[f]) * 64 + LongWord(z), LongWord(pc) * 16 + LongWord(nz) * 2 + LongWord(Ord(pcn > 0)));
   Sel2 := (zb * 9 + lc) * 9 + uc;
   { the path }
+  if not Stat then
+  begin
+    Sy.Cx := Cx;
+    Sy.Sel2 := Sel2;
+    Sy.Mix := (zb * 4 + Ord(pl > 0) * 2 + ft) * 48;
+    Sy.Ap := lc * 8 + IMin(uc, 7);
+    if enc then Sy.Bits := @TokPath[V].Bits[0];
+    { at most 8 decisions, of 12 bits the dearest }
+    Ac^.ToC(ar, 32);
+    poa_m8_token(Core, ar, Sy);
+    Ac^.FromC(ar);
+    if Sy.Val < 0 then raise ETheora.Create('bad token');
+    V := Sy.Val;
+    LastTok[pl] := V;
+    Exit;
+  end;
   curGrp := -1;
   node := 1; k := 0;
   repeat
@@ -353,13 +376,28 @@ var
   nb, i, j, b, node, sub: Integer;
   r: LongWord;
   mix: Integer;
+  ar: TArCore;
 begin
   enc := not C.Encoding;
   nb := 0; r := 1;
   while r < Range do begin Inc(nb); r := r shl 1; end;
-  SetSlots;
   node := 1;
   mix := (Ord(El) * 8 + (Ctx and 7)) * 4;
+  if not Stat then
+  begin
+    Sy.Cx := Cx;
+    Sy.Nb := nb;
+    Sy.Sel2 := Sel2;
+    Sy.Mix := mix + 2048; Sy.MixCap := 3;
+    Sy.Ap := Ord(El) * 64 + (Ctx and 3); Sy.ApCap := 31; Sy.ApMul := 4;
+    Sy.Val := V;
+    Ac^.ToC(ar, 2 * nb + 16);
+    poa_m8_bits(Core, ar, Sy);
+    Ac^.FromC(ar);
+    if not enc then V := Sy.Val;
+    nb := 0;
+  end
+  else SetSlots;
   for i := nb - 1 downto 0 do
   begin
     if node >= 16 then

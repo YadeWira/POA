@@ -35,6 +35,15 @@ type
   { a .poa that is damaged, or not one (poaside and poaformat name it too) }
   EPoaFormat = class(Exception);
 
+  { poacore.c's view of a TArith }
+  TArCore = record
+    X1, X2, X: LongWord;
+    Enc: LongInt;
+    Buf: PByte;
+    Pos, Len: PtrInt;
+    Bad: LongInt;
+  end;
+
   TArith = record
     Encoding: Boolean;
     X1, X2, X: LongWord;
@@ -42,6 +51,10 @@ type
     BufPos: SizeInt;
     procedure InitEncode;
     procedure InitDecode(const a: TBytes; first: SizeInt);
+    { this coder handed to poacore.c, with room for that many bytes, and
+      taken back }
+    procedure ToC(out ar: TArCore; room: SizeInt);
+    procedure FromC(const ar: TArCore);
     function Code(bit: Integer; p16: Integer): Integer;   { p16 = P(bit = 1) * 65536 }
     function Finish: TBytes;    { encoding: flushes and returns the output }
   end;
@@ -86,15 +99,8 @@ type
     I1, I2, I3: PtrInt;
   end;
 
-  { poacore.c's view of a TArith, and one residue vector for its
-    poa_vb_digits (what each field is: there) }
-  TArCore = record
-    X1, X2, X: LongWord;
-    Enc: LongInt;
-    Buf: PByte;
-    Pos, Len: PtrInt;
-    Bad: LongInt;
-  end;
+  { one residue vector for poacore.c's poa_vb_digits (what each field is:
+    there) }
   TDigCore = record
     Dims, Lv, Z, S, Nch, J0, Step, Book, Pass, Shift, Sel2, Sel3: LongInt;
     Prev, Val: LongWord;
@@ -140,6 +146,32 @@ type
     I1, I2: PtrInt;
   end;
 
+  { one symbol for its poa_m8_bits and poa_m8_token }
+  TM8Sym = record
+    Cx: array[0..7] of LongWord;
+    Salt: LongWord;
+    Shift: LongInt;
+    Sel2, Mix, MixCap: LongInt;
+    Ap, ApCap, ApMul: LongInt;
+    Nb, Val: LongInt;
+    NodeId: PByte;
+    Leaf: PShortInt;
+    Bits: PByte;
+  end;
+
+  { one symbol, or one pulse vector, for its poa_op_sym and poa_op_pulses }
+  TOpCore = record
+    V: PQWord;
+    PMag: PByte;
+    Y: PLongInt;
+    Shift: LongInt;
+    Base: LongWord;
+    Band, Depth, N, K, UsePrev: LongInt;
+    El, Info, Nb, Kind, Param, Prev, Last, Fl16, PTheta, Sel2, Sel3, Val: LongInt;
+    Range: LongWord;
+    Icdf: PByte;
+  end;
+
   { Adaptive probability map: refines a probability given a small context. }
   TApm = record
     T: array of Word;
@@ -161,6 +193,13 @@ function poa_m8_predict(var c: TM8Core; sub, mixSel, sel2, apCtx: LongInt): Long
 procedure poa_m8_update(var c: TM8Core; bit: LongInt); cdecl; external;
 function poa_o8_predict(var c: TO8Core; sub, mixSel, sel2, sel3, apCtx: LongInt): LongInt; cdecl; external;
 procedure poa_o8_update(var c: TO8Core; bit: LongInt); cdecl; external;
+procedure poa_m8_bits(var c: TM8Core; var a: TArCore; var g: TM8Sym); cdecl; external;
+procedure poa_m8_token(var c: TM8Core; var a: TArCore; var g: TM8Sym); cdecl; external;
+procedure poa_op_pulses(var c: TO8Core; var a: TArCore; var g: TOpCore); cdecl; external;
+procedure poa_op_sym(var c: TO8Core; var a: TArCore; var g: TOpCore); cdecl; external;
+function poa_op_urow(n, k: LongInt; u: PLongWord): LongWord; cdecl; external;
+procedure poa_op_unrank(n, k: LongInt; i: LongWord; y: PLongInt; u: PLongWord); cdecl; external;
+function poa_op_rank(n, k: LongInt; y: PLongInt; u: PLongWord; out nc: LongWord): LongWord; cdecl; external;
 
 var
   RateTab: array[0..255] of Integer;   { counter learning rate by hit count, in 1/65536 }
@@ -267,6 +306,21 @@ begin
     if BufPos < Length(Buf) then X := X or Buf[BufPos];
     Inc(BufPos);
   end;
+end;
+
+procedure TArith.ToC(out ar: TArCore; room: SizeInt);
+begin
+  if Encoding and (BufPos + room > Length(Buf)) then SetLength(Buf, 2 * Length(Buf) + room);
+  ar.X1 := X1; ar.X2 := X2; ar.X := X;
+  ar.Enc := Ord(Encoding);
+  ar.Buf := PByte(Buf); ar.Pos := BufPos; ar.Len := Length(Buf);
+  ar.Bad := 0;
+end;
+
+procedure TArith.FromC(const ar: TArCore);
+begin
+  if ar.Bad <> 0 then raise EPoaFormat.Create('damaged stream (read past its end)');
+  X1 := ar.X1; X2 := ar.X2; X := ar.X; BufPos := ar.Pos;
 end;
 
 function TArith.Code(bit: Integer; p16: Integer): Integer;

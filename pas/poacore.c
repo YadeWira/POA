@@ -1093,3 +1093,304 @@ void poa_fl5_res(Fl5Core *f, ArCore *a, FlCore *g, FlLong *l, int64_t *pv0)
     g->hashpos[h] = g->hpos;
   }
 }
+
+/* ---- the Opus model's symbols whole (poaopmodel.pas: TOpModel.Sym but for
+   the coarse energy, and TOpModel.Pulses; the same decisions, contexts and
+   order, and the Pascal ones are kept as the reference) */
+typedef struct {
+  const uint64_t *v;           /* V(n, k), saturated: rows of 131 */
+  uint8_t *pmag;               /* the band's magnitudes last time */
+  int32_t *y;
+  int32_t shift;               /* 32 - the tables' bits */
+  uint32_t base;
+  int32_t band, depth, n, k, useprev;
+  /* a symbol */
+  int32_t el, info, nb, kind, param, prev, last, fl16, ptheta, sel2, sel3, val;
+  uint32_t range;
+  const uint8_t *icdf;
+} OpCore;
+
+static inline int32_t o8_bit(O8Core *c, ArCore *a, int32_t bit, int32_t sub, int32_t sel, int32_t sel2, int32_t sel3, int32_t ap)
+{
+  bit = ar_code(a, bit, poa_o8_predict(c, sub, sel, sel2, sel3, ap) * 16);
+  poa_o8_update(c, bit);
+  return bit;
+}
+
+static inline void o8_slots(O8Core *c, const uint32_t *cx, int32_t shift)
+{
+  int32_t i;
+  for (i = 0; i < O8_IN; i++) {
+    c->base[i] = (intptr_t)(h3(cx[i], (uint32_t)i, 11) >> shift) & ~(intptr_t)15;
+    __builtin_prefetch(c->tab[i] + c->base[i], 1);
+  }
+}
+
+/* a * 4096 / b for a <= b, kept in 1..4095 (Ratio12): bit by bit, a 64-bit
+   division is a library call on 32-bit targets */
+static inline int32_t ratio12(uint64_t a, uint64_t b)
+{
+  int32_t i, q = 0;
+  while (b > ((uint64_t)1 << 50)) { a >>= 1; b >>= 1; }
+  if (!b) return 2048;
+#if UINTPTR_MAX > 0xFFFFFFFFu
+  (void)i;
+  q = (int32_t)(a * 4096 / b);
+#else
+  if (a >= b) return 4095;
+  for (i = 0; i < 12; i++) {
+    a <<= 1; q <<= 1;
+    if (a >= b) { a -= b; q |= 1; }
+  }
+#endif
+  return q < 1 ? 1 : q > 4095 ? 4095 : q;
+}
+
+void poa_op_pulses(O8Core *c, ArCore *a, OpCore *g)
+{
+#define V(nn, kk) g->v[(intptr_t)(nn) * 131 + (kk)]
+  int32_t enc = a->enc, n = g->n, k = g->k, r = k, a1 = 0, a2 = 0, a3 = 0, dens = min32(15, k * 4 / n);
+  int32_t j, nn, m, mag, bit, pm, jb, pr, sel2, sel3;
+  uint32_t base = g->base, band = (uint32_t)g->band, cx[O8_IN];
+  uint64_t sge, w;
+  for (j = 0; j < n; j++) {
+    nn = n - j;
+    if (!r) { g->y[j] = 0; continue; }
+    if (nn == 1) mag = r;
+    else {
+      mag = enc ? iabs(g->y[j]) : 0;
+      pm = g->useprev ? g->pmag[j] : 7;
+      jb = j * 16 / n;
+      cx[0] = h3(base, (uint32_t)(min32(r, 31) * 64 + min32(nn, 63)), 0);
+      cx[1] = h3(base + 1, band * 256 + (uint32_t)(jb * 16 + dens), 0);
+      cx[2] = h3(base + 2, (uint32_t)(min32(a1, 7) * 64 + min32(a2, 7) * 8), (uint32_t)min32(r, 15));
+      cx[3] = h3(base + 3, (uint32_t)(pm * 64 + min32(a1, 7) * 8), (uint32_t)dens);
+      cx[4] = h3(base + 4, (uint32_t)(min32(a1, 3) * 256 + min32(a2, 3) * 64 + min32(a3, 3) * 16),
+                 (uint32_t)(min32(r, 15) * 64 + min32(nn, 63)));
+      cx[5] = h3(base + 5, band * 64 + (uint32_t)(j & 63), (uint32_t)pm);
+      cx[6] = h3(base + 6, (uint32_t)(n * 256 + min32(k, 255)), (uint32_t)min32(j, 255));
+      cx[7] = h3(base + 7, (uint32_t)g->depth * 64 + band, (uint32_t)dens);
+      o8_slots(c, cx, g->shift);
+      sel2 = (g->band * 16 + dens) * 8 + min32(a1, 7);
+      sel3 = (min32(r, 31) * 64 + min32(nn, 63)) * 2 + (pm < 7);
+      sge = V(nn, r);
+      for (m = 0; m < r; m++) {
+        w = m ? 2 * V(nn - 1, r - m) : V(nn - 1, r);
+        pr = ratio12(sge - w, sge);
+        c->prior = c->stretch[pr];
+        bit = o8_bit(c, a, mag > m, min32(m, 15), min32(m, 3) * 64 + min32(15, pr >> 8) * 4 + min32(a1, 3),
+                     sel2, sel3, min32(m, 7) * 128 + min32(r, 15) * 8 + min32(pm, 7));
+        if (!bit) break;
+        sge -= w;
+      }
+      mag = m;
+    }
+    if (mag > 0) {
+      c->prior = 0;
+      cx[0] = h3(base + 20, band * 256 + (uint32_t)min32(j, 255), 0);
+      cx[1] = h3(base + 21, (uint32_t)((j > 0 && g->y[j - 1] < 0) * 2 + (j > 0)), band);
+      cx[2] = h3(base + 22, 0, 0);
+      cx[3] = h3(base + 23, (uint32_t)mag, 0);
+      cx[4] = h3(base + 24, (uint32_t)n, (uint32_t)j);
+      cx[5] = h3(base + 25, 0, 1);
+      cx[6] = h3(base + 26, 0, 2);
+      cx[7] = h3(base + 27, 0, 3);
+      o8_slots(c, cx, g->shift);
+      bit = o8_bit(c, a, enc ? g->y[j] < 0 : 0, 0, 255, 4000 + min32(mag, 7), 4000 + min32(j, 63), 4000 + min32(mag, 7));
+      g->y[j] = bit ? -mag : mag;
+    } else g->y[j] = 0;
+    r -= mag;
+    a3 = a2; a2 = a1; a1 = mag;
+  }
+  for (j = 0; j < n; j++) g->pmag[j] = (uint8_t)min32(7, iabs(g->y[j]));
+#undef V
+}
+
+/* the weight the original coder gave value x (PdfWeight) */
+static inline int32_t op_weight(const OpCore *g, int32_t x)
+{
+  int32_t h;
+  switch (g->kind) {
+  case 1: return x == 1 ? 1 : (1 << g->param) - 1;
+  case 2: return x == 0 ? (1 << g->param) - g->icdf[0] : (int32_t)g->icdf[x - 1] - g->icdf[x];
+  case 3: return x <= g->param / 2 ? 3 : 1;
+  case 4: h = g->param >> 1; return x <= h ? x + 1 : g->param + 1 - x;
+  default: return 1;
+  }
+}
+
+void poa_op_sym(O8Core *c, ArCore *a, OpCore *g)
+{
+  int32_t enc = a->enc, nb = g->nb, small = nb <= 4, node = 1, i, bit, lo, x, q;
+  int32_t el = g->el, range = (int32_t)g->range;
+  uint32_t base = g->base, bnd = (uint32_t)(g->band + 1), info = (uint32_t)g->info, ux, cx[O8_IN], w0, w1;
+  for (i = nb - 1; i >= 0; i--) {
+    if (!small || i == nb - 1) {
+      ux = small ? 0 : (uint32_t)node;
+      cx[0] = h3(base, bnd + 64 * info, ux);
+      cx[1] = h3(base + 1, ux, (uint32_t)g->prev);
+      cx[2] = h3(base + 2, ux, (uint32_t)g->last);
+      cx[3] = h3(base + 3, bnd * 4096 + ux, (uint32_t)g->prev);
+      cx[4] = h3(base + 4, ux, info * 4096 + g->range);
+      cx[5] = h3(base + 5, bnd * 4096 + ux, info * 1024 + ((uint32_t)g->last & 1023));
+      cx[6] = h3(base + 6, ux, (uint32_t)g->fl16);
+      cx[7] = g->ptheta >= 0 ? h3(base + 7, ux * 64 + (uint32_t)g->ptheta, g->range * 64 + bnd) : h3(base + 7, ux, g->range);
+      o8_slots(c, cx, g->shift);
+    }
+    c->prior = 0;
+    if (g->kind || (g->range & (g->range - 1))) {
+      lo = (node - (1 << (nb - 1 - i))) << (i + 1);
+      w0 = w1 = 0;
+      if (!g->kind) {          /* every value weighs 1 */
+        q = range - lo;
+        if (q > 0) { w0 = (uint32_t)min32(q, 1 << i); w1 = (uint32_t)min32(q, 2 << i) - w0; }
+      } else
+        for (x = lo; x < lo + (2 << i) && x < range; x++) {
+          if (x < lo + (1 << i)) w0 += (uint32_t)op_weight(g, x); else w1 += (uint32_t)op_weight(g, x);
+        }
+      if (w0 + w1 > 0) {
+        q = (int32_t)(w1 * 4096 / (w0 + w1));
+        c->prior = c->stretch[q < 1 ? 1 : q > 4095 ? 4095 : q];
+      }
+      if (!w1) c->prior = -2047;
+    }
+    bit = o8_bit(c, a, enc ? (g->val >> i) & 1 : 0, small ? node : 0, 128 + (el & 31) * 4 + min32(3, nb - 1 - i),
+                 g->sel2, g->sel3, el * 32 + (node & 31));
+    node = node * 2 + bit;
+  }
+  if (!enc) g->val = node - (1 << nb);
+}
+
+/* Opus's own numbering of the pulse vectors (poaopus.pas: NcwrsURow and
+   Cwrsi, Icwrs), u: k + 2 values of room */
+static inline void u_next(uint32_t *u, int32_t len, uint32_t u0)
+{
+  int32_t j;
+  uint32_t t;
+  for (j = 1; j < len; j++) { t = u[j] + u[j - 1] + u0; u[j - 1] = u0; u0 = t; }
+  u[len - 1] = u0;
+}
+
+uint32_t poa_op_urow(int32_t n, int32_t k, uint32_t *u)
+{
+  int32_t i;
+  u[0] = 0; u[1] = 1;
+  for (i = 2; i <= k + 1; i++) u[i] = (uint32_t)i * 2 - 1;
+  for (i = 2; i < n; i++) u_next(u + 1, k + 1, 1);
+  return u[k] + u[k + 1];
+}
+
+void poa_op_unrank(int32_t n, int32_t k, uint32_t i, int32_t *y, uint32_t *u)
+{
+  int32_t j, m, yj, s;
+  uint32_t p, t, u0;
+  for (j = 0; j < n; j++) {
+    p = u[k + 1];
+    s = i >= p ? -1 : 0;
+    i -= p & (uint32_t)s;
+    yj = k;
+    p = u[k];
+    while (p > i) p = u[--k];   /* u[0] = 0 ends it */
+    i -= p;
+    yj -= k;
+    y[j] = (yj + s) ^ s;
+    for (u0 = 0, m = 1; m < k + 2; m++) { t = u[m] - u[m - 1] - u0; u[m - 1] = u0; u0 = t; }
+    u[k + 1] = u0;
+  }
+}
+
+uint32_t poa_op_rank(int32_t n, int32_t k, const int32_t *y, uint32_t *u, uint32_t *nc)
+{
+  int32_t j, m;
+  uint32_t i;
+  u[0] = 0;
+  for (m = 1; m <= k + 1; m++) u[m] = (uint32_t)m * 2 - 1;
+  m = iabs(y[n - 1]);
+  i = y[n - 1] < 0;
+  j = n - 2;
+  i += u[m];
+  m += iabs(y[j]);
+  if (y[j] < 0) i += u[m + 1];
+  while (j > 0) {
+    j--;
+    u_next(u, k + 2, 0);
+    i += u[m];
+    m += iabs(y[j]);
+    if (y[j] < 0) i += u[m + 1];
+  }
+  *nc = u[m] + u[m + 1];
+  return i;
+}
+
+/* ---- the Theora and Speex models' symbols (poathmodel.pas: Generic and
+   Token's path; poasxmodel.pas: Sym's bits). cx: the hashed contexts, set
+   by the caller; salt: each model's own for the slots. */
+typedef struct {
+  uint32_t cx[M8_IN];
+  uint32_t salt;
+  int32_t shift;               /* 32 - the tables' bits */
+  int32_t sel2, mix, mixcap;   /* first set: mix + the bits coded, up to mixcap */
+  int32_t ap, apcap, apmul;    /* APM: ap + the bits coded, up to apcap, by apmul */
+  int32_t nb, val;
+  const uint8_t *nodeid;       /* [256]: a token tree's node -> its number */
+  const int8_t *leaf;          /* [512]: heap index -> token, or -1 */
+  const uint8_t *bits;         /* the token's path (encoding) */
+} M8Sym;
+
+static inline int32_t m8_bit(M8Core *c, ArCore *a, int32_t bit, int32_t sub, int32_t mix, int32_t sel2, int32_t ap)
+{
+  bit = ar_code(a, bit, poa_m8_predict(c, sub, mix, sel2, ap) * 16);
+  poa_m8_update(c, bit);
+  return bit;
+}
+
+static inline void m8_slots(M8Core *c, const M8Sym *g)
+{
+  int32_t i;
+  for (i = 0; i < M8_IN; i++) {
+    c->base[i] = (intptr_t)(h3(g->cx[i], (uint32_t)i, g->salt) >> g->shift) & ~(intptr_t)15;
+    __builtin_prefetch(c->tab[i] + c->base[i], 1);
+  }
+}
+
+/* nb bits of val from the top; four of them share the slots, then the
+   contexts are hashed again with the bits so far */
+void poa_m8_bits(M8Core *c, ArCore *a, M8Sym *g)
+{
+  int32_t enc = a->enc, i, j, b, node = 1, sub;
+  uint32_t v = 0;
+  m8_slots(c, g);
+  for (i = g->nb - 1; i >= 0; i--) {
+    if (node >= 16) {
+      for (j = 0; j < M8_IN; j++) g->cx[j] = h3(g->cx[j], (uint32_t)node, 99);
+      m8_slots(c, g);
+      sub = 0;
+      node = 1;
+    } else sub = node;
+    b = m8_bit(c, a, enc ? (g->val >> i) & 1 : 0, sub, g->mix + min32(g->nb - 1 - i, g->mixcap), g->sel2,
+               g->ap + min32(g->nb - 1 - i, g->apcap) * g->apmul);
+    node = node * 2 + b;
+    v = v * 2 + (uint32_t)b;
+  }
+  if (!enc) g->val = (int32_t)v;
+}
+
+/* a token by its tree; val: the token, -1 if the bits lead to none */
+void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
+{
+  int32_t enc = a->enc, k = 0, j, b, node = 1, id, grp, cur = -1;
+  do {
+    id = node == 1 ? 0 : g->nodeid[node];
+    grp = id >> 4;
+    if (grp != cur) {
+      if (cur >= 0) for (j = 0; j < M8_IN; j++) g->cx[j] = h3(g->cx[j], (uint32_t)grp, 77);
+      m8_slots(c, g);
+      cur = grp;
+    }
+    b = m8_bit(c, a, enc ? g->bits[k] : 0, id & 15, g->mix + id, g->sel2, g->ap + id * 64);
+    node = node * 2 + b;
+    k++;
+    if (node >= 256) { g->val = -1; return; }
+  } while (g->leaf[node] < 0);
+  g->val = g->leaf[node];
+}

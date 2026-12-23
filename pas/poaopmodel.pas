@@ -36,7 +36,8 @@ type
   TOpModel = class(TOpHook)
   public
     Ac: ^TArith;
-    Stat: Boolean;                   { development: cost per element, in bits }
+    Stat: Boolean;                   { development: cost per element, in bits; then
+                                       everything is coded in Pascal, not by poacore.c }
     StatEl: TOpElem;
     Cost: array[TOpElem] of Double;
     constructor Create(TabBits: Integer);
@@ -61,6 +62,7 @@ type
     Mx2, Mx3: TMixer;
     Wf: array[0..255, 0..3] of Integer;   { second layer: the three mixers }   { coarse energy symbol of each band this frame (channel 0) }
     Sel2, Sel3: Integer;
+    Op: TOpCore;
     Core: TO8Core;             { second and third mixers' weight sets }
     procedure SetSlots;
     function CodeBit(Bit, Sub, MixSel, ApCtx: Integer): Integer;
@@ -137,6 +139,9 @@ begin
   Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0]; Core.W3 := @Mx3.W[0];
   Core.Wf := @Wf[0, 0];
   Core.Ap1 := @Ap1.T[0]; Core.Ap2 := @Ap2.T[0];
+  Op := Default(TOpCore);
+  Op.V := @VTab[0, 0];
+  Op.Shift := 32 - TabBits;
   FillChar(PrevSym, SizeOf(PrevSym), 0);
   FillChar(PrevMag, SizeOf(PrevMag), 0);
   FillChar(PrevN, SizeOf(PrevN), 0);
@@ -295,6 +300,7 @@ var
   key, nb, i, bit, node, prev, last, u, th, lo, x, j: LongInt;
   w0, w1: Int64;
   base, bnd: LongWord;
+  ar: TArCore;
 begin
   enc := not Coder.Encoding;
   StatEl := El;
@@ -356,6 +362,22 @@ begin
     if Range < 2 then raise EOpus.Create('symbol range');
     nb := 0;
     while (LongWord(1) shl nb) < Range do Inc(nb);
+    { no symbol of Opus has more values than 2^16; nor more than 16 decisions,
+      of 12 bits the dearest }
+    if (nb <= 16) and not Stat then
+    begin
+      Op.El := Ord(El); Op.Base := base; Op.Band := Band; Op.Info := Info; Op.Range := Range; Op.Nb := nb;
+      Op.Kind := Ord(Coder.PdfKind); Op.Param := Coder.PdfParam; Op.Icdf := Coder.PdfIcdf;
+      Op.Prev := prev; Op.Last := last; Op.Fl16 := Coder.FrameLen div 16;
+      if El = oeTheta then Op.PTheta := PrevTheta[Band mod CELT_NB, Info and 31] else Op.PTheta := -1;
+      Op.Sel2 := Sel2; Op.Sel3 := Sel3;
+      Op.Val := V;
+      Ac^.ToC(ar, 64);
+      poa_op_sym(Core, ar, Op);
+      Ac^.FromC(ar);
+      if not enc then V := Op.Val;
+      nb := 0;
+    end;
     small := nb <= 4;
     node := 1;
     for i := nb - 1 downto 0 do
@@ -399,7 +421,7 @@ begin
       bit := CodeBit(bit, x, 128 + (Ord(El) and 31) * 4 + IMinI(3, nb - 1 - i), Ord(El) * 32 + (node and 31));
       node := node * 2 + bit;
     end;
-    if not enc then V := node - (1 shl nb);
+    if not enc and (nb > 0) then V := node - (1 shl nb);
   end;
   PrevSym[key] := V;
   LastInFrame[El] := V;
@@ -414,7 +436,23 @@ var
   sge, w: QWord;
   base: LongWord;
   usePrev: Boolean;
+  ar: TArCore;
 begin
+  if not Stat then
+  begin
+    Op.Base := LongWord(Coder.LM) * 31 + LongWord(Coder.Chans);
+    Op.Band := Band; Op.Depth := Depth; Op.N := N; Op.K := K;
+    Op.UsePrev := Ord(PrevN[Band, Depth and 15] = N);
+    Op.PMag := @PrevMag[Band, Depth and 15, 0];
+    Op.Y := @Y[0];
+    { at most N + K decisions and K signs, of 12 bits the dearest }
+    Ac^.ToC(ar, 2 * (N + 2 * K) + 64);
+    poa_op_pulses(Core, ar, Op);
+    Ac^.FromC(ar);
+    PrevN[Band, Depth and 15] := N;
+    Prior := 0;
+    Exit;
+  end;
   enc := not Coder.Encoding;
   StatEl := oePulses;
   r := K;

@@ -41,6 +41,7 @@ type
     Ap1, Ap2: TApm;
     Sel2: Integer;
     Core: TM8Core;
+    Sy: TM8Sym;
     { the last value of each field: per element, context (0..31), layer
       and subframe; and the one before it }
     Last: array[TSxElem, 0..31, 0..3, 0..3] of SmallInt;
@@ -73,6 +74,10 @@ begin
   Core.Squash := @SquashTab[-2047];
   Core.W1 := @Mx.W[0]; Core.W2 := @Mx2.W[0];
   Core.Ap1 := @Ap1.T[0]; Core.Ap2 := @Ap2.T[0];
+  Sy := Default(TM8Sym);
+  Sy.Salt := 13;
+  Sy.Shift := 32 - TabBits;
+  Sy.ApCap := 15; Sy.ApMul := 8;
   FillChar(Last, SizeOf(Last), 0);
   FillChar(Prev, SizeOf(Prev), 0);
   LastEl := seTail;
@@ -174,6 +179,7 @@ var
   nb, i, j, b, node, sub, fc, ly, sb, lastF, prevF, lastSub, prevCtx, mix: Integer;
   r: LongWord;
   base: LongWord;
+  ar: TArCore;
 begin
   enc := not Coder.Encoding;
   StatEl := El;
@@ -196,9 +202,26 @@ begin
   Cx[7] := Hash3(base + 7, LongWord(Coder.SubMode) * 16 + LongWord(sb), LongWord(prevCtx + 2));
   Sel2 := (Ord(El) * 16 + Coder.SubMode) and 4095;
   mix := (Ord(El) * 32 + fc) * 4 + ly;
-  SetSlots;
+  if not Stat then
+  begin
+    Sy.Cx := Cx;
+    Sy.Nb := nb;
+    Sy.Sel2 := Sel2; Sy.Mix := mix;
+    Sy.Ap := Ord(El) * 128 + ly * 2 + Ord(sb = 0);
+    Sy.Val := V;
+    { a bit of the stream takes 12 at the dearest }
+    Ac^.ToC(ar, 2 * nb + 16);
+    poa_m8_bits(Core, ar, Sy);
+    Ac^.FromC(ar);
+    if not enc then V := Sy.Val;
+    nb := 0;
+  end
+  else
+  begin
+    SetSlots;
+    if not enc then V := 0;
+  end;
   node := 1;
-  if not enc then V := 0;
   for i := nb - 1 downto 0 do
   begin
     if node >= 16 then
