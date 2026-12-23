@@ -349,6 +349,6 @@ HRESULT poa7z_GetModuleProp(uint32_t prop, propvariant_t *v) {
   if (!v) return E_INVALIDARG;
   v->vt = VT_EMPTY;
   if (prop == M_INTERFACE_TYPE) { v->vt = VT_UI4; v->v.u32 = 0; }   /* no virtual destructor */
-  else if (prop == M_VERSION) { v->vt = VT_UI4; v->v.u32 = (0u << 16) | 60u; }   /* 0.60 = POA 0.6.0 (poasysinfo.POA_VERSION) */
+  else if (prop == M_VERSION) { v->vt = VT_UI4; v->v.u32 = (0u << 16) | 61u; }   /* 0.61 = POA 0.6.1 (poasysinfo.POA_VERSION) */
   return S_OK;
 }

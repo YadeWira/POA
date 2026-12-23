@@ -93,7 +93,7 @@ poa list packed/*.poa                    # sizes and hashes
 
 ## Against other compressors
 
-POA 0.5.0 (0.6.0 writes the same bytes) against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
+POA 0.5.0 (0.6.1 writes the same bytes) against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
 (f7f2ca7), the other lossless recompressor of Ogg Vorbis and Opus, at its
 default effort (`-8`) and its highest (`-20`), and xz and zstd for
 reference; one file at a time on one thread, each set's whole output
@@ -118,7 +118,9 @@ slower. Against its highest effort (`-20`) it is 1.9 points larger on
 Vorbis and 2.3 on Opus, and four to seven times faster to extract. On
 Opus speech it is the smallest of the three. Its models cost as
 much to decode as to code (about 330 KB/s of Vorbis to extract on one
-thread), and `poa a` also extracts, to verify (`--no-verify` halves it).
+thread), and `poa a` also extracts, to verify (`--no-verify` halves it;
+since 0.6.1 a second thread, when there is one to spare, checks a file
+while it is coded, and it takes about half the time of 0.6.0).
 
 ## Safe by design
 
