@@ -32,7 +32,7 @@ V="-Fuvendor/pja/pas -Fivendor/pja/pas -Fuvendor/ppa/pas -Fivendor/ppa/pas -Fo$O
 $FPC -B -O3 -dPOA_FAST -dPJA_FAST -dPPA_FAST $V -Fu"$HERE/pas" -FU"$OUT/rel" -o"$OUT/poa$EXE" "$HERE/pas/poa.pas" > "$OUT/fpc.log" 2>&1 \
   || { cat "$OUT/fpc.log"; exit 1; }
 cp "$OUT/fpc.log" "$OUT/fpc-poa.log"
-for t in test_ogg test_vorbis test_vbmodel test_opus test_silk test_opmodel test_theora test_thmodel test_speex test_sxmodel test_flac test_flmodel test_side test_blake3; do
+for t in test_ogg test_vorbis test_vbmodel test_opus test_silk test_opmodel test_theora test_thmodel test_speex test_sxmodel test_flac test_flmodel test_pipe test_side test_blake3; do
   $FPC -O1 $V -Fu"$HERE/pas" -FU"$OUT/tests/u" -o"$OUT/tests/$t$EXE" "$HERE/pas/tests/$t.pas" > "$OUT/fpc.log" 2>&1 \
     || { cat "$OUT/fpc.log"; exit 1; }
 done

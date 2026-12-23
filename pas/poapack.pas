@@ -67,8 +67,10 @@ function PoaOpen(const c: TBytes; out h: TPoaHeader; out why: string): Boolean;
 
 { The original file -> .poa. verify: decode the result and compare it
   with the input before handing it out (poa a --no-verify: False; x checks
-  the hash in any case). Raises EPoaVerify when it does not come back. }
-function Pack(const original: TBytes; out poa: TBytes; verify: Boolean = True): TPackResult;
+  the hash in any case); beside: on a second thread, while the stream is
+  written (PoaEncodeVerified). Raises EPoaVerify when it does not come
+  back. }
+function Pack(const original: TBytes; out poa: TBytes; verify: Boolean = True; beside: Boolean = False): TPackResult;
 
 { .poa -> the original. maxOutput: the largest original accepted. With
   ukHashMismatch and ukSizeMismatch, `original` holds what was decoded (for
@@ -141,8 +143,8 @@ begin
   Result := (Length(a) = Length(b)) and ((Length(a) = 0) or CompareMem(@a[0], @b[0], Length(a)));
 end;
 
-function Pack(const original: TBytes; out poa: TBytes; verify: Boolean): TPackResult;
-var sc: TOggScan; back: TBytes;
+function Pack(const original: TBytes; out poa: TBytes; verify, beside: Boolean): TPackResult;
+var sc: TOggScan; back: TBytes; verified: Boolean;
 begin
   poa := nil;
   Result := PackFail(ukOk);
@@ -155,7 +157,9 @@ begin
   end;
   sc.Clear;
   StageEnter(stEncode);
-  poa := PoaEncode(original, Result.stats);
+  verified := False;
+  if verify and beside then poa := PoaEncodeVerified(original, Result.stats, verified)
+  else poa := PoaEncode(original, Result.stats);
   { "fLaC" and no frame after it }
   if (Result.stats.Pages = 0) and not Result.stats.Native then begin
     StageEnter(stNone);
@@ -163,7 +167,7 @@ begin
     Exit(PackFail(ukNotOgg));
   end;
   Result.stored := (poa[5] and POA_FLAG_STORED) <> 0;
-  if verify then begin
+  if verify and not verified then begin
     StageEnter(stVerify);
     try
       back := PoaDecode(poa);

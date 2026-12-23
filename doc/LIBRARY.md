@@ -123,7 +123,9 @@ the same however the input was read, and whatever the threads.
 Files go to a pool of threads as the filter finds them, up to eight per
 thread (or 64 MiB) ahead of the oldest, which is written as soon as it is
 done: reading, compressing and writing overlap, and extracting works the
-same way. A file is coded on one thread. None of this changes the stream.
+same way. A file is coded on one thread; since 0.6.1, when there are
+threads to spare (as `poa_compress` with `threads` above 1), it is checked
+on another while it is written. None of this changes the stream.
 
 ## The 7-Zip plugin
 

@@ -41,6 +41,9 @@ var
   outDir: string;          { --output-dir }
   force, keepCorrupt, dryRun, quiet, noVerify, cleanTemps: Boolean;
   threads: Integer;
+  { threads no file is using: a file being compressed takes one to check
+    its stream beside it (Pack, beside) }
+  spare: LongInt = 0;
   { --stats, --json; report's --with-file; bench's -r }
   stats, jsonOut, withFile: Boolean;
   runs: Integer;
@@ -222,8 +225,8 @@ begin
   Writeln('  -o PATH              output name (one input), or directory (ends in / or exists)');
   Writeln('  --output-dir=DIR     output directory');
   Writeln('  -f, --force          replace an existing output (only with something that verified)');
-  Writeln('  -th N, --threads=N   files worked on at once (default: the processors, up to 8);');
-  Writeln('                       a file is coded on one thread');
+  Writeln('  -th N, --threads=N   threads (default: the processors, up to 8): files worked on at');
+  Writeln('                       once, and with threads to spare, a: each checked as it is written');
   Writeln('  --max-output=SIZE    x, t: refuse a declared original above SIZE (256M; 0 = no limit)');
   Writeln('  --keep-corrupt       x: keep output that does not verify as NAME.corrupt');
   Writeln('  --no-verify          a: do not decompress the stream to check it before writing:');
@@ -817,12 +820,23 @@ begin
   asyncCommit := False;
 end;
 
+function TakeSpare: Boolean;
+begin
+  Result := InterLockedDecrement(spare) >= 0;
+  if not Result then InterLockedIncrement(spare);
+end;
+
 procedure CompressOne(const f: string);
-var d, poa: TBytes; r: TPackResult; path: string;
+var d, poa: TBytes; r: TPackResult; path: string; beside: Boolean;
 begin
   if not ReadWhole(f, d) then Exit;
   if PoaIsPoa(d) then begin Fail(f + ': already a .poa'); Exit; end;
-  r := Pack(d, poa, not noVerify);
+  beside := not noVerify and TakeSpare;
+  try
+    r := Pack(d, poa, not noVerify, beside);
+  finally
+    if beside then InterLockedIncrement(spare);
+  end;
   if not r.Ok then begin Fail(f + ': ' + r.Text); Exit; end;
   path := OutputPath(f, AName(f));
   if asyncCommit then begin
@@ -1027,8 +1041,8 @@ begin
 end;
 
 { The -th threads are workers, each taking the next file until none is
-  left: a file is coded on one thread, so -th parallelises across files
-  only. The largest go first (ScheduleJobs). Threads change no output. }
+  left: a file is coded on one thread, and checked on another when there
+  is one to spare. The largest go first (ScheduleJobs). Threads change no output. }
 procedure Work;
 var k: LongInt;
 begin
@@ -1037,6 +1051,8 @@ begin
     if k >= Length(jobs) then Break;
     RunJob(order[k]);
   until False;
+  { no file left for this thread: it may check the ones still going }
+  InterLockedIncrement(spare);
 end;
 
 { With several workers the largest files go first (by the size of the
@@ -1222,6 +1238,7 @@ begin
   workers := threads;
   if workers > inputs.Count then workers := inputs.Count;
   nextJob := 0; nextPrint := 0;
+  spare := threads - workers;
   ScheduleJobs(workers);
   InitCriticalSection(printLock);
   { the writes beside the work: when each is flushed, and --stats does not

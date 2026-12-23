@@ -183,12 +183,15 @@ end;
 
 { POA's .poa of a, verified: decoded back and compared. False when POA
   does not take it (not Ogg) or does not make it smaller. }
-function EncodeVerified(const a: TBytes; out c: TBytes): Boolean;
-var st: TPoaStats; back: TBytes;
+function EncodeVerified(const a: TBytes; out c: TBytes; threads: LongInt): Boolean;
+var st: TPoaStats; back: TBytes; verified: Boolean;
 begin
   Result := False;
-  c := PoaEncode(a, st);
+  verified := False;
+  if threads > 1 then c := PoaEncodeVerified(a, st, verified)
+  else c := PoaEncode(a, st);
   if ((st.Pages = 0) and not st.Native) or (Length(c) >= Length(a)) or (c[5] and POA_FLAG_STORED <> 0) then Exit;
+  if verified then Exit(True);
   back := PoaDecode(c);
   Result := (Length(back) = Length(a)) and ((Length(a) = 0) or CompareMem(@back[0], @a[0], Length(a)));
 end;
@@ -201,7 +204,7 @@ begin
   j.output := nil; j.outSize := 0; j.ok := 0; j.cause := 0;
   try
     if packing then begin
-      if not EncodeVerified(InBytes(j.input, j.size), b) then Exit;
+      if not EncodeVerified(InBytes(j.input, j.size), b, threads) then Exit;
     end else begin
       c := InBytes(j.input, j.size);
       if PoaIsPoa(c) and (c[4] > POA_FORMAT) then begin j.cause := 1; Exit; end;
@@ -359,7 +362,8 @@ begin
   Result := VERSION_TEXT;
 end;
 
-{ poa_compress and poa_decompress run the codec on the caller's thread.
+{ poa_compress and poa_decompress run the codec on the caller's thread;
+  with threads > 1 poa_compress checks the result on a second one.
   out and outSize are pointers, not out parameters, so that a null one is
   an error and not a crash. }
 function poa_compress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
@@ -373,7 +377,7 @@ begin
     { not Ogg, empty, not made smaller, or (a bug) not given back: the
       caller keeps the bytes its own way }
     try
-      if not EncodeVerified(InBytes(input, size), c) then Exit(POA_E_NOT_TAKEN);
+      if not EncodeVerified(InBytes(input, size), c, threads) then Exit(POA_E_NOT_TAKEN);
       if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
     finally
       GiveBackModels;
@@ -461,7 +465,7 @@ begin
         if (Length(pkBack[i]) <> Length(pk[i]))
           or ((Length(pk[i]) > 0) and not CompareMem(@pkBack[i][0], @pk[i][0], Length(pk[i]))) then
           Exit(POA_E_NOT_TAKEN);
-      if not EncodeVerified(ogg, c) then Exit(POA_E_NOT_TAKEN);
+      if not EncodeVerified(ogg, c, threads) then Exit(POA_E_NOT_TAKEN);
       { no larger than the packets themselves }
       if QWord(Length(c)) >= total then Exit(POA_E_NOT_TAKEN);
       if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;

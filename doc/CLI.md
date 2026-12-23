@@ -25,10 +25,10 @@ model); this page says what POA does and where it differs.
 | `-o PATH` | output name with one input; a directory if it exists or ends in `/` |
 | `--output-dir=DIR` | output directory |
 | `-f`, `--force` | replace an existing output, only with something that verified |
-| `-th N`, `--threads=N` | files worked on at once, the largest first; by default the processors, up to 8. A file is coded on one thread. Each file's lines come out in the order of the inputs |
+| `-th N`, `--threads=N` | threads; by default the processors, up to 8. That many files are worked on at once, the largest first. A file is coded on one thread; `a` checks it on a second one while it is written when there is a thread to spare (fewer files than threads, or the last ones), which takes about 40% less time and twice the memory for that file (up to about 190 MB). `-th 1`: one thread for everything, the check after. The `.poa` is the same either way. With `--stats` a check made beside counts in `encode`, and `verify` is about zero. Each file's lines come out in the order of the inputs |
 | `--max-output=SIZE` | `x`, `t`: refuse a declared original above SIZE (`256M` by default, `K`/`M`/`G`, `0` = no limit), before decoding |
 | `--keep-corrupt` | `x`: an output that does not verify stays as `NAME.corrupt` |
-| `--no-verify` | `a`: do not decompress the stream to check it before writing (about twice as fast; a codec bug would then only show when extracting, where the hash catches it). The `.poa` is the same byte for byte |
+| `--no-verify` | `a`: do not decompress the stream to check it before writing (half the work; a codec bug would then only show when extracting, where the hash catches it). The `.poa` is the same byte for byte |
 | `--no-sync` | do not wait for each output to reach the disk before it takes its name; after a power cut an output may be empty or missing |
 | `--clean-temps` | `a`, `x`: delete the temporaries an interrupted run left in the directories this run writes to: only POA's (`.poa-tmp-PID-N`), only regular files, only older than an hour, never one whose process is still running |
 | `-n`, `--dry-run` | do everything but write |

@@ -65,8 +65,9 @@ enum {
 /* "poa 0.6.0" */
 const char *POA_CALL poa_version(void);
 
-/* An Ogg file, or a native FLAC one (since 0.6.0) -> a .poa, verified by decoding it back. threads: accepted
-   (1 to 64) for the family's interface; a file is coded on one thread. On
+/* An Ogg file, or a native FLAC one (since 0.6.0) -> a .poa, verified by decoding it back. threads:
+   1, all on the caller's thread; more, the check on a second one while the
+   file is coded (since 0.6.1: less time, twice the memory, the same .poa). On
    POA_OK, *out holds *out_size bytes, to free with poa_free(). */
 int POA_CALL poa_compress(const void *in, size_t in_size, void **out, size_t *out_size, int threads);
 

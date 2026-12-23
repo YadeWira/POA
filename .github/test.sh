@@ -46,6 +46,9 @@ step "$T/test_speex" tests/ogg/*.spx
 step "$T/test_sxmodel" tests/ogg/*.spx
 step "$T/test_flac" tests/ogg/*.oga
 step "$T/test_flmodel" tests/ogg/*.oga
+# the check beside the encoder: the same .poa, a flipped bit always found
+# (a file of each kind; slow with the checks on)
+step "$T/test_pipe" tests/ogg/vorbis_click.ogg tests/ogg/vorbis_cover_jpeg.ogg tests/ogg/opus_16k_mono.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv tests/ogg/flac_covers.oga tests/ogg/flac_native_id3.flac
 step "$T/test_poa1" -seg "$OUT/seg" tests/ogg/*
 step env POA="$OUT/poa" pas/tests/cli.sh
 step "$OUT/poa" selftest

@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, ppacodec;
+uses SysUtils, Classes, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -88,6 +88,13 @@ type
 { The .poa bytes for a file. Does not verify: the caller decodes and
   compares before writing anything. }
 function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;
+{ PoaEncode, and the check of its result beside it: a second thread
+  decodes the stream as it is written, then compares what it got with a.
+  verified: it came back whole, and the .poa handed out is the stream that
+  was checked. False says nothing (no second thread, a stored file, a
+  check that could not be made or that failed): the caller then decodes
+  the .poa itself, as without this. }
+function PoaEncodeVerified(const a: TBytes; out st: TPoaStats; out verified: Boolean): TBytes;
 
 { The original file. Raises EPoaFormat on a damaged or foreign input;
   checks the size and the BLAKE3 stored in the header. }
@@ -197,9 +204,11 @@ type
       what its ZPAQL decoder reads; RawAudio (tests only) codes every
       Vorbis packet as bytes }
     Plugin, RawAudio: Boolean;
+    Pipe: TCodedPipe;             { nil, or where the other side of the stream is (poapipe) }
     constructor Create(size: QWord; aPlugin: Boolean = False);
     destructor Destroy; override;
     procedure CodeStreams;
+    procedure Step;
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
@@ -967,6 +976,14 @@ begin
     else States[k].FlReady := FlacReadInfo(@pk[0], Length(pk), States[k].Fl);
 end;
 
+{ A point both sides pass, in the same order: before each packet and each
+  item of the file. }
+procedure TCoder.Step;
+begin
+  if Pipe = nil then Exit;
+  if Ac.Encoding then Pipe.Wrote(Ac.Buf, Ac.BufPos) else Pipe.Need(Ac.Buf);
+end;
+
 procedure TCoder.CodeStreams;
 var
   k, i: SizeInt;
@@ -975,6 +992,7 @@ var
   cv, pkSum: QWord;
 begin
   pkSum := 0;
+  Step;
   total := Num(Length(Streams), 4, QWord(High(total)));
   if not Ac.Encoding then
   begin
@@ -1005,6 +1023,7 @@ begin
   begin
     for i := 0 to Streams[k].NPk - 1 do
     begin
+      Step;
       pk := Streams[k].Pk[i];
       CodePacket(k, pk, i);
       Streams[k].Pk[i] := pk;
@@ -1184,6 +1203,7 @@ begin
       cur[k] := Default(TCursor);
       cur[k].LastGran := 0;
     end;
+    Step;
     nItems := Num(Length(sc.Items), 20, QWord(High(nItems)));
     { an item gives a byte of the output at least }
     if not enc and ((nItems > 1 shl 30) or (QWord(nItems) > cd.OutCap)) then
@@ -1192,6 +1212,7 @@ begin
     prevKind := 1;
     for it := 0 to nItems - 1 do
     begin
+      Step;
       if enc then isPage := Ord(sc.Items[it].IsPage) else isPage := 0;
       isPage := Side.CodeFlag(Ac, isPage, 30 + prevKind);
       prevKind := isPage;
@@ -1381,81 +1402,20 @@ begin
   end;
 end;
 
-function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;
+{ The coded stream of a file, back: what follows the header, from src's
+  byte `first` on, or from the pipe. }
+function DecodeStream(const src: TBytes; first: SizeInt; pipe: TCodedPipe; format, flags: Byte;
+  size, cap: QWord; out body: TBytes): TBytes;
 var
   cd: TCoder;
   sc: TOggScan;
   ps: TIntArray;
-  body, dummy: TBytes;
-  dl: SizeInt;
-  h: THash16;
-  fmt: Byte;
-begin
-  cd := TCoder.Create(Length(a));
-  try
-    cd.Native := SplitNative(a, cd.Streams);
-    if cd.Native then cd.NeedFormat := 5
-    else
-    begin
-      OggScan(a, sc);
-      cd.Streams := Split(a, sc, ps);
-    end;
-    cd.Ac.InitEncode;
-    cd.CodeStreams;
-    dummy := nil;
-    dl := 0;
-    if not cd.Native then CodePages(cd, a, sc, ps, dummy, dl);
-    body := cd.Ac.Finish;
-    st := cd.Stats;
-    st.Native := cd.Native;
-    fmt := cd.NeedFormat;
-    st.Streams := Length(cd.Streams);
-  finally
-    cd.Free;
-  end;
-  Result := nil;
-  SetLength(Result, POA_HEADER + Length(body));
-  FillChar(Result[0], POA_HEADER, 0);
-  Move(MAGIC[0], Result[0], 4);
-  Result[4] := fmt;
-  Result[5] := 0;
-  if st.Native then Result[5] := FLAG_NATIVE;
-  if Length(body) >= Length(a) then
-  begin
-    body := a;
-    SetLength(Result, POA_HEADER + Length(body));
-    Result[4] := 1;   { stored: what format 1 reads as well }
-    Result[5] := FLAG_STORED;
-  end;
-  Wr64(Result, 6, Length(a));
-  h := Blake3_128(a);
-  Move(h[0], Result[14], 16);
-  if Length(body) > 0 then Move(body[0], Result[POA_HEADER], Length(body));
-end;
-
-function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
-var
-  cd: TCoder;
-  sc: TOggScan;
-  ps: TIntArray;
-  size, pre: QWord;
+  pre: QWord;
   outLen, i, n: SizeInt;
   k: Integer;
 begin
-  if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
-  if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) then
-    raise EPoaFormat.CreateFmt('.poa format %d is not known to this version', [c[4]]);
-  if not (c[5] in [0, FLAG_STORED]) and not ((c[5] = FLAG_NATIVE) and (c[4] >= 5)) then
-    raise EPoaFormat.Create('damaged header (flags)');
-  size := Rd64(c, 6);
-  if size > QWord(High(SizeInt)) then raise EPoaFormat.Create('damaged header (size)');
   Result := nil;
-  if (c[5] and FLAG_STORED) <> 0 then
-  begin
-    if QWord(Length(c) - POA_HEADER) > cap then raise EPoaFormat.Create('damaged: longer than its declared size');
-    Result := Copy(c, POA_HEADER, Length(c) - POA_HEADER);
-    Exit;
-  end;
+  body := nil;
   { the tables are sized by the declared size, as the encoder's were }
   pre := size;
   if pre > cap then pre := cap;
@@ -1465,12 +1425,20 @@ begin
   ps := nil;
   cd := TCoder.Create(size);
   try
-    cd.Format := c[4];
+    cd.Format := format;
     cd.OutCap := cap;
     cd.Budget := cap;
     cd.Side.MaxBytes := cap;
-    cd.Ac.InitDecode(c, POA_HEADER);
-    cd.Native := c[5] = FLAG_NATIVE;
+    if pipe <> nil then
+    begin
+      { InitDecode reads the first bytes }
+      pipe.Need(body);
+      cd.Ac.InitDecode(body, 0);
+      body := nil;
+      cd.Pipe := pipe;
+    end
+    else cd.Ac.InitDecode(src, first);
+    cd.Native := flags = FLAG_NATIVE;
     cd.CodeStreams;
     if cd.Native then
     begin
@@ -1487,10 +1455,203 @@ begin
     end
     else
       CodePages(cd, nil, sc, ps, Result, outLen);
+    if pipe <> nil then
+    begin
+      { what is left of the stream (its last bytes) too }
+      pipe.Rest(cd.Ac.Buf);
+      body := cd.Ac.Buf;
+    end;
   finally
     cd.Free;
   end;
   SetLength(Result, outLen);
+end;
+
+type
+  { the check beside the encoder: the stream decoded as it comes }
+  TCheckThread = class(TJoinThread)
+    Pipe: TCodedPipe;
+    Fmt, Flags: Byte;
+    Size: QWord;
+    Back, Body: TBytes;         { the file, and the stream it was read from }
+    Hash: THash16;
+    Good: Boolean;              { it decoded to the end }
+    procedure Execute; override;
+  end;
+
+procedure TCheckThread.Execute;
+begin
+  try
+    Back := DecodeStream(nil, 0, Pipe, Fmt, Flags, Size, Size, Body);
+    Hash := Blake3_128(Back);
+    Good := True;
+  except
+    { the caller checks again on its own, and says what is wrong }
+    Good := False;
+  end;
+  try
+    ReleaseThreadModels;
+  except
+  end;
+end;
+
+{ The format the stream will most likely be written as (TCoder.NeedFormat
+  says it at the end): what the check reads it as. Wrong, the check is
+  made again on the .poa. }
+function LikelyFormat(cd: TCoder): Byte;
+var
+  k: Integer;
+  i: SizeInt;
+begin
+  Result := 1;
+  if cd.Native then Exit(5);
+  for k := 0 to High(cd.Streams) do
+    case cd.Streams[k].Codec of
+      ocFlac: Exit(5);
+      ocTheora, ocSpeex: Result := 3;
+      ocOpus:
+        if Result < 2 then
+          for i := 2 to cd.Streams[k].NPk - 1 do
+            if (Length(cd.Streams[k].Pk[i]) > 0) and not OpusIsCelt(cd.Streams[k].Pk[i][0]) then
+            begin
+              Result := 2;
+              Break;
+            end;
+    end;
+end;
+
+function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
+var
+  cd: TCoder;
+  sc: TOggScan;
+  ps: TIntArray;
+  body, dummy: TBytes;
+  dl: SizeInt;
+  h: THash16;
+  fmt: Byte;
+  pipe: TCodedPipe;
+  check: TCheckThread;
+  joined: Boolean;
+begin
+  verified := False;
+  joined := False;
+  pipe := nil;
+  check := nil;
+  cd := TCoder.Create(Length(a));
+  try
+    cd.Native := SplitNative(a, cd.Streams);
+    if cd.Native then cd.NeedFormat := 5
+    else
+    begin
+      OggScan(a, sc);
+      cd.Streams := Split(a, sc, ps);
+    end;
+    if beside and (Length(cd.Streams) > 0) then
+    begin
+      pipe := TCodedPipe.Create;
+      try
+        check := TCheckThread.Create(True);
+        check.Pipe := pipe;
+        check.Fmt := LikelyFormat(cd);
+        if cd.Native then check.Flags := FLAG_NATIVE;
+        check.Size := Length(a);
+        check.Start;
+        cd.Pipe := pipe;
+      except
+        { no thread to be had: the caller checks }
+        on EThread do begin FreeAndNil(check); FreeAndNil(pipe); end;
+      end;
+    end;
+    cd.Ac.InitEncode;
+    cd.CodeStreams;
+    dummy := nil;
+    dl := 0;
+    if not cd.Native then CodePages(cd, a, sc, ps, dummy, dl);
+    body := cd.Ac.Finish;
+    if pipe <> nil then pipe.Close(body);
+    st := cd.Stats;
+    st.Native := cd.Native;
+    fmt := cd.NeedFormat;
+    st.Streams := Length(cd.Streams);
+    FreeAndNil(cd);
+    Result := nil;
+    SetLength(Result, POA_HEADER + Length(body));
+    FillChar(Result[0], POA_HEADER, 0);
+    Move(MAGIC[0], Result[0], 4);
+    Result[4] := fmt;
+    Result[5] := 0;
+    if st.Native then Result[5] := FLAG_NATIVE;
+    if Length(body) >= Length(a) then
+    begin
+      body := a;
+      SetLength(Result, POA_HEADER + Length(body));
+      Result[4] := 1;   { stored: what format 1 reads as well }
+      Result[5] := FLAG_STORED;
+    end;
+    Wr64(Result, 6, Length(a));
+    h := Blake3_128(a);
+    Move(h[0], Result[14], 16);
+    if Length(body) > 0 then Move(body[0], Result[POA_HEADER], Length(body));
+    if check <> nil then
+    begin
+      check.Join;
+      joined := True;
+      { the .poa handed out says what the check assumed, and holds the
+        very bytes it read }
+      verified := check.Good and (Result[4] = check.Fmt) and (Result[5] = check.Flags) and
+        (Rd64(Result, 6) = QWord(Length(check.Back))) and
+        (Length(check.Back) = Length(a)) and (Length(a) > 0) and
+        (CompareByte(check.Back[0], a[0], Length(a)) = 0) and
+        (CompareByte(check.Hash[0], Result[14], 16) = 0) and
+        (Length(check.Body) = Length(Result) - POA_HEADER) and (Length(check.Body) > 0) and
+        (CompareByte(check.Body[0], Result[POA_HEADER], Length(check.Body)) = 0);
+    end;
+  finally
+    cd.Free;
+    if check <> nil then
+    begin
+      { an encoder that failed leaves the check waiting for bytes }
+      if not joined then
+      begin
+        pipe.Stop;
+        check.Join;
+      end;
+      check.Free;
+    end;
+    pipe.Free;
+  end;
+end;
+
+function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;
+var
+  verified: Boolean;
+begin
+  Result := Encode(a, st, False, verified);
+end;
+
+function PoaEncodeVerified(const a: TBytes; out st: TPoaStats; out verified: Boolean): TBytes;
+begin
+  Result := Encode(a, st, True, verified);
+end;
+
+function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
+var
+  size: QWord;
+  body: TBytes;
+begin
+  if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
+  if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) then
+    raise EPoaFormat.CreateFmt('.poa format %d is not known to this version', [c[4]]);
+  if not (c[5] in [0, FLAG_STORED]) and not ((c[5] = FLAG_NATIVE) and (c[4] >= 5)) then
+    raise EPoaFormat.Create('damaged header (flags)');
+  size := Rd64(c, 6);
+  if size > QWord(High(SizeInt)) then raise EPoaFormat.Create('damaged header (size)');
+  if (c[5] and FLAG_STORED) <> 0 then
+  begin
+    if QWord(Length(c) - POA_HEADER) > cap then raise EPoaFormat.Create('damaged: longer than its declared size');
+    Exit(Copy(c, POA_HEADER, Length(c) - POA_HEADER));
+  end;
+  Result := DecodeStream(c, POA_HEADER, nil, c[4], c[5], size, cap, body);
 end;
 
 function PoaPluginTakes(const a: TBytes): Integer;

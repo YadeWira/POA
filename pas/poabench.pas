@@ -76,7 +76,7 @@ var k, run: Integer; d, poa, back: TBytes; r: TPackResult; h: THash16; msg, tmp,
 begin
   Result := 0;
   fails := 0;
-  Writeln('poa bench: the best of ', runs, ' run(s) of each; 1 thread a file (POA codes a file on one); MB = 2^20 bytes');
+  Writeln('poa bench: the best of ', runs, ' run(s) of each; POA codes a file on one thread (a, with -th 2 or more: checked on another); MB = 2^20 bytes');
   if threads < 1 then Exit(2);
   Write(SystemText(True));
   Writeln;
@@ -100,7 +100,7 @@ begin
         for run := 1 to runs do begin
           StageReset;
           t0 := Seconds;
-          r := Pack(d, poa, True);
+          r := Pack(d, poa, True, threads > 1);
           t0 := Seconds - t0;
           st := StageTimes;
           if not r.Ok then Break;
