@@ -26,9 +26,9 @@
        them; its CRCs are worked out, not coded). From format 4 a FLAC
        residual is coded less what the residuals before it predict
        (poaflpred). In format 5 the pictures of FLAC's metadata packets are
-       taken apart as those of Vorbis and Opus comments are (poacover). An
-       Opus
-       packet equal to an earlier one of its stream is coded as how far
+       taken apart as those of Vorbis and Opus comments are (poacover).
+       From format 6 a Theora frame goes through a model that rebuilds the
+       pictures (poath6; one it cannot say, as bytes). An Opus packet equal to an earlier one of its stream is coded as how far
        back that one is. Everything
        else is coded as bytes, with its length;
     3. the file's items in order: gaps (bytes between pages) and pages.
@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -59,8 +59,9 @@ const
     models Theora and Speex packets and FLAC frames, format 4 codes a FLAC
     residual less what the residuals before it predict (poaflpred), format
     5 takes the pictures out of FLAC metadata (poacover) and holds native
-    FLAC files (poaflnat) }
-  POA_FORMAT = 5;
+    FLAC files (poaflnat), format 6 models Theora frames knowing the
+    pictures (poath6) }
+  POA_FORMAT = 6;
   POA_FORMAT_MIN = 1;
   POA_HEADER = 4 + 1 + 1 + 8 + 16;
   POA_MAGIC: array[0..3] of Byte = (Ord('P'), Ord('O'), Ord('A'), $1A);
@@ -161,6 +162,7 @@ type
     Seen: array of SizeInt;     { Opus: the last packet with each content hash, -1 none }
     Th: TThSetup;               { Theora: the headers read (nil until the ident) }
     ThReady: Boolean;           { Theora: the setup read too }
+    ThId, ThSu: TBytes;         { Theora, format 6: the two headers }
     Sx: TSxSetup;               { Speex: what its header says }
     SxReady: Boolean;           { Speex: the header read }
     Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
@@ -177,6 +179,8 @@ type
     Oc: TOpCoder;
     Tm: TThModel;
     Tc: TThCoder;               { the Theora reader, of one stream at a time }
+    T6: TTh6;                   { format 6's Theora, of one stream at a time: T6k }
+    T6k: Integer;
     SpxM: TSxModel;
     SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
     FlM: TFlModel;
@@ -194,8 +198,9 @@ type
     Format: Integer;
     { encoding: the oldest format that holds the stream. A SILK or hybrid
       packet went to CodeOpus (format 2), a Theora frame's or Speex
-      packet's or FLAC frame's flag was coded (format 3), a FLAC stream
-      was there (format 5: its model, its covers); without them the stream is
+      packet's or FLAC frame's flag was coded (format 3; a Theora one's,
+      format 6), a FLAC stream was there (format 5: its model, its
+      covers); without them the stream is
       format 1's, byte for byte, and is written as format 1 (a release
       that reads only 1 opens it) }
     NeedFormat: Integer;
@@ -216,6 +221,8 @@ type
     procedure CodeOpus(var pk: TPacket);
     procedure CodeSome(var pk: TPacket; off, n, salt: SizeInt);
     procedure CodeTheora(k: Integer; var pk: TPacket);
+    procedure CodeTheora6(k: Integer; var pk: TPacket);
+    function Theora6(k: Integer): TTh6;
     function TheoraCoder(k: Integer): TThCoder;
     procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeSpeex(k: Integer; var pk: TPacket);
@@ -254,6 +261,7 @@ destructor TCoder.Destroy;
 var k: SizeInt;
 begin
   Tc.Free;
+  T6.Free;
   SpxC.Free;
   SpxM.Free;
   FlC.Free;
@@ -553,6 +561,13 @@ end;
 procedure TCoder.NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
 begin
   if (idx > 2) or (Length(pk) = 0) then Exit;
+  if Format >= 6 then
+  begin
+    { poath6 reads them itself, when the first frame comes }
+    if (idx = 0) and (TheoraHeaderType(@pk[0], Length(pk)) = $80) then States[k].ThId := pk
+    else if (idx = 2) and (TheoraHeaderType(@pk[0], Length(pk)) = $82) then States[k].ThSu := pk;
+    Exit;
+  end;
   with States[k] do
     if idx = 0 then
     begin
@@ -623,6 +638,46 @@ begin
     on e: ETheora do raise EPoaFormat.Create('damaged stream (Theora frame: ' + e.Message + ')');
   end;
   used := c.OutBytes;
+  if used < n then CodeSome(pk, used, n - used, 1110);
+  Inc(Stats.TheoraFrames);
+end;
+
+{ Format 6's reader, model and pictures for stream k's frames. The streams
+  are coded one after another: another one's are freed. }
+function TCoder.Theora6(k: Integer): TTh6;
+begin
+  if (T6 = nil) or (T6k <> k) then
+  begin
+    FreeAndNil(T6);
+    { a table line is 32 bytes: 2^16 lines from 256 KB of file on }
+    T6 := TTh6.Create(States[k].ThId, States[k].ThSu, TabBits - 4);
+    T6k := k;
+  end;
+  Result := T6;
+end;
+
+{ Format 6: a Theora frame that Check took. Its length, its symbols through
+  the model, then the bytes after them. }
+procedure TCoder.CodeTheora6(k: Integer; var pk: TPacket);
+var
+  n, used, i: SizeInt;
+begin
+  n := Num(Length(pk), 207, QWord(High(n)));
+  if Ac.Encoding then used := Theora6(k).Encode(Ac)
+  else
+  begin
+    if (n < 1) or (n > THEORA_MAX_PACKET) or (QWord(n) > Budget) then
+      raise EPoaFormat.Create('damaged stream (Theora length)');
+    Dec(Budget, n);
+    used := Theora6(k).Decode(Ac, n);
+    if used < 0 then raise EPoaFormat.Create('damaged stream (Theora frame)');
+    for i := n to used - 1 do
+      if T6.Out[i] <> 0 then raise EPoaFormat.Create('damaged stream (Theora frame: bits past the end)');
+    pk := nil;
+    SetLength(pk, n);
+    FillChar(pk[0], n, 0);
+    if used < n then Move(T6.Out[0], pk[0], used) else Move(T6.Out[0], pk[0], n);
+  end;
   if used < n then CodeSome(pk, used, n - used, 1110);
   Inc(Stats.TheoraFrames);
 end;
@@ -826,7 +881,19 @@ begin
     end;
   end;
   { a Theora frame: through the model when it comes back exact }
-  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format >= 3) and States[k].ThReady then
+  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format >= 6) and Theora6(k).Ready then
+  begin
+    if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= THEORA_MAX_PACKET) and (pk[0] and $80 = 0) then
+      if T6.Check(pk) then kind := KIND_THEORA;
+    NeedFormat := 6;
+    if Side.CodeFlag(Ac, Ord(kind = KIND_THEORA), 206) <> 0 then
+    begin
+      CodeTheora6(k, pk);
+      Exit;
+    end;
+    Inc(Stats.TheoraRawFrames);
+  end;
+  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format in [3..5]) and States[k].ThReady then
   begin
     if Ac.Encoding and (Length(pk) > 0) and (pk[0] and $80 = 0) then
       if TheoraRoundTrip(TheoraCoder(k), @pk[0], Length(pk)) then kind := KIND_THEORA;
@@ -858,8 +925,9 @@ begin
     if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) and FlacIsFrame(@pk[0], Length(pk)) then
       if FlacRoundTrip(FlacCoder(k), @pk[0], Length(pk)) then kind := KIND_FLAC;
     if NeedFormat < 3 then NeedFormat := 3;
-    { a frame through the model: format 5's (4 and 3 have their own) }
-    if (kind = KIND_FLAC) and (Format >= 4) and (NeedFormat < Format) then NeedFormat := Format;
+    { a frame through the model: format 5's (4 and 3 have their own; to
+      write those, for the tests, Format says it) }
+    if kind = KIND_FLAC then NeedFormat := Max(NeedFormat, Min(Format, 5));
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);
@@ -939,7 +1007,7 @@ begin
                   ((Streams[k].Codec in [ocVorbis, ocOpus]) and (idx = 1) and not Plugin);
     if withCovers then
     begin
-      if flacCovers then NeedFormat := 5;
+      if flacCovers then NeedFormat := Max(NeedFormat, 5);
       CodeCovers(pk, covers, flacCovers);
       if Ac.Encoding and (Length(covers) > 0) then pk := CoverStrip(pk, covers);
     end;
@@ -1507,8 +1575,9 @@ begin
   if cd.Native then Exit(5);
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
-      ocFlac: Exit(5);
-      ocTheora, ocSpeex: Result := 3;
+      ocTheora: Exit(6);
+      ocFlac: Result := 5;
+      ocSpeex: if Result < 3 then Result := 3;
       ocOpus:
         if Result < 2 then
           for i := 2 to cd.Streams[k].NPk - 1 do

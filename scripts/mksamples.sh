@@ -32,6 +32,12 @@ $F -filter_complex "$mus" -ar 16000 -c:a libspeex "$D/speex_16k.spx"
 $F -filter_complex "$mus" -t 1 -ar 22050 -sample_fmt s16 -c:a flac "$D/flac_mono.oga"
 $F -f lavfi -i "testsrc=d=2:s=160x120:r=15" -f lavfi -i "sine=f=440:d=2" \
    -c:v libtheora -q:v 5 -c:a libvorbis -shortest "$D/theora_vorbis.ogv"
+# Theora with whole chroma, and with half of it only across
+$F -f lavfi -i "mandelbrot=size=176x144:rate=12" -t 2 -pix_fmt yuv422p -c:v libtheora -q:v 6 -bitexact "$D/theora_422.ogv"
+$F -f lavfi -i "testsrc2=size=160x128:rate=12" -t 2 -pix_fmt yuv444p -c:v libtheora -b:v 90k -g 8 -bitexact "$D/theora_444.ogv"
+# theora_damaged.ogv: one second of lavfi's life, 160x128, with bits of a
+# frame flipped (and its page's CRC made good) so that the frame's list of
+# modes names one twice: such a frame cannot be written back
 # cover art: a FLAC PICTURE block in base64 as METADATA_BLOCK_PICTURE
 $F -f lavfi -i "testsrc=s=300x300:d=1" -frames:v 1 "$D/cover.tmp.jpg"
 $F -f lavfi -i "testsrc2=s=160x160:d=1" -frames:v 1 "$D/cover.tmp.png"

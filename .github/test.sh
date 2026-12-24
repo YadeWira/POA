@@ -42,6 +42,12 @@ step "$T/test_silk" tests/ogg/*.opus
 step "$T/test_opmodel" tests/ogg/*.opus
 step "$T/test_theora" tests/ogg/*.ogv
 step "$T/test_thmodel" tests/ogg/*.ogv
+step "$T/test_th6" tests/ogg/*.ogv
+# format 6's models with vectors and in plain C: the same streams
+VC=$("$T/test_th6" tests/ogg/*.ogv | tail -1)
+VP=$("$T/test_th6s" tests/ogg/*.ogv | tail -1)
+[ "$VC" = "$VP" ] || { echo "FAIL: with vectors ($VC) and without them ($VP) differ"; exit 1; }
+echo "format 6 with vectors and in plain C: the same"
 step "$T/test_speex" tests/ogg/*.spx
 step "$T/test_sxmodel" tests/ogg/*.spx
 step "$T/test_flac" tests/ogg/*.oga
@@ -84,15 +90,15 @@ done
 [ "$nref" -ge 36 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file without SILK or hybrid Opus is written as format 1, which 0.1.0
-# reads (doc/STABILITY.md); one with them, as format 2; one with Theora
-# or Speex, 3; one with a FLAC stream, 5
-for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:3 speex_16k.spx:3 flac_mono.oga:5 flac_covers.oga:5 flac_native.flac:5 flac_native_id3.flac:5 vorbis_two_covers.ogg:1; do
+# reads (doc/STABILITY.md); one with them, as format 2; one with Speex, 3;
+# one with a FLAC stream, 5; one with Theora, 6
+for c in vorbis_click.ogg:1 opus_64k_st.opus:1 opus_16k_mono.opus:2 theora_vorbis.ogv:6 speex_16k.spx:3 flac_mono.oga:5 flac_covers.oga:5 flac_native.flac:5 flac_native_id3.flac:5 vorbis_two_covers.ogg:1; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
   [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
 done
-echo "the oldest format that holds a file: 1 without SILK, Theora, Speex or FLAC, 2 with SILK, 3 with Theora or Speex, 5 with FLAC"
+echo "the oldest format that holds a file: 1 without SILK, Theora, Speex or FLAC, 2 with SILK, 3 with Speex, 5 with FLAC, 6 with Theora"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)

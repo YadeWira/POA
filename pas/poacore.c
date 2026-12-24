@@ -1394,3 +1394,18 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
   } while (g->leaf[node] < 0);
   g->val = g->leaf[node];
 }
+
+/* ---- format 6 ---- */
+
+/* its models' vectors: SSE2, or plain C with the same bytes (POA_SCALAR
+   asks for it: the test that they are the same, .github/test.sh) */
+#if defined(__SSE2__) && !defined(POA_SCALAR)
+#define POA_SSE2 1
+#include <emmintrin.h>
+#else
+#define POA_SSE2 0
+#endif
+
+/* Theora */
+#include "poath6.h"
+#include "poath6m.h"
