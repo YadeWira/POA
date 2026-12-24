@@ -268,13 +268,14 @@ static inline void v8train(int16_t *w, const int16_t *st, int32_t e, int32_t n)
 #define T6_NC 6
 #define T6_NI 24
 #define T6_NS 4
+#define T6_SPARE 16
 #define T6_SETS 4096
 typedef struct T6Model {
   int16_t st16[4096], lg[4096], lgi[4096]; /* lgi: lg for an input */
   uint16_t sq16[4096];
   int32_t rec[256];
   int16_t w[T6_NS][T6_SETS * T6_NI] __attribute__((aligned(64)));
-  uint32_t *tb[T6_NC]; /* 8 << bits each, in lines of 8 */
+  uint32_t *tb[T6_NC]; /* 8 << bits each, in lines of 8, and T6_SPARE: a decision's node goes to 15 */
   int32_t bits;
   uint32_t cnt[T6_NS][T6_SETS];
   int16_t mf[16][8] __attribute__((aligned(16)));
@@ -338,8 +339,8 @@ static int32_t t6_row(int32_t q, int32_t c)
 /* bits: of the tables' lines, 12 to 16 */
 int64_t th6_model_size(const T6 *t, int32_t bits)
 {
-  return (int64_t)sizeof(T6Model) + 64 + ((int64_t)T6_NC * 32 << bits) + (int64_t)t->nfrags * 67 + t->nsbs +
-         (int64_t)t->nmbs + 2 * (int64_t)t->f0[1] + 1024;
+  return (int64_t)sizeof(T6Model) + 64 + T6_NC * (((int64_t)32 << bits) + T6_SPARE * 4) +
+         (int64_t)t->nfrags * 67 + t->nsbs + (int64_t)t->nmbs + 2 * (int64_t)t->f0[1] + 1024;
 }
 
 void th6_model_init(T6 *t, uint8_t *mem, int32_t bits) /* mem: zeroed, aligned to 64 */
@@ -352,7 +353,7 @@ void th6_model_init(T6 *t, uint8_t *mem, int32_t bits) /* mem: zeroed, aligned t
   t6_tables(m);
   for (q = 0; q < T6_NC; q++) {
     m->tb[q] = (uint32_t *)p;
-    p += (int64_t)32 << bits;
+    p += ((int64_t)32 << bits) + T6_SPARE * 4;
   }
   for (q = 0; q < T6_NS; q++)
     for (i = 0; i < T6_SETS; i++)
@@ -370,7 +371,7 @@ void th6_model_init(T6 *t, uint8_t *mem, int32_t bits) /* mem: zeroed, aligned t
     }
   for (i = 0; i < 8192; i++) m->dir[i] = 32768;
   for (q = 0; q < T6_NC; q++)
-    for (i = 0; i < 8 << bits; i++) m->tb[q][i] = 0x80000000u;
+    for (i = 0; i < (8 << bits) + T6_SPARE; i++) m->tb[q][i] = 0x80000000u;
   m->pm = (int8_t *)p;
   p += (int64_t)t->nfrags * 64;
   m->pcoded = p;
