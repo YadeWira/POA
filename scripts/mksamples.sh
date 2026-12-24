@@ -38,6 +38,9 @@ $F -f lavfi -i "testsrc2=size=160x128:rate=12" -t 2 -pix_fmt yuv444p -c:v libthe
 # theora_damaged.ogv: one second of lavfi's life, 160x128, with bits of a
 # frame flipped (and its page's CRC made good) so that the frame's list of
 # modes names one twice: such a frame cannot be written back
+# theora_badsetup.ogg: the Theora of theora_vorbis.ogv, with a base matrix
+# past the last one in its setup header, beside speex_16k.spx's stream:
+# format 6's reader refuses that setup and the older one takes it
 # cover art: a FLAC PICTURE block in base64 as METADATA_BLOCK_PICTURE
 $F -f lavfi -i "testsrc=s=300x300:d=1" -frames:v 1 "$D/cover.tmp.jpg"
 $F -f lavfi -i "testsrc2=s=160x160:d=1" -frames:v 1 "$D/cover.tmp.png"

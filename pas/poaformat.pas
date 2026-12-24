@@ -563,10 +563,10 @@ begin
   if (idx > 2) or (Length(pk) = 0) then Exit;
   if Format >= 6 then
   begin
-    { poath6 reads them itself, when the first frame comes }
+    { poath6 reads them itself, when the first frame comes. The older reader
+      has them too: it takes some damaged setups that poath6 refuses }
     if (idx = 0) and (TheoraHeaderType(@pk[0], Length(pk)) = $80) then States[k].ThId := pk
     else if (idx = 2) and (TheoraHeaderType(@pk[0], Length(pk)) = $82) then States[k].ThSu := pk;
-    Exit;
   end;
   with States[k] do
     if idx = 0 then
@@ -893,7 +893,10 @@ begin
     end;
     Inc(Stats.TheoraRawFrames);
   end;
-  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format in [3..5]) and States[k].ThReady then
+  { formats 3 to 5; and a stream whose setup poath6 refuses, written in the
+    format it would have without format 6 }
+  if (Streams[k].Codec = ocTheora) and (idx >= 3) and (Format >= 3) and States[k].ThReady and
+     ((Format < 6) or not Theora6(k).Ready) then
   begin
     if Ac.Encoding and (Length(pk) > 0) and (pk[0] and $80 = 0) then
       if TheoraRoundTrip(TheoraCoder(k), @pk[0], Length(pk)) then kind := KIND_THEORA;
