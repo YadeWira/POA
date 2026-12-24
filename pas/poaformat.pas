@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -163,6 +163,7 @@ type
     Th: TThSetup;               { Theora: the headers read (nil until the ident) }
     ThReady: Boolean;           { Theora: the setup read too }
     ThId, ThSu: TBytes;         { Theora, format 6: the two headers }
+    VbId, VbSu: TBytes;         { Vorbis, format 6: the same }
     Sx: TSxSetup;               { Speex: what its header says }
     SxReady: Boolean;           { Speex: the header read }
     Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
@@ -175,6 +176,8 @@ type
     Side: TSideModels;
     Vm: TVbModel;
     VmSrc: TVbModelSource;
+    V6: TVb6;                   { format 6's Vorbis: the model, and the setup of stream V6k }
+    V6k: Integer;
     Om: TOpModel;
     Oc: TOpCoder;
     Tm: TThModel;
@@ -223,6 +226,8 @@ type
     procedure CodeTheora(k: Integer; var pk: TPacket);
     procedure CodeTheora6(k: Integer; var pk: TPacket);
     function Theora6(k: Integer): TTh6;
+    procedure CodeVorbis6(k: Integer; var pk: TPacket);
+    function Vorbis6(k: Integer): TVb6;
     function TheoraCoder(k: Integer): TThCoder;
     procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeSpeex(k: Integer; var pk: TPacket);
@@ -262,6 +267,7 @@ var k: SizeInt;
 begin
   Tc.Free;
   T6.Free;
+  V6.Free;
   SpxC.Free;
   SpxM.Free;
   FlC.Free;
@@ -300,9 +306,15 @@ begin
              Vs := Default(TVorbisSetup);
              VorbisReadIdent(pk, 0, Length(pk), Vs);
              PrevBlock := 0;
+             VbId := pk;
            end;
-        5: VorbisReadSetup(pk, 0, Length(pk), Vs);
+        5: begin
+             VorbisReadSetup(pk, 0, Length(pk), Vs);
+             VbSu := pk;
+           end;
       end;
+      { format 6 reads them itself, when an audio packet comes }
+      V6k := -1;
       Exit;
     end;
     if not Vs.HaveSetup then Exit;
@@ -682,6 +694,37 @@ begin
   Inc(Stats.TheoraFrames);
 end;
 
+{ Format 6's Vorbis model, with stream k's headers read. }
+function TCoder.Vorbis6(k: Integer): TVb6;
+begin
+  if (V6 = nil) or (V6k <> k) then
+  begin
+    if V6 = nil then V6 := TVb6.Create;
+    V6.SetHeaders(States[k].VbId, States[k].VbSu);
+    V6k := k;
+  end;
+  Result := V6;
+end;
+
+{ Format 6: a Vorbis packet that Check took, whole. }
+procedure TCoder.CodeVorbis6(k: Integer; var pk: TPacket);
+var
+  n: LongInt;
+  p: PByte;
+begin
+  if Ac.Encoding then V6.Encode(Ac, pk)
+  else
+  begin
+    n := V6.Decode(Ac, p);
+    if QWord(n) > Budget then raise EPoaFormat.Create('damaged stream (Vorbis length)');
+    Dec(Budget, n);
+    pk := nil;
+    SetLength(pk, n);
+    Move(p^, pk[0], n);
+  end;
+  Inc(Stats.VorbisEvents);
+end;
+
 { The Speex reader, set to stream k's header. }
 function TCoder.SpeexCoder(k: Integer): TSxCoder;
 begin
@@ -938,7 +981,19 @@ begin
     end;
     if (Length(pk) > 0) and (pk[0] = $FF) then Inc(Stats.FlacRawFrames);
   end;
-  if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
+  { Vorbis: format 6's model; a stream whose setup it refuses, and the
+    older formats, theirs }
+  if (Streams[k].Codec = ocVorbis) and s^.HaveSetup and (Format >= 6) and not Plugin and Vorbis6(k).Ready then
+  begin
+    NeedFormat := 6;
+    if Ac.Encoding and (Length(pk) > 0) and V6.Check(pk) then kind := KIND_VORBIS;
+    if Side.CodeFlag(Ac, kind, 1) <> 0 then
+    begin
+      CodeVorbis6(k, pk);
+      Exit;
+    end;
+  end
+  else if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
     if Ac.Encoding then
       if (Length(pk) > 0) and ((pk[0] and 1) = 0) and not RawAudio and
@@ -1578,7 +1633,7 @@ begin
   if cd.Native then Exit(5);
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
-      ocTheora: Exit(6);
+      ocTheora, ocVorbis: Exit(6);
       ocFlac: Result := 5;
       ocSpeex: if Result < 3 then Result := 3;
       ocOpus:

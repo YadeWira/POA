@@ -1409,3 +1409,8 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
 /* Theora */
 #include "poath6.h"
 #include "poath6m.h"
+
+/* format 6's Vorbis packets (poavb6.pas) */
+#include "poavb6.h"
+#include "poavb6m.h"
+#include "poavb6c.h"
