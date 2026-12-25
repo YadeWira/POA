@@ -78,6 +78,11 @@ typedef struct O6M {
   int32_t gain, on, off;
   uint32_t thq[2][1 << O6_TB]; /* the angles, by the last ones as they were */
   int32_t thl; /* the frame's last */
+  uint16_t seen[1 << 16]; /* the bands lately coded, hashed: one that comes again... */
+  int32_t sn; /* ...raises this, and turns the exact contexts on */
+  uint32_t sq[1 << O6_TB]; /* the signs, by the bands as they were */
+  uint32_t rd[2][8 * 16]; /* how often the exact contexts are right, signs and pulses: by count and run */
+  int32_t rn[2]; /* right in a row */
   uint32_t spl[1616], spv[202 * 27]; /* the signs by place, and by the ones before */
   uint32_t fb[4096], tq[3][1 << O6_TB];
   uint32_t rp[8 * 4 * 8], rs[8 * 4 * 4];

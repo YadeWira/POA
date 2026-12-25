@@ -650,10 +650,11 @@ void poa_o6_sksign(O6M *M, ArCore *a, int32_t j, int32_t info, int32_t icdf0, in
 
 /* a pulse's sign: how it went with the other half's (xo, where that has a
    pulse), what the place and the signs before it say, and the last time's
-   (ls, 0: none; rs: its counter) */
+   (ls, 0: none; rs: its counter), and what it was after the same band as this
+   (lq, 0: not asked) */
 static __attribute__((noinline)) int32_t o6_sign(O6M *M, ArCore *a, const int32_t *y, int32_t sl, int32_t off,
                                                  int32_t j, int32_t mag, int32_t neg, int32_t xo, int32_t at,
-                                                 int32_t ls, uint32_t *rs, int32_t set)
+                                                 int32_t ls, uint32_t *rs, int32_t set, uint32_t *lq)
 {
   int32_t pc = 0, sg = 0, rel = 0, t2, p1, s_, u, pp, same, q;
   uint32_t *s1 = 0, *s2 = 0, *s3, *s4;
@@ -694,6 +695,14 @@ static __attribute__((noinline)) int32_t o6_sign(O6M *M, ArCore *a, const int32_
     q = M->st16[(*rs & 65535) ? *rs >> 20 : 2048];
     tx[7] = (int16_t)((ls < 0) != sg ? -q : q);
   }
+  uint32_t *rq = 0;
+  int32_t lb = 0;
+  if (lq && (*lq & 65535)) {
+    lb = (*lq >> 31) != 0;
+    rq = M->rd[0] + o6_min((int32_t)(*lq & 65535), 7) * 16 + M->rn[0];
+    q = (*rq & 65535) ? M->st16[*rq >> 20] : 0;
+    if (!ls || v6_iab(q) > v6_iab(tx[7])) tx[7] = (int16_t)(lb == !sg ? q : -q);
+  }
   s_ = v6_clp(v6_dot(tx, w, 8) >> 14, -2047, 2047);
   pp = O6SQ(s_);
   p1 = v6_clp(sg ? 65536 - pp : pp, 64, 65472);
@@ -707,6 +716,11 @@ static __attribute__((noinline)) int32_t o6_sign(O6M *M, ArCore *a, const int32_
   o6_upd(M, s3, u, 32768, 250);
   o6_upd(M, s4, u, 32768, 250);
   if (ls) o6_upd(M, rs, u == (ls > 0), 32768, 250);
+  if (rq) {
+    o6_upd(M, rq, u == lb, 32768, 250);
+    M->rn[0] = u == lb ? o6_min(M->rn[0] + 1, 15) : M->rn[0] >> 2;
+  }
+  if (lq) o6_upd(M, lq, u, 32768, 250);
   return !u;
 }
 void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
@@ -821,6 +835,15 @@ void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
           const int32_t kx = (int32_t)(x & 65535), qx = M->st16[x >> 20];
           st[16 + sa] = (int16_t)(kx == 0 ? 0 : kx < 4 ? (qx - prior) * kx / 4 : qx - prior);
         }
+        uint32_t *rq = 0;
+        int32_t lb = 0;
+        st[19] = 0;
+        if (xt && (tq[2][t] & 65535)) {
+          lb = (tq[2][t] >> 31) != 0;
+          rq = M->rd[1] + o6_min((int32_t)(tq[2][t] & 65535), 7) * 16 + M->rn[1];
+          q = (*rq & 65535) ? M->st16[*rq >> 20] : 0;
+          st[19] = (int16_t)(lb ? q : -q);
+        }
         sa = v6_clp(v6_dot(st, w0, ni) >> 14, -2047, 2047);
         sb = v6_clp(v6_dot(st, w1, ni) >> 14, -2047, 2047);
         fs = (sa + sb) >> 1;
@@ -838,6 +861,10 @@ void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
         o6_upd(M, tb + t, bit, O6SQ(prior), 250);
         for (sa = 0; sa < 3 && xt; sa++) o6_upd(M, tq[sa] + t, bit, O6SQ(prior), 250);
         if (rp) o6_upd(M, rp, bit, 32768, 250);
+        if (rq) {
+          o6_upd(M, rq, bit == lb, 32768, 250);
+          M->rn[1] = bit == lb ? o6_min(M->rn[1] + 1, 15) : M->rn[1] >> 2;
+        }
         if (!bit) break;
       }
       mag = m;
@@ -845,7 +872,8 @@ void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
     if (mag > 0) {
       const int32_t ls = rep ? ly[j] : 0;
       bit = o6_sign(M, a, y, sl, off, j, mag, enc ? y[j] < 0 : 0, oth ? M->x.xc[!sl][off + j] : 0,
-                    at + j + sc * 808, ls, M->rs + (hs * 4 + o6_min(miss, 3)) * 4 + sgr, ls ? 1 + hs : 0);
+                    at + j + sc * 808, ls, M->rs + (hs * 4 + o6_min(miss, 3)) * 4 + sgr, ls ? 1 + hs : 0,
+                    xt ? M->sq + (v6_h3(lh, (uint32_t)j, (uint32_t)mag) >> (32 - O6_TB)) : 0);
       if (ls) sgr = bit != (ls < 0);
       y[j] = bit ? -mag : mag;
     } else y[j] = 0;
@@ -859,6 +887,18 @@ void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
   for (j = 0; j < n; j++) ly[j] = (int16_t)y[j];
   M->ln[sc][at] = (uint8_t)n;
   M->hit += ((rep && !miss ? 255 : 0) - M->hit) >> 3;
+  if (k >= 4) { /* a band that comes again as it was: the exact contexts, for a while */
+    uint32_t h = (uint32_t)(at + sc * 1024);
+    uint16_t *sn;
+    for (j = 0; j < n; j++) h = (h ^ (uint32_t)(y[j] + 128)) * 0x85EBCA6Bu, h ^= h >> 15;
+    h *= 0x9E3779B1u;
+    sn = M->seen + (h >> 16);
+    if (*sn == (uint16_t)(h | 1)) {
+      if (M->sn < 64) M->sn += 4;
+    } else if (M->sn > 0) M->sn--;
+    *sn = (uint16_t)(h | 1);
+    if (M->sn >= 32) M->on = 4096;
+  }
   if (xt) {
     M->gain += (won / k - M->gain) >> 7;
     if (M->gain > O6_WORTH) M->on = o6_min(M->on + 1, 4096);
