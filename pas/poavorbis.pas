@@ -861,6 +861,18 @@ begin
   Result := Br.Eop;
 end;
 
+{ Whether the reader has room for the amplitudes of the floors of
+  type 0 (32 bits; the format allows 63): if not, the packets go as bytes. }
+function ReadableAmps(const s: TVorbisSetup): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to High(s.Floors) do
+    if (s.Floors[i].FType = 0) and (s.Floors[i].F0.AmpBits > 32) then Exit;
+  Result := True;
+end;
+
 function VorbisReadAudio(const s: TVorbisSetup; const a: TBytes; first, len: SizeInt;
   var p: TVbPacket): TVbStatus;
 var
@@ -870,6 +882,7 @@ begin
   p.TailPos := 0;
   p.TailBits := 0;
   if not s.HaveSetup or (len = 0) then Exit(vsNotAudio);
+  if not ReadableAmps(s) then Exit(vsBadMode);
   src := TVbBitSource.Create;
   try
     src.Setup := @s;
