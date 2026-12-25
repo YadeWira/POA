@@ -38,6 +38,8 @@ $F -f lavfi -i "testsrc2=size=160x128:rate=12" -t 2 -pix_fmt yuv444p -c:v libthe
 # theora_damaged.ogv: one second of lavfi's life, 160x128, with bits of a
 # frame flipped (and its page's CRC made good) so that the frame's list of
 # modes names one twice: such a frame cannot be written back
+# vorbis_9ch.ogg: vorbis_click.ogg with 9 channels in its first header:
+# more than format 6's reader takes, so the older one has it
 # theora_badsetup.ogg: the Theora of theora_vorbis.ogv, with a base matrix
 # past the last one in its setup header, beside speex_16k.spx's stream:
 # format 6's reader refuses that setup and the older one takes it

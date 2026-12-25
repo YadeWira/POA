@@ -6,6 +6,7 @@
    platform (the Pascal stays: the tests' statistics run it); FreePascal
    makes slow code of these loops (Vorbis: 30% of the time). No library
    and no runtime: built by pas/build_c.sh as PJA's C is. */
+#include <stddef.h>
 #include <stdint.h>
 
 #define VB_IN 12

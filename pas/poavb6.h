@@ -394,7 +394,7 @@ static int v6_setup(V6Setup *s, const uint8_t *p, int n)
     V6Res *q = &s->res[i];
     int casc[64];
     V6Book *cb;
-    int64_t pw;
+    int32_t pw;
     q->type = v6_bits(&r, 16);
     if (q->type > 2) return 0;
     q->begin = v6_bits(&r, 24);
@@ -422,7 +422,7 @@ static int v6_setup(V6Setup *s, const uint8_t *p, int n)
       if (pw > 65536) break;
     }
     if (cb->dims <= 8 && pw <= 65536 && cb->entries <= pw) {
-      int64_t qq = pw;
+      int32_t qq = pw;
       for (j = 0; j < cb->dims; j++) {
         qq /= q->ncls;
         V6_NEW(q->mass[j], pw / qq * 8);
@@ -500,7 +500,8 @@ static int v6_room(V6Setup *s)
     }
     for (j = 0; j < m->sub; j++) {
       const V6Res *q = &s->res[m->sres[j]];
-      int64_t L = s->b1 / 2, parts, v = 0;
+      int64_t parts, v = 0;
+      int32_t L = s->b1 / 2;
       int nc = 0;
       for (c = 0; c < s->ch; c++) nc += m->mux[c] == j;
       if (q->type == 2) {

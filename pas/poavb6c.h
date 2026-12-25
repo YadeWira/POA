@@ -160,12 +160,14 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
 #include "poavb6w.h"
 static int16_t v6_prio(const V6M *M, uint64_t a, uint64_t b)
 {
+  int k;
   if (!b) return M->st16[4095];
-  while ((a | b) >> 50) {
-    a >>= 1;
-    b >>= 1;
-  }
-  return M->st16[v6_clp((int32_t)((a << 12) / (a + b)), 1, 4095)];
+  /* to 20 bits: a division of 32 (one of 64 is a library call where the machine has 32) */
+  k = 64 - __builtin_clzll(a | b);
+  k = k > 19 ? k - 19 : 0;
+  a >>= k;
+  b >>= k;
+  return M->st16[v6_clp((int32_t)(((uint32_t)a << 12) / (uint32_t)(a + b)), 1, 4095)];
 }
 /* what a grid book's lengths say of each decision (poacore.c, poa_v6_prior) and the rank nearest a value */
 static int v6_prior(const V6M *M, V6Setup *s, V6Book *b, int64_t *left)
@@ -261,7 +263,7 @@ static int64_t ilog2q(uint64_t v)
 }
 static void v6_tabs(V6M *M)
 {
-  int i;
+  int i, k;
   const int64_t LN2 = 2977044472ll;
   uint64_t e = 1ull << 40; /* ln 2 in 1/2^32; e = exp(-i / 256) in 1/2^40 */
   for (i = 0; i < 4096; i++) {
@@ -272,8 +274,16 @@ static void v6_tabs(V6M *M)
   }
   /* p and 1 - p at i / 256 from the middle; exp(-1/256) = 4278222848.7 / 2^32 */
   for (i = 0; i <= 2048; i++) {
-    uint64_t up = ((1ull << 57) / (((1ull << 40) + e) >> 0) + 1) >> 1;
-    int32_t p = v6_clp((int32_t)up, 16, 65520);
+    /* 2^57 / (2^40 + e), bit by bit, halved and rounded */
+    uint64_t up = 0, rest = 1ull << 57;
+    int32_t p;
+    for (k = 17; k >= 0; k--)
+      if (rest >= ((1ull << 40) + e) << k) {
+        rest -= ((1ull << 40) + e) << k;
+        up |= 1ull << k;
+      }
+    up = (up + 1) >> 1;
+    p = v6_clp((int32_t)up, 16, 65520);
     if (i < 2048) M->sq16[2048 + i] = (uint16_t)p;
     M->sq16[2048 - i] = (uint16_t)v6_clp((int32_t)(65536 - up), 16, 65520);
     e = (e >> 8) * 4278222849ull >> 24;
@@ -449,8 +459,8 @@ V6_INL uint32_t v6_magq(int32_t m)
 /* ---- earlier packets ---- */
 /* the K nearest by floors (sg) or, with sc, by floors and classes: the floors' distances are kept in hd as
    far as fstop. The newest first; an equal one that is older does not go in, so it ends when none can be
-   nearer. What it compares is limited by what the packets take to code: near-silent ones, by the million,
-   cost little more than their symbols */
+   nearer. What it compares is limited by the symbols the packets have: tiny ones, by the million, do not
+   take many times what their symbols do */
 static int v6_find(V6M *M, const uint8_t *sg, const uint8_t *sc, int kind, int prefer, int K, int *ref,
                    int *sco)
 {
@@ -626,7 +636,7 @@ static int v6_ok(const V6Setup *s)
   if (!s->ok || s->ch > V6_MAXC || s->b1 > 2 * V6_HN) return 0;
   for (i = 0; i < s->nres; i++) {
     const V6Res *q = &s->res[i];
-    int64_t L = (int64_t)s->b1 / 2 * s->ch;
+    int32_t L = s->b1 / 2 * s->ch;
     if (q->end < L) L = q->end;
     if (!q->mass[0] || s->bk[q->cbook].dims > 8 || s->bk[q->cbook].entries < 1 ||
         (L > q->begin && (L - q->begin) / q->psz + 8 > V6_CLSN - 16))
@@ -666,7 +676,7 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
   const int enc = a->enc;
   int kind;
   V6Syms *const y = &s->y;
-  int p = 0, mode, bf, N, c, i, j, k, nz[V6_MAXC], sm, cand;
+  int p = 0, mode, bf, N, c, i, j, k, nz[V6_MAXC], sm, cand, any;
   const V6Map *m;
   uint32_t cx[V6_OC], v;
   uint8_t sg[V6_SGN] V6_AL;
@@ -877,8 +887,10 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
       nz[c] = 1;
     }
   }
-  /* the packets whose floors are the nearest: for the classes */
-  {
+  for (c = any = 0; c < s->ch; c++) any |= nz[c];
+  /* the packets whose floors are the nearest: for the classes. A silent packet has none to code */
+  M->fkn = 0;
+  if (any) {
     int rf[V6_KR], so[V6_KR];
     M->fkn = v6_find(M, sg, 0, kind, cand, V6_FKR, rf, so);
     if (M->fkn) cand = rf[0];
@@ -993,10 +1005,10 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
         for (i = 0; i < w && i < R[r].parts; i++)
           sg[64 + (r + c) * 32 + i] = (uint8_t)(M->cls[R[r].chs[c]][8 + i] * 6);
     }
-    {
+    M->kcur = 0;
+    if (any) {
       int sco[V6_KR];
       M->kn = v6_find(M, sg, sg + V6_SGN / 2, kind, cand, V6_KR, M->kref, sco);
-      M->kcur = 0;
       M->hr = !M->kn || sco[0] >= 200 ? 40 : sco[0] < 8 ? 230 : 128;
     }
     for (k = 0; k < M->kn; k++) {
@@ -1140,7 +1152,7 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
       for (i = 0; i < 65; i++) b[i] = M->fl[c].used ? (uint8_t)M->fl[c].fin[i] : 0;
     for (c = 0; c < s->ch; c++, b += np) v6_copy(b, M->cls[c] + 8, (size_t)np);
     for (c = 0; c < s->ch; c++, b += n) v6_copy(b, M->q8[c] + V6_PAD, (size_t)n);
-    M->rlast = M->kn ? M->kref[M->kcur] : -1;
+    M->rlast = M->kn ? M->kref[M->kcur] : any ? -1 : cand;
     M->nh++;
     if (M->hlo < M->nh - V6_HMAX + 1) M->hlo = M->nh - V6_HMAX + 1;
     while (M->hlo < M->nh && M->head - M->hp[M->hlo & (V6_HMAX - 1)].off > (1u << V6_RINGB)) M->hlo++;

@@ -21,8 +21,8 @@
 #define V6_RINGB 22 /* log2 of the bytes kept of earlier packets */
 #define V6_HMAX 8192 /* packets kept */
 #define V6_CRMAX (1 << 18) /* the search's credit: at most, and a packet's */
-#define V6_CRPK 16384
-#define V6_CRSYM 64
+#define V6_CRPK 1024
+#define V6_CRSYM 256
 V6_INL void v6_zero(void *p, int64_t n)
 {
   uint8_t *d = (uint8_t *)p;
