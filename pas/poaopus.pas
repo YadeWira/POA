@@ -70,17 +70,26 @@ type
   { what the SILK reader remembers for format 6's model, by channel }
   TSkHist = record
     HGainAt: array[0..3] of LongInt;   { this frame's gains }
-    HG, HDG, HSig, HCb1, HLag, HContour, HPer: LongInt;
+    HLagHi, HLagLo, HG, HDG, HSig, HCb1, HLag, HContour, HPer: LongInt;
     HLtp: array[0..3] of LongInt;
     HIx: array[0..15] of LongInt;
     HQ: array[0..639] of LongInt;     { magnitudes: the last frame, this one }
     HSums: array[0..39] of LongInt;   { the blocks' sums: the last frame, this one }
-    HLagHi, HLagLo: LongInt;
   end;
 
+const
+  { the bytes of a TSkHist before its magnitudes: what the indices say }
+  SK_IDX = (4 + 9 + 4 + 16) * SizeOf(LongInt);
+
+type
   TOpCoder = class
   public
-    Sk: array[0..1] of TSkHist;
+    { SILK's histories: of each channel's frames, then of its LBRR ones; the
+      last packet's frames, which the LBRR ones repeat; what tells the LBRR
+      contexts from the others }
+    Sk: array[0..3] of TSkHist;
+    SkOld: array[0..1, 0..2] of TSkHist;
+    Salt: LongWord;
     { the contexts of the next symbol, when its reader has better ones }
     NCx: LongInt;
     Cx: array[0..5] of LongWord;
@@ -252,6 +261,7 @@ end;
 procedure TOpCoder.Ctx6(a, b, c, d, e, f: LongInt);
 begin
   NCx := 6; Cx[0] := LongWord(a); Cx[1] := LongWord(b); Cx[2] := LongWord(c); Cx[3] := LongWord(d); Cx[4] := LongWord(e); Cx[5] := LongWord(f);
+  if Salt <> 0 then for a := 0 to 5 do Cx[a] := Cx[a] xor Salt;
   FillChar(Nx, SizeOf(Nx), 0);
 end;
 

@@ -121,8 +121,17 @@ var
   sel, cdf: PByte;
   pg, dg, g, hi, lo, j, p1, p2, same: Integer;
 begin
-  m := (C.Ox <> nil) and not lbrr;
-  with C.Sk[n] do
+  { a packet of one frame: the last symbols themselves say it better }
+  m := (C.Ox <> nil) and (not lbrr or (S.Frames > 1));
+  C.Salt := LongWord(Ord(lbrr)) * $9E370000;
+  if m and lbrr then
+  begin
+    { the frame it repeats, as the last packet had it }
+    with C.Sk[n + 2] do begin pg := HG; dg := HDG; end;
+    Move(C.SkOld[n, frame], C.Sk[n + 2], SK_IDX);
+    if cond = COND_COND then with C.Sk[n + 2] do begin HG := pg; HDG := dg; end;
+  end;
+  with C.Sk[n + 2 * Ord(lbrr)] do
   begin
   if m then C.Ctx6(HSig, HSig * 64 + frame, HSig * 128 + IMin2(HG, 63), S.Vad[n, frame] * 8 + frame, HPer * 4 + HSig, IMin2(HSums[19] , 20));
   if lbrr or (S.Vad[n, frame] <> 0) then
@@ -321,8 +330,8 @@ var
   q: array[0..MAX_BLOCKS * SHELL_LEN - 1] of Integer;
   icdf: array[0..1] of Byte;
 begin
-  m := (C.Ox <> nil) and not lbrr; ty := sig * 2 + qo;
-  if m then with C.Sk[n] do
+  m := (C.Ox <> nil) and (not lbrr or (S.Frames > 1)); ty := sig * 2 + qo;
+  if m then with C.Sk[n + 2 * Ord(lbrr)] do
   begin
     s1 := 0; for i := 10 to 19 do Inc(s1, HSums[i]);
     C.Ctx6(ty, ty * 64 + IMin2(s1 div 4, 63), IMin2(s1 div 8, 63), ty * 64 + HGainAt[0], ty * 64 + IMin2(63, IMax2(0, HGainAt[1] - HGainAt[0] + 32)), IMin2(HSums[19], 20));
@@ -334,7 +343,7 @@ begin
   for i := 0 to iter - 1 do
   begin
     nls[i] := 0;
-    if m then with C.Sk[n] do
+    if m then with C.Sk[n + 2 * Ord(lbrr)] do
     begin
       { HSums[20 + i]: this frame's; before them the last frame's }
       s1 := HSums[19 + i]; s2 := HSums[18 + i]; s3 := HSums[17 + i];
@@ -354,15 +363,15 @@ begin
       else
         sum[i] := C.IcdfP(oeSkBlockMore, nls[i], 0, @SILK_PULSES_PER_BLOCK_ICDF[9 * 18], 18, 8);
     end;
-    if m then C.Sk[n].HSums[20 + i] := sum[i];
+    if m then C.Sk[n + 2 * Ord(lbrr)].HSums[20 + i] := sum[i];
   end;
   for i := 0 to iter - 1 do
   begin
     if i + 1 < iter then nx := sum[i + 1] else nx := sum[i];
-    if sum[i] > 0 then Shell(C, S, n, q, i * SHELL_LEN, sum[i], nx, ty, m)
-    else for k := 0 to SHELL_LEN - 1 do begin q[i * SHELL_LEN + k] := 0; if m then C.Sk[n].HQ[320 + i * SHELL_LEN + k] := 0; end;
+    if sum[i] > 0 then Shell(C, S, n + 2 * Ord(lbrr), q, i * SHELL_LEN, sum[i], nx, ty, m)
+    else for k := 0 to SHELL_LEN - 1 do begin q[i * SHELL_LEN + k] := 0; if m then C.Sk[n + 2 * Ord(lbrr)].HQ[320 + i * SHELL_LEN + k] := 0; end;
   end;
-  if m then with C.Sk[n] do
+  if m then with C.Sk[n + 2 * Ord(lbrr)] do
   begin
     { this frame ends where the next begins }
     for k := 319 downto 0 do if k >= 320 - iter * 16 then HQ[k] := HQ[k + iter * 16] else HQ[k] := 0;
@@ -445,6 +454,7 @@ begin
         if (i > 0) and (S.Lbrr[n, i - 1] <> 0) then cond := COND_COND else cond := COND_INDEP;
         Indices(C, S, n, i, True, cond, sig, qo);
         Pulses(C, S, n, sig, qo, True);
+        C.Salt := 0;
       end;
   prevOnlyMid := 0;
   for i := 0 to S.Frames - 1 do
@@ -462,7 +472,9 @@ begin
         else if (n > 0) and (prevOnlyMid <> 0) then cond := COND_INDEP_NO_LTP
         else cond := COND_COND;
         Indices(C, S, n, i, False, cond, sig, qo);
+        C.Salt := 0;
         Pulses(C, S, n, sig, qo, False);
+        if C.Ox <> nil then Move(C.Sk[n], C.SkOld[n, i], SizeOf(TSkHist));
       end;
     prevOnlyMid := onlyMid;
   end;

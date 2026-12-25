@@ -7,9 +7,10 @@
 #define O6_N5 16
 #define O6_C9 8 /* of the rest */
 #define O6_N9 24
-#define O6_TB 14 /* log2 of a table's counters */
+#define O6_TB 18 /* log2 of a table's counters */
 #define O6_NP 24 /* the pulses' inputs and weight sets */
 #define O6_WORTH 1400 /* 1/65536 of a decision, a pulse */
+#define O6_SR 40 /* the signs' weights' rate */
 #define O6_SP 1408
 #define O6_VK 130
 typedef struct {
@@ -61,7 +62,7 @@ typedef struct O6M {
   int16_t w5[2][1024 * O6_N5] V6_AL, w9[2][4096 * O6_N9] V6_AL;
   uint16_t a9[33 * 4096];
   uint8_t c5[2][1024], c9[2][4096], cp[2][O6_SP];
-  int16_t wp[2][O6_SP * O6_NP] V6_AL, sw[64 * 8] V6_AL;
+  int16_t wp[2][O6_SP * O6_NP] V6_AL, sw[80 * 8] V6_AL;
   uint16_t ap[33 * 1024];
   uint32_t tp[4 * 2 * 800], sg[2][8192], sksg[64];
   int16_t shp[4][17][32]; /* the shell splits' original pdf, by node */
@@ -77,6 +78,7 @@ typedef struct O6M {
   int32_t gain, on, off;
   uint32_t thq[2][1 << O6_TB]; /* the angles, by the last ones as they were */
   int32_t thl; /* the frame's last */
+  uint32_t spl[1616], spv[202 * 27]; /* the signs by place, and by the ones before */
   uint32_t fb[4096], tq[3][1 << O6_TB];
   uint32_t rp[8 * 4 * 8], rs[8 * 4 * 4];
   O6S s;
