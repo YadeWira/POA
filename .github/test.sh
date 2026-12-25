@@ -17,6 +17,16 @@ step() {
   "$@" > "$OUT/step.txt" 2>&1 || { cat "$OUT/step.txt"; echo "FAIL: $*"; exit 1; }
   tail -1 "$OUT/step.txt"
 }
+# steps that do not depend on each other, one a line, $JOBS at once: each
+# one's last line as it ends, and the whole output of one that fails
+JOBS=${JOBS:-4}
+export OUT T
+steps() {
+  rm -rf "$OUT/steps"; mkdir -p "$OUT/steps"
+  tr '\n' '\0' | xargs -0 -P "$JOBS" -n 1 sh -c '
+    o="$OUT/steps/$$.txt"
+    if sh -c "$1" > "$o" 2>&1; then tail -1 "$o"; else cat "$o"; echo "FAIL: $1"; exit 1; fi' sh
+}
 # the plugin and libpoa build beside the first tests (each compiles PJA's
 # and PPA's C again, minutes on one core); waited for where they are used
 sh pas/plugin/build.sh "$OUT/plugin" > "$OUT/plugin.log" 2>&1 & BPLUGIN=$!
@@ -27,42 +37,44 @@ sh pas/plugin/build.sh "$OUT/plugin" > "$OUT/plugin.log" 2>&1 & BPLUGIN=$!
   case ${CC:-} in /*) PATH=$(dirname "$CC"):$PATH; export PATH ;; esac
   exec sh pas/lib/build.sh "$OUT/lib"
 ) > "$OUT/lib.log" 2>&1 & BLIB=$!
-step "$T/test_blake3" pas/tests/kat.txt
-step "$T/test_side"
-step "$T/test_ogg" tests/ogg/*
-step "$T/test_vorbis" tests/ogg/*.og?
-step "$T/test_vbmodel" tests/ogg/*.og?
-# the Vorbis model's bit in C (poacore.c) and in Pascal: the same streams
-VC=$("$T/test_vbmodel" tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_51.ogg | tail -1)
-VP=$(VBNOC=1 "$T/test_vbmodel" tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_51.ogg | tail -1)
-[ "$VC" = "$VP" ] || { echo "FAIL: the Vorbis bit in C ($VC) and in Pascal ($VP) differ"; exit 1; }
-echo "the Vorbis bit in C and in Pascal: $VC"
-step "$T/test_opus" tests/ogg/*.opus
-step "$T/test_silk" tests/ogg/*.opus
-step "$T/test_opmodel" tests/ogg/*.opus
-step "$T/test_theora" tests/ogg/*.ogv
-step "$T/test_thmodel" tests/ogg/*.ogv
-step "$T/test_th6" tests/ogg/*.ogv
-step "$T/test_vb6" tests/ogg/vorbis_*.ogg tests/ogg/theora_vorbis.ogv
-# format 6's models with vectors and in plain C: the same streams
-VC=$("$T/test_th6" tests/ogg/*.ogv | tail -1)
-VP=$("$T/test_th6s" tests/ogg/*.ogv | tail -1)
-[ "$VC" = "$VP" ] || { echo "FAIL: with vectors ($VC) and without them ($VP) differ"; exit 1; }
-VC=$("$T/test_vb6" tests/ogg/vorbis_*.ogg | tail -1)
-VP=$("$T/test_vb6s" tests/ogg/vorbis_*.ogg | tail -1)
-[ "$VC" = "$VP" ] || { echo "FAIL: with vectors ($VC) and without them ($VP) differ"; exit 1; }
-echo "format 6 with vectors and in plain C: the same"
-step "$T/test_speex" tests/ogg/*.spx
-step "$T/test_sxmodel" tests/ogg/*.spx
-step "$T/test_flac" tests/ogg/*.oga
-step "$T/test_flmodel" tests/ogg/*.oga
-# the check beside the encoder: the same .poa, a flipped bit always found
-# (a file of each kind; slow with the checks on)
-step "$T/test_pipe" tests/ogg/vorbis_click.ogg tests/ogg/vorbis_cover_jpeg.ogg tests/ogg/opus_16k_mono.opus tests/ogg/speex_16k.spx tests/ogg/theora_vorbis.ogv tests/ogg/flac_covers.oga tests/ogg/flac_native_id3.flac
-step "$T/test_poa1" -seg "$OUT/seg" tests/ogg/*
-step env POA="$OUT/poa" pas/tests/cli.sh
-step "$OUT/poa" selftest
-step env POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
+# same: two programs that must say the same of the same files
+cat > "$OUT/same.sh" <<'EOS'
+A=$1; B=$2; shift 2
+VA=$(eval "$A" '"$@"' | tail -1); VB=$(eval "$B" '"$@"' | tail -1)
+[ -n "$VA" ] && [ "$VA" = "$VB" ] || { echo "$A ($VA) and $B ($VB) differ"; exit 1; }
+echo "$A and $B, the same: $VA"
+EOS
+# - the Vorbis model's bit in C (poacore.c) and in Pascal: the same streams
+# - format 6's models with vectors and in plain C: the same streams
+# - test_pipe, the check beside the encoder: the same .poa, a flipped bit
+#   always found (a file of each kind; slow with the checks on)
+steps <<'EOS' || exit 1
+"$T/test_blake3" pas/tests/kat.txt
+"$T/test_side"
+"$T/test_ogg" tests/ogg/*
+"$T/test_vorbis" tests/ogg/*.og?
+"$T/test_vbmodel" tests/ogg/*.og?
+sh "$OUT/same.sh" "$T/test_vbmodel" "VBNOC=1 $T/test_vbmodel" tests/ogg/vorbis_q3_8000_mono.ogg tests/ogg/vorbis_51.ogg
+"$T/test_opus" tests/ogg/*.opus
+"$T/test_silk" tests/ogg/*.opus
+"$T/test_opmodel" tests/ogg/*.opus
+"$T/test_theora" tests/ogg/*.ogv
+"$T/test_thmodel" tests/ogg/*.ogv
+"$T/test_th6" tests/ogg/*.ogv
+"$T/test_vb6" tests/ogg/vorbis_*.ogg tests/ogg/theora_vorbis.ogv
+sh "$OUT/same.sh" "$T/test_th6" "$T/test_th6s" tests/ogg/*.ogv
+sh "$OUT/same.sh" "$T/test_vb6" "$T/test_vb6s" tests/ogg/vorbis_*.ogg
+"$T/test_speex" tests/ogg/*.spx
+"$T/test_sxmodel" tests/ogg/*.spx
+"$T/test_flac" tests/ogg/*.oga
+"$T/test_flmodel" tests/ogg/*.oga
+"$T/test_pipe" tests/ogg/vorbis_click.ogg tests/ogg/vorbis_cover_jpeg.ogg tests/ogg/opus_16k_mono.opus tests/ogg/speex_16k.spx
+"$T/test_pipe" tests/ogg/theora_vorbis.ogv tests/ogg/flac_covers.oga tests/ogg/flac_native_id3.flac
+"$T/test_poa1" -seg "$OUT/seg" tests/ogg/*
+POA="$OUT/poa" pas/tests/cli.sh
+"$OUT/poa" selftest
+POA="$OUT/poa" LC_ALL=C pas/tests/corpus.sh tests/ogg/*
+EOS
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) EXE=.exe ;; *) EXE= ;; esac
 echo "== the zpaq-std plugin"
 # it builds (pas/plugin/build.sh); on Linux, its ZPAQL decoder is the one
@@ -200,9 +212,8 @@ fi
 # the .poa of every sample, hashed
 D=$OUT/poas
 rm -rf "$D"; mkdir -p "$D"
-for f in tests/ogg/*; do
-  "$OUT/poa" a -q --no-sync "$f" -o "$D/$(basename "$f").poa"
-done
+export D
+printf '%s\0' tests/ogg/* | xargs -0 -P "$JOBS" -n 1 sh -c '"$OUT/poa" a -q --no-sync "$1" -o "$D/$(basename "$1").poa"' sh
 python3 -c '
 import hashlib, os, sys
 d = sys.argv[1]
