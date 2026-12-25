@@ -1262,64 +1262,50 @@ void poa_op_sym(O8Core *c, ArCore *a, OpCore *g)
   if (!enc) g->val = node - (1 << nb);
 }
 
-/* Opus's own numbering of the pulse vectors (poaopus.pas: NcwrsURow and
-   Cwrsi, Icwrs), u: k + 2 values of room */
-static inline void u_next(uint32_t *u, int32_t len, uint32_t u0)
+/* Opus's own numbering of the pulse vectors (poaopus.pas: Cwrsi, Icwrs).
+   U(n, k) of RFC 6716, 4.3.4.2, whole, made as the program starts; wraps
+   where no vector has that size. n up to 176, k to 130 */
+static uint32_t op_u[177][132];
+void poa_op_uinit(void)
 {
-  int32_t j;
-  uint32_t t;
-  for (j = 1; j < len; j++) { t = u[j] + u[j - 1] + u0; u[j - 1] = u0; u0 = t; }
-  u[len - 1] = u0;
+  int32_t n, k;
+  for (k = 1; k < 132; k++) { op_u[1][k] = 1; op_u[2][k] = (uint32_t)k * 2 - 1; }
+  for (n = 3; n < 177; n++)
+    for (k = 1; k < 132; k++) op_u[n][k] = op_u[n - 1][k] + op_u[n][k - 1] + op_u[n - 1][k - 1];
 }
 
-uint32_t poa_op_urow(int32_t n, int32_t k, uint32_t *u)
-{
-  int32_t i;
-  u[0] = 0; u[1] = 1;
-  for (i = 2; i <= k + 1; i++) u[i] = (uint32_t)i * 2 - 1;
-  for (i = 2; i < n; i++) u_next(u + 1, k + 1, 1);
-  return u[k] + u[k + 1];
-}
+/* how many vectors there are */
+uint32_t poa_op_urow(int32_t n, int32_t k) { return op_u[n][k] + op_u[n][k + 1]; }
 
-void poa_op_unrank(int32_t n, int32_t k, uint32_t i, int32_t *y, uint32_t *u)
+void poa_op_unrank(int32_t n, int32_t k, uint32_t i, int32_t *y)
 {
-  int32_t j, m, yj, s;
-  uint32_t p, t, u0;
+  int32_t j, yj, s;
   for (j = 0; j < n; j++) {
-    p = u[k + 1];
+    const uint32_t *r = op_u[n - j];
+    uint32_t p;
+    if (!k) { for (; j < n; j++) y[j] = 0; return; }
+    p = r[k + 1];
     s = i >= p ? -1 : 0;
     i -= p & (uint32_t)s;
     yj = k;
-    p = u[k];
-    while (p > i) p = u[--k];   /* u[0] = 0 ends it */
-    i -= p;
+    while (r[k] > i) k--;       /* r[0] = 0 ends it */
+    i -= r[k];
     yj -= k;
     y[j] = (yj + s) ^ s;
-    for (u0 = 0, m = 1; m < k + 2; m++) { t = u[m] - u[m - 1] - u0; u[m - 1] = u0; u0 = t; }
-    u[k + 1] = u0;
   }
 }
 
-uint32_t poa_op_rank(int32_t n, int32_t k, const int32_t *y, uint32_t *u, uint32_t *nc)
+uint32_t poa_op_rank(int32_t n, const int32_t *y, uint32_t *nc)
 {
-  int32_t j, m;
-  uint32_t i;
-  u[0] = 0;
-  for (m = 1; m <= k + 1; m++) u[m] = (uint32_t)m * 2 - 1;
-  m = iabs(y[n - 1]);
-  i = y[n - 1] < 0;
-  j = n - 2;
-  i += u[m];
-  m += iabs(y[j]);
-  if (y[j] < 0) i += u[m + 1];
-  while (j > 0) {
-    j--;
-    u_next(u, k + 2, 0);
-    i += u[m];
+  int32_t j, m = iabs(y[n - 1]);
+  uint32_t i = y[n - 1] < 0;
+  for (j = n - 2; j >= 0; j--) {
+    const uint32_t *r = op_u[n - j];
+    i += r[m];
     m += iabs(y[j]);
-    if (y[j] < 0) i += u[m + 1];
+    if (y[j] < 0) i += r[m + 1];
   }
-  *nc = u[m] + u[m + 1];
+  *nc = op_u[n][m] + op_u[n][m + 1];
   return i;
 }
 
@@ -1415,3 +1401,8 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
 #include "poavb6.h"
 #include "poavb6m.h"
 #include "poavb6c.h"
+
+/* format 6's Opus frames (poaop6.pas) */
+#include "poaop6.h"
+#include "poaop6w.h"
+#include "poaop6c.h"

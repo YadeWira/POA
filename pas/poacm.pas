@@ -197,9 +197,10 @@ procedure poa_m8_bits(var c: TM8Core; var a: TArCore; var g: TM8Sym); cdecl; ext
 procedure poa_m8_token(var c: TM8Core; var a: TArCore; var g: TM8Sym); cdecl; external;
 procedure poa_op_pulses(var c: TO8Core; var a: TArCore; var g: TOpCore); cdecl; external;
 procedure poa_op_sym(var c: TO8Core; var a: TArCore; var g: TOpCore); cdecl; external;
-function poa_op_urow(n, k: LongInt; u: PLongWord): LongWord; cdecl; external;
-procedure poa_op_unrank(n, k: LongInt; i: LongWord; y: PLongInt; u: PLongWord); cdecl; external;
-function poa_op_rank(n, k: LongInt; y: PLongInt; u: PLongWord; out nc: LongWord): LongWord; cdecl; external;
+procedure poa_op_uinit; cdecl; external;
+function poa_op_urow(n, k: LongInt): LongWord; cdecl; external;
+procedure poa_op_unrank(n, k: LongInt; i: LongWord; y: PLongInt); cdecl; external;
+function poa_op_rank(n: LongInt; y: PLongInt; out nc: LongWord): LongWord; cdecl; external;
 
 var
   RateTab: array[0..255] of Integer;   { counter learning rate by hit count, in 1/65536 }

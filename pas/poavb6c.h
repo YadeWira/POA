@@ -261,7 +261,8 @@ static int64_t ilog2q(uint64_t v)
   }
   return r;
 }
-static void v6_tabs(V6M *M)
+/* 256 ln(p / (1 - p)), its inverse, and 64 log2(1 + x) */
+static void v6_tabs(int16_t *st16, uint16_t *sq16, int16_t *lgt)
 {
   int i, k;
   const int64_t LN2 = 2977044472ll;
@@ -269,8 +270,8 @@ static void v6_tabs(V6M *M)
   for (i = 0; i < 4096; i++) {
     int64_t d = ilog2q((uint64_t)(2 * i + 1)) - ilog2q((uint64_t)(8191 - 2 * i)), a = d < 0 ? -d : d,
             x = ((a >> 8) * LN2 + (1ll << 47)) >> 48;
-    M->st16[i] = (int16_t)v6_clp((int32_t)(d < 0 ? -x : x), -2047, 2047);
-    M->lgt[i] = (int16_t)((ilog2q((uint64_t)i + 1) * 64 + (1ll << 31)) >> 32);
+    st16[i] = (int16_t)v6_clp((int32_t)(d < 0 ? -x : x), -2047, 2047);
+    lgt[i] = (int16_t)((ilog2q((uint64_t)i + 1) * 64 + (1ll << 31)) >> 32);
   }
   /* p and 1 - p at i / 256 from the middle; exp(-1/256) = 4278222848.7 / 2^32 */
   for (i = 0; i <= 2048; i++) {
@@ -284,15 +285,15 @@ static void v6_tabs(V6M *M)
       }
     up = (up + 1) >> 1;
     p = v6_clp((int32_t)up, 16, 65520);
-    if (i < 2048) M->sq16[2048 + i] = (uint16_t)p;
-    M->sq16[2048 - i] = (uint16_t)v6_clp((int32_t)(65536 - up), 16, 65520);
+    if (i < 2048) sq16[2048 + i] = (uint16_t)p;
+    sq16[2048 - i] = (uint16_t)v6_clp((int32_t)(65536 - up), 16, 65520);
     e = (e >> 8) * 4278222849ull >> 24;
   }
 }
 static void v6_init(V6M *M) /* M: zeros */
 {
   int i, k, q;
-  v6_tabs(M);
+  v6_tabs(M->st16, M->sq16, M->lgt);
   for (i = 0; i < 1024; i++) {
     M->rec[i] = 131072 / (2 * i + 3);
     M->cfn[i] = i < 3 ? i * 65536 / 3 : 65536;

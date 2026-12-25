@@ -58,6 +58,8 @@ type
     { Pulse vector of N coefficients with K pulses in all. }
     procedure Pulses(Coder: TOpCoder; Band, Depth, N, K: Integer;
       var Y: array of LongInt); virtual; abstract;
+    { before each frame }
+    procedure StartFrame(Coder: TOpCoder); virtual;
   end;
 
   EOpus = class(Exception);
@@ -65,8 +67,25 @@ type
   { The pdf the original coder used for the symbol being coded, for the model. }
   TOpPdf = (pkUniform, pkLogp, pkIcdf, pkStep, pkTri);
 
+  { what the SILK reader remembers for format 6's model, by channel }
+  TSkHist = record
+    HGainAt: array[0..3] of LongInt;   { this frame's gains }
+    HG, HDG, HSig, HCb1, HLag, HContour, HPer: LongInt;
+    HLtp: array[0..3] of LongInt;
+    HIx: array[0..15] of LongInt;
+    HQ: array[0..639] of LongInt;     { magnitudes: the last frame, this one }
+    HSums: array[0..39] of LongInt;   { the blocks' sums: the last frame, this one }
+    HLagHi, HLagLo: LongInt;
+  end;
+
   TOpCoder = class
   public
+    Sk: array[0..1] of TSkHist;
+    { the contexts of the next symbol, when its reader has better ones }
+    NCx: LongInt;
+    Cx: array[0..5] of LongWord;
+    Nx: array[0..3] of LongInt;
+    Gx: array[0..7] of LongInt;
     Encoding: Boolean;
     Hook: TOpHook;
     PdfKind: TOpPdf;
@@ -84,6 +103,8 @@ type
     Err: Boolean;
     { per-frame facts the model may use }
     LM, Chans, StartBand, EndBand: Integer;
+    Ox: Pointer;                     { format 6's model (poaop6), which follows the frame; nil: none }
+    procedure Ctx6(a, b, c, d, e, f: LongInt);
     procedure InitDecode(const Data; Len: Integer);
     procedure InitEncode(Len: Integer);
     procedure Done;        { encoder: ec_enc_done }
@@ -167,6 +188,23 @@ implementation
 
 {$I poaceltab.inc}
 
+{ format 6's model rebuilds the spectrum as the frame is read (poaop6.h) }
+procedure poa_o6x_frame(m: Pointer; lm, cc, start, en, transient, intra: LongInt); cdecl; external;
+procedure poa_o6x_spread(m: Pointer; s: LongInt); cdecl; external;
+procedure poa_o6x_coarse(m: Pointer; b, c, q: LongInt); cdecl; external;
+procedure poa_o6x_fine(m: Pointer; b, c, q, bits: LongInt); cdecl; external;
+procedure poa_o6x_final(m: Pointer; b, c, q, bits: LongInt); cdecl; external;
+procedure poa_o6x_at(m: Pointer; s, off: LongInt); cdecl; external;
+procedure poa_o6x_leaf(m: Pointer; s, off, n, k, bb, gain: LongInt; y: PLongInt); cdecl; external;
+procedure poa_o6x_fwd(m: Pointer; s, n, bb0, rec, td: LongInt); cdecl; external;
+procedure poa_o6x_inv(m: Pointer; s, n, bb0, bb, rec, td: LongInt); cdecl; external;
+procedure poa_o6x_band(m: Pointer; b, ch, ms: LongInt); cdecl; external;
+procedure poa_o6x_put(m: Pointer; b, ch, sign0: LongInt); cdecl; external;
+procedure poa_o6x_merge(m: Pointer; b, mid, side, inv, itheta, sign: LongInt); cdecl; external;
+procedure poa_o6x_end(m: Pointer; silence: LongInt); cdecl; external;
+procedure poa_o6_lap(m: Pointer; fs, decay: LongInt); cdecl; external;
+procedure poa_o6_split(m: Pointer; b, stereo, slot, depth, off, n: LongInt); cdecl; external;
+
 const
   BITRES = 3;
   EC_CODE_TOP = LongWord(1) shl 31;
@@ -192,10 +230,9 @@ const
     (0, -2, 0, -3, 2, 0, 1, -1),
     (0, -2, 0, -3, 3, 0, 1, -1));
 
-function ILog(V: LongWord): Integer;
+function ILog(V: LongWord): Integer; inline;
 begin
-  Result := 0;
-  while V <> 0 do begin Inc(Result); V := V shr 1; end;
+  if V = 0 then Result := 0 else Result := Integer(BsrDWord(V)) + 1;
 end;
 
 function IMin(A, B: LongInt): LongInt; inline;
@@ -207,6 +244,16 @@ begin if A > B then Result := A else Result := B; end;
 { ---------------------------------------------------------------- coder }
 
 {$push}{$R-}{$Q-}
+
+procedure TOpHook.StartFrame(Coder: TOpCoder);
+begin
+end;
+
+procedure TOpCoder.Ctx6(a, b, c, d, e, f: LongInt);
+begin
+  NCx := 6; Cx[0] := LongWord(a); Cx[1] := LongWord(b); Cx[2] := LongWord(c); Cx[3] := LongWord(d); Cx[4] := LongWord(e); Cx[5] := LongWord(f);
+  FillChar(Nx, SizeOf(Nx), 0);
+end;
 
 procedure TOpCoder.InitDecode(const Data; Len: Integer);
 begin
@@ -534,7 +581,7 @@ end;
 
 procedure TOpCoder.SymHook(El: TOpElem; Band, Info: Integer; Range: LongWord; var V: LongInt);
 begin
-  if Hook <> nil then Hook.Sym(Self, El, Band, Info, Range, V)
+  if Hook <> nil then begin Hook.Sym(Self, El, Band, Info, Range, V); NCx := 0; end
   else if Encoding then raise EOpus.Create('no symbol source');
   if Encoding and (Range > 0) and ((V < 0) or (LongWord(V) >= Range)) then
     raise EOpus.Create('damaged stream (Opus symbol)');
@@ -836,17 +883,15 @@ end;
 
 procedure TOpCoder.PulseVec(Band, Depth, N, K: Integer; var Y: array of LongInt);
 var
-  u: array of LongWord;
   nc, idx: LongWord;
   j, s: Integer;
 begin
-  if (N < 2) or (N > OP_MAX_N) or (K <= 0) then raise EOpus.Create('pulses');
-  SetLength(u, K + 2);
+  if (N < 2) or (N > OP_MAX_N) or (K <= 0) or (K > 130) then raise EOpus.Create('pulses');
   if not Encoding then
   begin
-    nc := poa_op_urow(N, K, @u[0]);
+    nc := poa_op_urow(N, K);
     idx := DUInt(nc);
-    poa_op_unrank(N, K, idx, @Y[0], @u[0]);
+    poa_op_unrank(N, K, idx, @Y[0]);
     if Hook <> nil then Hook.Pulses(Self, Band, Depth, N, K, Y);
   end
   else
@@ -856,7 +901,7 @@ begin
     s := 0;
     for j := 0 to N - 1 do Inc(s, Abs(Y[j]));
     if s <> K then raise EOpus.Create('damaged stream (Opus pulses)');
-    idx := poa_op_rank(N, K, @Y[0], @u[0], nc);
+    idx := poa_op_rank(N, @Y[0], nc);
     EUInt(idx, nc);
   end;
 end;
@@ -1147,6 +1192,7 @@ type
     RemainingBits: LongInt;
     AvoidSplitNoise: Boolean;
     Depth: Integer;
+    Slot, Off, Gain, Sgn: LongInt;    { the half in hand, for the spectrum }
   end;
 
   TSplit = record
@@ -1170,6 +1216,7 @@ begin
   tell := LongInt(Ctx.C.TellFrac);
   if qn <> 1 then
   begin
+    if Ctx.C.Ox <> nil then poa_o6_split(Ctx.C.Ox, Ctx.I, Ord(Stereo), Ctx.Slot, Ctx.Depth, Ctx.Off, N);
     if Stereo and (N > 2) then itheta := Ctx.C.ThetaStep(Ctx.I, Ctx.Depth, qn)
     else if (B0 > 1) or Stereo then itheta := LongInt(Ctx.C.UInt(oeTheta, Ctx.I, Ctx.Depth + 16, LongWord(qn + 1)))
     else itheta := Ctx.C.ThetaTri(Ctx.I, Ctx.Depth, qn);
@@ -1209,7 +1256,8 @@ begin
   for c := 0 to Ord(Stereo) do
     if Ctx.RemainingBits >= 1 shl BITRES then
     begin
-      Ctx.C.Bits(oeSign1, Ctx.I, c, 1);
+      Ctx.Sgn := LongInt(Ctx.C.Bits(oeSign1, Ctx.I, c, 1));
+      if Ctx.C.Ox <> nil then poa_o6x_put(Ctx.C.Ox, Ctx.I, Ctx.Slot + c, Ctx.Sgn);
       Dec(Ctx.RemainingBits, 1 shl BITRES);
     end;
 end;
@@ -1217,7 +1265,7 @@ end;
 procedure QuantPartition(var Ctx: TBandCtx; N: Integer; B: LongInt; BB, LM: Integer);
 var
   ci, q, currBits, B0: Integer;
-  mbits, sbits, delta, itheta, rebalance: LongInt;
+  mbits, sbits, delta, itheta, rebalance, g0, off0, gm, gs: LongInt;
   sp: TSplit;
   y: array[0..OP_MAX_N - 1] of LongInt;
 begin
@@ -1241,9 +1289,13 @@ begin
     Dec(Ctx.RemainingBits, sp.QAlloc);
     rebalance := Ctx.RemainingBits;
     Inc(Ctx.Depth);
+    g0 := Ctx.Gain; off0 := Ctx.Off;
+    gm := (Int64(g0) * sp.IMid + 16384) shr 15; gs := (Int64(g0) * sp.ISide + 16384) shr 15;
+    Ctx.Gain := gm;
     if mbits >= sbits then
     begin
       QuantPartition(Ctx, N, mbits, BB, LM);
+      Ctx.Gain := gs; Ctx.Off := off0 + N;
       rebalance := mbits - (rebalance - Ctx.RemainingBits);
       if (rebalance > 3 shl BITRES) and (itheta <> 0) then
         sbits := sbits + rebalance - (3 shl BITRES);
@@ -1251,13 +1303,16 @@ begin
     end
     else
     begin
+      Ctx.Gain := gs; Ctx.Off := off0 + N;
       QuantPartition(Ctx, N, sbits, BB, LM);
+      Ctx.Gain := gm; Ctx.Off := off0;
       rebalance := sbits - (rebalance - Ctx.RemainingBits);
       if (rebalance > 3 shl BITRES) and (itheta <> 16384) then
         mbits := mbits + rebalance - (3 shl BITRES);
       QuantPartition(Ctx, N, mbits, BB, LM);
     end;
     Dec(Ctx.Depth);
+    Ctx.Gain := g0; Ctx.Off := off0;
   end
   else
   begin
@@ -1272,17 +1327,22 @@ begin
       Dec(Ctx.RemainingBits, currBits);
     end;
     if q <> 0 then
+    begin
+      if Ctx.C.Ox <> nil then poa_o6x_at(Ctx.C.Ox, Ctx.Slot, Ctx.Off);
       Ctx.C.PulseVec(Ctx.I, Ctx.Depth, N, GetPulses(q), y);
+      if Ctx.C.Ox <> nil then poa_o6x_leaf(Ctx.C.Ox, Ctx.Slot, Ctx.Off, N, GetPulses(q), BB, Ctx.Gain, @y[0]);
+    end
+    else if Ctx.C.Ox <> nil then poa_o6x_leaf(Ctx.C.Ox, Ctx.Slot, Ctx.Off, N, 0, BB, Ctx.Gain, nil);
   end;
 end;
 
 procedure QuantBand(var Ctx: TBandCtx; N: Integer; B: LongInt; BB, LM, TfChange: Integer);
 var
-  nb, recombine: Integer;
+  nb, recombine, bb0, td: Integer;
 begin
   if N = 1 then begin QuantBandN1(Ctx, False); Exit; end;
   nb := N div BB;
-  recombine := 0;
+  recombine := 0; bb0 := BB; td := 0;
   if TfChange > 0 then recombine := TfChange;
   BB := BB shr recombine;
   nb := nb shl recombine;
@@ -1290,17 +1350,23 @@ begin
   begin
     BB := BB shl 1;
     nb := nb shr 1;
-    Inc(TfChange);
+    Inc(TfChange); Inc(td);
   end;
+  Ctx.Off := 0;
+  if Ctx.C.Ox <> nil then poa_o6x_fwd(Ctx.C.Ox, Ctx.Slot, N, bb0, recombine, td);
   QuantPartition(Ctx, N, B, BB, LM);
+  if Ctx.C.Ox <> nil then poa_o6x_inv(Ctx.C.Ox, Ctx.Slot, N, bb0, BB, recombine, td);
 end;
 
 procedure QuantBandStereo(var Ctx: TBandCtx; N: Integer; B: LongInt; BB, LM, TfChange: Integer);
 var
   sp: TSplit;
-  mbits, sbits, rebalance: LongInt;
+  mbits, sbits, rebalance, sgn: LongInt;
 begin
+  Ctx.Slot := 0;
   if N = 1 then begin QuantBandN1(Ctx, True); Exit; end;
+  if Ctx.C.Ox <> nil then poa_o6x_band(Ctx.C.Ox, Ctx.I, 0, 1);
+  sgn := 0;
   ComputeTheta(Ctx, sp, N, B, BB, LM, True);
   if N = 2 then
   begin
@@ -1309,7 +1375,8 @@ begin
     if (sp.ITheta <> 0) and (sp.ITheta <> 16384) then sbits := 1 shl BITRES;
     mbits := mbits - sbits;
     Dec(Ctx.RemainingBits, sp.QAlloc + sbits);
-    if sbits <> 0 then Ctx.C.Bits(oeSideSign, Ctx.I, 0, 1);
+    if sbits <> 0 then sgn := LongInt(Ctx.C.Bits(oeSideSign, Ctx.I, 0, 1));
+    Ctx.Gain := 32768;
     QuantBand(Ctx, N, mbits, BB, LM, TfChange);
   end
   else
@@ -1320,26 +1387,27 @@ begin
     rebalance := Ctx.RemainingBits;
     if mbits >= sbits then
     begin
-      Ctx.Depth := 0;
+      Ctx.Depth := 0; Ctx.Slot := 0; Ctx.Gain := 32768;
       QuantBand(Ctx, N, mbits, BB, LM, TfChange);
       rebalance := mbits - (rebalance - Ctx.RemainingBits);
       if (rebalance > 3 shl BITRES) and (sp.ITheta <> 0) then
         sbits := sbits + rebalance - (3 shl BITRES);
-      Ctx.Depth := 8;
+      Ctx.Depth := 8; Ctx.Slot := 1; Ctx.Gain := sp.ISide;
       QuantBand(Ctx, N, sbits, BB, LM, TfChange);
     end
     else
     begin
-      Ctx.Depth := 8;
+      Ctx.Depth := 8; Ctx.Slot := 1; Ctx.Gain := sp.ISide;
       QuantBand(Ctx, N, sbits, BB, LM, TfChange);
       rebalance := sbits - (rebalance - Ctx.RemainingBits);
       if (rebalance > 3 shl BITRES) and (sp.ITheta <> 16384) then
         mbits := mbits + rebalance - (3 shl BITRES);
-      Ctx.Depth := 0;
+      Ctx.Depth := 0; Ctx.Slot := 0; Ctx.Gain := 32768;
       QuantBand(Ctx, N, mbits, BB, LM, TfChange);
     end;
-    Ctx.Depth := 0;
+    Ctx.Depth := 0; Ctx.Slot := 0;
   end;
+  if Ctx.C.Ox <> nil then poa_o6x_merge(Ctx.C.Ox, Ctx.I, sp.IMid, sp.ISide, sp.Inv, sp.ITheta, sgn);
 end;
 
 procedure QuantAllBands(C: TOpCoder; Start, EndB: Integer; const Pulses: array of LongInt;
@@ -1373,15 +1441,25 @@ begin
     else b := 0;
     if DualStereo and (i = Intensity) then DualStereo := False;
     ctx.Depth := 0;
+    ctx.Gain := 32768; ctx.Off := 0; ctx.Slot := 0;
     if DualStereo then
     begin
+      if C.Ox <> nil then poa_o6x_band(C.Ox, i, 0, 0);
       QuantBand(ctx, N, b div 2, BB, LM, TfRes[i]);
+      if (C.Ox <> nil) and (N > 1) then begin poa_o6x_put(C.Ox, i, 0, 0); poa_o6x_band(C.Ox, i, 1, 0); end;
       ctx.Depth := 8;
+      if N = 1 then ctx.Slot := 1;
       QuantBand(ctx, N, b div 2, BB, LM, TfRes[i]);
-      ctx.Depth := 0;
+      if (C.Ox <> nil) and (N > 1) then poa_o6x_put(C.Ox, i, 1, 0);
+      ctx.Depth := 0; ctx.Slot := 0;
     end
     else if stereo then QuantBandStereo(ctx, N, b, BB, LM, TfRes[i])
-    else QuantBand(ctx, N, b, BB, LM, TfRes[i]);
+    else
+    begin
+      if C.Ox <> nil then poa_o6x_band(C.Ox, i, 0, 0);
+      QuantBand(ctx, N, b, BB, LM, TfRes[i]);
+      if (C.Ox <> nil) and (N > 1) then poa_o6x_put(C.Ox, i, 0, 0);
+    end;
     Balance := Balance + Pulses[i] + tell;
     ctx.AvoidSplitNoise := False;
   end;
@@ -1617,7 +1695,7 @@ var
   cap, offsets, pulses, fineQuant: array[0..CELT_NB - 1] of LongInt;
   finePriority: array[0..CELT_NB - 1] of Integer;
   width, quanta, dynallocLogp, loopLogp, boost, allocTrim, bits, antiRsv,
-    codedBands, intensity, balance, prio, bitsLeft, octave: LongInt;
+    codedBands, intensity, balance, prio, bitsLeft, octave, v: LongInt;
   dual: Boolean;
 begin
   LM := C.LM;
@@ -1655,6 +1733,11 @@ begin
   end;
   intra := False;
   if tell + 3 <= totalBits then intra := C.BitLogp(oeIntra, -1, 0, 3) <> 0;
+  if C.Ox <> nil then
+  begin
+    poa_o6x_frame(C.Ox, LM, CC, start, endB, Ord(isTransient), Ord(intra));
+    poa_o6x_spread(C.Ox, 0);
+  end;
 
   { coarse energy }
   budget := LongInt(C.Storage) * 8;
@@ -1665,11 +1748,18 @@ begin
       if budget - tell >= 15 then
       begin
         pi := 2 * IMin(i, 20);
-        C.Laplace(i, ch, LongWord(CELT_E_PROB[(LM * 2 + Ord(intra)) * 42 + pi]) shl 7,
+        if C.Ox <> nil then poa_o6_lap(C.Ox, LongInt(CELT_E_PROB[(LM * 2 + Ord(intra)) * 42 + pi]) shl 7, LongInt(CELT_E_PROB[(LM * 2 + Ord(intra)) * 42 + pi + 1]) shl 6);
+        v := C.Laplace(i, ch, LongWord(CELT_E_PROB[(LM * 2 + Ord(intra)) * 42 + pi]) shl 7,
           LongWord(CELT_E_PROB[(LM * 2 + Ord(intra)) * 42 + pi + 1]) shl 6);
       end
-      else if budget - tell >= 2 then C.Icdf(oeCoarseSmall, i, ch, SMALL_ENERGY_ICDF, 2)
-      else if budget - tell >= 1 then C.BitLogp(oeCoarseBit, i, ch, 1);
+      else if budget - tell >= 2 then
+      begin
+        v := C.Icdf(oeCoarseSmall, i, ch, SMALL_ENERGY_ICDF, 2);
+        v := (v shr 1) xor -(v and 1);
+      end
+      else if budget - tell >= 1 then v := -C.BitLogp(oeCoarseBit, i, ch, 1)
+      else v := -1;
+      if C.Ox <> nil then poa_o6x_coarse(C.Ox, i, ch, v);
     end;
 
   { tf }
@@ -1700,7 +1790,12 @@ begin
     tfRes[i] := TF_SELECT[LM, 4 * Ord(isTransient) + 2 * tfSelect + tfRes[i]];
 
   tell := C.Tell;
-  if tell + 4 <= totalBits then C.Icdf(oeSpread, -1, 0, SPREAD_ICDF, 5);
+  if tell + 4 <= totalBits then
+  begin
+    v := C.Icdf(oeSpread, -1, 0, SPREAD_ICDF, 5);
+    if C.Ox <> nil then poa_o6x_spread(C.Ox, v);
+  end
+  else if C.Ox <> nil then poa_o6x_spread(C.Ox, 2);
 
   for i := 0 to CELT_NB - 1 do
     cap[i] := ((CELT_CACHE_CAPS[CELT_NB * (2 * LM + CC - 1) + i] + 64) * CC *
@@ -1743,7 +1838,10 @@ begin
   for i := start to endB - 1 do
     if fineQuant[i] > 0 then
       for ch := 0 to CC - 1 do
-        C.Bits(oeFine, i, ch + 2 * fineQuant[i], fineQuant[i]);
+      begin
+        v := LongInt(C.Bits(oeFine, i, ch + 2 * fineQuant[i], fineQuant[i]));
+        if C.Ox <> nil then poa_o6x_fine(C.Ox, i, ch, v, fineQuant[i]);
+      end;
 
   QuantAllBands(C, start, endB, pulses, isTransient, dual, intensity, tfRes,
     len * (8 shl BITRES) - antiRsv, balance, LM, codedBands);
@@ -1759,12 +1857,16 @@ begin
       if (fineQuant[i] < MAX_FINE_BITS) and (finePriority[i] = prio) then
         for ch := 0 to CC - 1 do
         begin
-          C.Bits(oeFinal, i, ch, 1);
+          v := LongInt(C.Bits(oeFinal, i, ch, 1));
+          if C.Ox <> nil then poa_o6x_final(C.Ox, i, ch, v, fineQuant[i]);
           Dec(bitsLeft);
         end;
       Inc(i);
     end;
   end;
+  if C.Ox <> nil then poa_o6x_end(C.Ox, Ord(silence));
 end;
 
+initialization
+  poa_op_uinit;
 end.

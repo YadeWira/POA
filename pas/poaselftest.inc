@@ -796,11 +796,11 @@ const
   SELFTEST_COUNT = 3;
   SELFTEST_NAMES: array[0..SELFTEST_COUNT - 1] of string = ('vorbis_click.ogg', 'vorbis_silence.ogg', 'opus_16k_mono.opus');
   { the .poa of each: its size and BLAKE3-128 }
-  SELFTEST_POA_SIZE: array[0..SELFTEST_COUNT - 1] of SizeInt = (707, 312, 5889);
+  SELFTEST_POA_SIZE: array[0..SELFTEST_COUNT - 1] of SizeInt = (707, 312, 5767);
   SELFTEST_POA_HASH: array[0..SELFTEST_COUNT - 1, 0..15] of Byte = (
     ($D3, $C8, $3A, $4B, $F1, $7C, $60, $EF, $00, $6C, $5D, $18, $DF, $74, $B4, $33),
     ($E3, $10, $73, $DD, $D4, $C0, $D2, $06, $88, $CC, $CC, $D1, $09, $27, $69, $7F),
-    ($CD, $EF, $8D, $29, $0F, $BA, $C3, $D0, $17, $25, $99, $13, $30, $53, $50, $D4)
+    ($90, $16, $CB, $B8, $55, $B4, $9F, $08, $22, $61, $C2, $59, $F3, $1F, $F8, $72)
   );
 
 { sample k, and the BLAKE3-128 its .poa has to have }

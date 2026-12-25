@@ -1,0 +1,934 @@
+/* Format 6's Opus frames, 2 of 2: the symbols and the pulses, each a few decisions with the contexts and
+   numbers that the rebuilt spectrum gives, and the calls (poaop6.pas). */
+/* the weight the original coder gave value x */
+static int32_t o6_weight(const O6Sym *g, int32_t x)
+{
+  int32_t h;
+  switch (g->kind) {
+    case 1: return x == 1 ? 1 : (1 << g->param) - 1;
+    case 2: return x == 0 ? (1 << g->param) - g->icdf[0] : (int32_t)g->icdf[x - 1] - g->icdf[x];
+    case 3: return x <= g->param / 2 ? 3 : 1;
+    case 4: h = g->param >> 1; return x <= h ? x + 1 : g->param + 1 - x;
+    default: return 1;
+  }
+}
+
+/* the groups of the first weights: theta, coarse, fine, boosts, the rest by element */
+static int o6_grp(int s)
+{
+  return s < 48                        ? s
+         : s >= 512 && s < 536         ? 48 + s - 512
+         : s >= 720 && s < 736         ? 72 + s - 720
+         : s >= 840 && s < 848         ? 88 + s - 840
+         : s >= 880 && s < 900         ? 152 + s - 880
+         : s >= 1024 && s < 1024 + 448 ? 96 + ((s - 1024) >> 3)
+                                       : -1;
+}
+static inline int32_t o6_lg64(O6M *M, uint64_t v)
+{
+  int32_t s = 0;
+  v += 1;
+  if (v >> 40) {
+    v >>= 30;
+    s = 30 * 64;
+  }
+  if (v >> 20) {
+    v >>= 12;
+    s += 12 * 64;
+    if (v >> 20) {
+      v >>= 12;
+      s += 12 * 64;
+    }
+  }
+  return s + o6_lg(M, (int32_t)v);
+}
+static inline int32_t o6_angle(O6M *M, uint64_t hi, uint64_t lo)
+{ return M->ang[v6_clp(o6_lg64(M, hi) - o6_lg64(M, lo), -512, 512) + 512]; }
+
+/* one decision; the numbers in st, after the tables, their prior and the bias, are the caller's */
+static inline __attribute__((always_inline)) int32_t o6_core(
+    O6M *M, ArCore *a, int16_t *st, uint32_t *const *bs, const int32_t C, const int32_t N, int16_t *w0,
+    int16_t *w1, uint8_t *c0, uint8_t *c1, int32_t nc, int32_t prior, int32_t bit, int32_t sub, int32_t ap)
+{
+  uint32_t *sp[8], p0 = O6SQ(prior);
+  int32_t i, s0, s1, fs, pr, pa, q;
+  int32_t i1;
+  for (i = 0; i < nc; i++) {
+    uint32_t v;
+    int32_t k, x;
+    sp[i] = bs[i] + sub;
+    v = *sp[i];
+    k = (int32_t)(v & 65535);
+    x = M->st16[v >> 20];
+    st[i] = (int16_t)(k < 4 ? prior + (x - prior) * k / 4 : x);
+  }
+  st[C] = (int16_t)prior;
+  st[C + 1] = 256;
+  if (!*c1) v6_copy(w1, w0, 2 * (size_t)N);
+  s0 = v6_clp(v6_dot(st, w0, N) >> 14, -2047, 2047);
+  s1 = v6_clp(v6_dot(st, w1, N) >> 14, -2047, 2047);
+  fs = (s0 + s1) >> 1;
+  pr = O6SQ(fs);
+  pa = v6_apm(M->a9, fs, ap & 4095, &i1);
+  q = v6_clp((pr + pa) >> 1, 24, 65535 - 24);
+  bit = ar_code(a, bit, q);
+  q = bit << 16;
+  v6_train(w0, st, v6_clp(((q - O6SQ(s0)) >> 1) * M->rt9[*c0] >> 8, -32767, 32767), N);
+  v6_train(w1, st, v6_clp(((q - O6SQ(s1)) >> 1) * M->rt9[*c1] >> 8, -32767, 32767), N);
+  if (*c0 < 255) (*c0)++;
+  if (*c1 < 255) (*c1)++;
+  v6_apu(M->a9, i1, bit ? 65535 : 0);
+  for (i = 0; i < nc; i++) o6_upd(M, sp[i], bit, p0, 250);
+  return bit;
+}
+static __attribute__((noinline)) int32_t o6_bit(O6M *M, ArCore *a, int16_t *st, uint32_t *const *bs,
+                                                int32_t prior, int32_t bit, int32_t sub, int32_t s0,
+                                                int32_t s1, int32_t ap)
+{
+  s0 &= 4095;
+  s1 &= 4095;
+  return o6_core(M, a, st, bs, O6_C9, O6_N9, M->w9[0] + s0 * O6_N9, M->w9[1] + s1 * O6_N9, &M->c9[0][s0],
+                 &M->c9[1][s1], O6_C9, prior, bit, sub, ap);
+}
+static __attribute__((noinline)) int32_t o6_bit5(O6M *M, ArCore *a, int16_t *st, uint32_t *const *bs,
+                                                 int32_t nc, int32_t prior, int32_t bit, int32_t sub,
+                                                 int32_t s0, int32_t s1, int32_t ap)
+{
+  s0 &= 1023;
+  s1 &= 1023;
+  return o6_core(M, a, st, bs, O6_C5, O6_N5, M->w5[0] + s0 * O6_N5, M->w5[1] + s1 * O6_N5, &M->c5[0][s0],
+                 &M->c5[1][s1], nc, prior, bit, sub, ap);
+}
+static inline void o6_slots(O6M *M, uint32_t **bs, const uint32_t *cx, int32_t nc)
+{
+  int32_t t;
+  for (t = 0; t < nc; t++) {
+    bs[t] = M->t[t] + ((v6_h3(cx[t], (uint32_t)t, 11) >> (32 - O6_TB)) & ~15u);
+    __builtin_prefetch(bs[t], 1);
+  }
+}
+/* a split is coming (before its angle): kind 0 a partition's halves (at off, n
+   each), 1 mid and side */
+void poa_o6_split(O6M *M, int32_t b, int32_t stereo, int32_t slot, int32_t depth, int32_t off, int32_t n)
+{
+  int32_t t, j;
+  uint64_t lo, hi;
+
+  M->s.kind = stereo;
+  M->s.slot = slot;
+  M->s.node = ((1 << (depth & 7)) + (stereo ? 0 : off / (2 * n))) & 31;
+  for (t = 0; t < 3; t++) {
+    if (t == 2 && (stereo || !M->x.other[slot])) {
+      M->s.pred[t] = -1;
+      continue;
+    }
+    {
+      const int32_t *restrict p = (stereo ? M->x.pn0[t][0] : M->x.pn[t][slot]) + 8 + off,
+                              *restrict q = stereo ? M->x.pn0[t][1] + 8 : p + n;
+      uint32_t l = 0, h = 0, m = 0, sh;
+      /* the squares' sum in 32 bits: at most 88 of them */
+      for (j = 0; j < n; j++) m |= (uint32_t)p[j] | (uint32_t)q[j];
+      sh = m >> 12 ? 20 - (uint32_t)__builtin_clz(m) : 0;
+      for (j = 0; j < n; j++) {
+        uint32_t u = (uint32_t)p[j] >> sh, v = (uint32_t)q[j] >> sh;
+        l += u * u;
+        h += v * v;
+      }
+      lo = l;
+      hi = h;
+    }
+    M->s.pred[t] = M->x.have || t == 2 ? o6_angle(M, hi, lo) : -1;
+  }
+  M->s.pred[3] = stereo ? M->s.lst[b] : M->s.lth[slot][b][M->s.node];
+  M->s.pred[4] = stereo ? M->s.lsts[b] : M->s.lths[slot][b][M->s.node];
+  M->s.pred[5] = stereo ? (b > 0 && M->s.stcur >= 0 ? M->s.stcur : -1) : -1;
+}
+/* cumulative weight of the values below x in the original pdf */
+static inline int32_t o6_cum(int32_t kind, int32_t qn, int32_t x)
+{
+  int32_t h;
+  if (x > qn + 1) x = qn + 1;
+  if (kind == 3) {
+    h = qn / 2 + 1;
+    return x <= h ? 3 * x : 3 * h + x - h;
+  }
+  if (kind == 4) {
+    h = qn >> 1;
+    return x <= h + 1 ? x * (x + 1) / 2 : (h + 1) * (h + 1) - (qn + 1 - x) * (qn + 2 - x) / 2;
+  }
+  return x;
+}
+static inline int32_t o6_st(O6M *M, int32_t w1, int32_t w0)
+{ return v6_clp((o6_lg(M, w1 * 32) - o6_lg(M, w0 * 32)) * 355 >> 7, -2047, 2047); }
+void poa_o6_theta(O6M *M, ArCore *a, O6Sym *g)
+{
+  int32_t enc = a->enc, range = (int32_t)g->range, qn = range - 1, nb = g->nb, node = 1, i, t, bit = 0, lo,
+          mid, hi,
+          k = M->s.kind      ? 0
+              : g->kind == 4 ? 1
+                             : 2,
+          d = 0, w0, w1, b = g->band, th;
+  int32_t p[6];
+  uint32_t cx[O6_C5];
+  uint32_t *bs[O6_C5], *tq[2];
+  int16_t st[O6_N5] V6_AL = {0};
+  for (t = 0; t < 6; t++) p[t] = M->s.pred[t] < 0 ? -1 : M->s.pred[t] * qn / 256; /* in 1/64 of a step */
+  const uint32_t tk = v6_h3((uint32_t)((b * 32 + M->s.node) * 4 + M->s.kind * 2 + M->s.slot), g->range,
+                            (uint32_t)M->thl),
+                 tk2 = v6_h3(tk, (uint32_t)M->s.pred[3], 0);
+  lo = 0;
+  for (i = nb - 1; i >= 0; i--, d++) {
+    int32_t z = 0;
+    mid = lo + (1 << i);
+    hi = o6_min(lo + (2 << i), range);
+    if (mid >= range) {
+      node = node * 2;
+      continue;
+    } /* only one side */
+    w0 = o6_cum(g->kind, qn, mid) - o6_cum(g->kind, qn, lo);
+    w1 = o6_cum(g->kind, qn, hi) - o6_cum(g->kind, qn, mid);
+    {
+      int32_t bn[6], x;
+      for (t = 0; t < 6; t++) {
+        if (p[t] < 0) {
+          bn[t] = 15;
+          st[O6_C5 + 2 + t] = 0;
+          continue;
+        }
+        x = p[t] - (mid * 64 - 32); /* past the middle */
+        bn[t] = v6_clp((x * 4 >> (i + 6)) + 6, 0, 13);
+        st[O6_C5 + 2 + t] = (int16_t)v6_clp(x * 256 >> (i + 6), -1024, 1024);
+      }
+      z = k * 16 + o6_min(d, 15);
+      st[O6_C5 + 8] = (int16_t)(p[0] < 0 ? 0 : v6_clp((p[0] - mid * 64 + 32) * 1024 / (qn * 8), -1024, 1024));
+      cx[0] = v6_h3((uint32_t)z, (uint32_t)(bn[0] * 16 + bn[1]), 0);
+      cx[1] = v6_h3((uint32_t)z, (uint32_t)(bn[1] * 16 + bn[2]), (uint32_t)bn[5]);
+      cx[2] = v6_h3((uint32_t)z, (uint32_t)(bn[3] * 16 + bn[4]), 0);
+      cx[3] = v6_h3((uint32_t)z, (uint32_t)(b * 32 + M->s.node), (uint32_t)(node + (g->range << 9)));
+      cx[4] = v6_h3((uint32_t)z, (uint32_t)((b * 32 + M->s.node) * 4 + M->s.kind * 2 + M->s.slot),
+                    (uint32_t)(node + (g->range << 9)) + (uint32_t)(M->s.pred[3] + 1) * 0x9E3779B1u);
+      o6_slots(M, bs, cx, 5);
+      tq[0] = M->thq[0] + (v6_h3(tk, (uint32_t)node, 1) >> (32 - O6_TB));
+      tq[1] = M->thq[1] + (v6_h3(tk2, (uint32_t)node, 2) >> (32 - O6_TB));
+      for (t = 0; t < 2; t++) {
+        const int32_t kx = (int32_t)(*tq[t] & 65535), qx = M->st16[*tq[t] >> 20];
+        st[14 + t] = (int16_t)(kx < 4 ? qx * kx / 4 : qx);
+      }
+    }
+    bit = o6_bit5(M, a, st, bs, 5, o6_st(M, w1, w0), enc ? (g->val >> i) & 1 : 0, 0, z,
+                  48 + b * 16 + o6_min(d, 15),
+                  z * 16 + (p[1] < 0 ? 15 : v6_clp((p[1] - mid * 64 + 32) * 4 / (64 << i) + 6, 0, 14)));
+    o6_upd(M, tq[0], bit, 32768, 250);
+    o6_upd(M, tq[1], bit, 32768, 250);
+    node = node * 2 + bit;
+    if (bit) lo = mid;
+  }
+  if (!enc) g->val = lo;
+  M->thl = g->val;
+  th = (enc ? g->val : lo) * 16384 / qn;
+  {
+    int32_t *l = M->s.kind ? &M->s.lst[b] : &M->s.lth[M->s.slot][b][M->s.node],
+            *s = M->s.kind ? &M->s.lsts[b] : &M->s.lths[M->s.slot][b][M->s.node];
+    *l = th;
+    *s = *s < 0 ? th : *s + ((th - *s) >> 3);
+    if (M->s.kind) M->s.stcur = th;
+  }
+}
+static inline int32_t o6_vq(O6M *M, int32_t v)
+{ return v6_clp((o6_lg(M, v) - 320) / 32, 0, 7); } /* half octaves from 32 (.2 dB) */
+static void o6_more(O6M *M, int32_t b, int32_t c)
+{
+  const int32_t *now = M->x.e[c], *old = M->x.he[0][c];
+  int32_t s = M->x.start;
+  M->s.more[0] = old[b] + (b > s + 1 ? now[b - 2] - old[b - 2] : 0);
+  M->s.more[1] = c && b + 1 < M->x.end ? old[b] + M->x.e[0][b + 1] - M->x.he[0][0][b + 1]
+                                       : old[b] + (b > s ? (now[b - 1] - old[b - 1]) >> 1 : 0);
+  M->s.more[2] = 2 * old[b] - M->x.he[1][c][b];
+  M->s.more[3] = c && b > s ? old[b] + now[b - 1] - old[b - 1] + M->x.e[0][b] - M->x.he[0][0][b] -
+                                  M->x.e[0][b - 1] + M->x.he[0][0][b - 1]
+                            : old[b];
+}
+/* the mean step so far in this frame */
+static int32_t o6_cur(O6M *M, int32_t b, int32_t c)
+{
+  int32_t i, s = 0, n = 0;
+  for (i = b - 1; i >= M->x.start && i >= b - 3; i--) {
+    s += v6_iab(M->x.e[c][i] - M->x.he[0][c][i]);
+    n++;
+  }
+  if (c) {
+    s += 2 * v6_iab(M->x.e[0][b] - M->x.he[0][0][b]);
+    n += 2;
+  }
+  return n ? s / n : M->s.vol[c][b];
+}
+/* ---- energies: what band b of channel c should be (Q10), six ways */
+static void o6_epred(O6M *M, int32_t b, int32_t c, int32_t *p, int32_t fine)
+{
+  const int32_t *now = M->x.e[c], *old = M->x.he[0][c], *slow = M->s.es[c];
+  int32_t o = old[b], t;
+  if (!M->x.frames) {
+    for (t = 0; t < 6; t++) p[t] = 0;
+    return;
+  }
+  p[0] = o;
+  p[1] = slow[b];
+  p[2] = b > M->x.start ? o + (now[b - 1] - old[b - 1]) : o;
+  p[3] = b > M->x.start ? slow[b] + (now[b - 1] - slow[b - 1]) : slow[b];
+  if (c) {
+    p[4] = o + (M->x.e[0][b] - M->x.he[0][0][b]);
+    p[5] = M->x.e[0][b] + (slow[b] - M->s.es[0][b]);
+  } else {
+    p[4] = b > M->x.start + 1 ? o + (now[b - 1] - old[b - 1] + now[b - 2] - old[b - 2]) / 2 : p[2];
+    p[5] = M->x.he[1][c][b];
+  }
+  if (fine && b + 1 < M->x.end)
+    p[3] = o + (now[b - (b > M->x.start)] - old[b - (b > M->x.start)] + now[b + 1] - old[b + 1]) / 2;
+}
+void poa_o6_lap(O6M *M, int32_t fs, int32_t decay)
+{
+  M->s.lab = fs;
+  M->s.lde = decay;
+}
+/* P(q >= t) of the Laplace pdf, in 1/32768 */
+static int32_t o6_lapc(O6M *M, int32_t t)
+{
+  int32_t s, f, i, fs = M->s.lab, m = t > 0 ? t : 1 - t; /* S(t) for t > 0; S(t) = 1 - S(1 - t) */
+  s = (32768 - fs) / 2;
+  f = ((32768 - 32 - fs) * (16384 - M->s.lde)) >> 15;
+  for (i = 1; i < m && f > 0; i++) {
+    s -= f + 1;
+    f = (int32_t)((int64_t)f * M->s.lde >> 14);
+  }
+  if (s < 1) s = 1;
+  return t > 0 ? s : 32768 - s;
+}
+void poa_o6_coarse(O6M *M, ArCore *a, int32_t b, int32_t c, int32_t *v)
+{
+  int32_t enc = a->enc, q = *v, p[6], old = M->x.e[c][b] < -9 * 1024 ? -9 * 1024 : M->x.e[c][b],
+          base = ((M->x.intra ? 0 : o6_pc[M->x.lm]) * old >> 15) + M->x.eprev[c], t, T, dir = 0, n = 0, bit,
+          w1, w0, best;
+  uint32_t cx[O6_C5];
+  uint32_t *bs[O6_C5];
+  int16_t st[O6_N5] V6_AL = {0};
+  o6_epred(M, b, c, p, 0);
+  o6_more(M, b, c);
+  best = (p[1] + p[2] + p[3] + p[4]) / 4;
+  T = v6_clp(((best - base) >> 10) + 1, -30, 30);
+  for (;; n++) {
+    int32_t bn[6], x, s1;
+    if (T > 200 || T < -200) break;
+    for (t = 0; t < 6; t++) {
+      x = p[t] - base - (T * 1024 - 512);
+      bn[t] = v6_clp((x >> 8) + 8, 0, 15);
+      st[O6_C5 + 2 + t] = (int16_t)v6_clp(x >> 2, -1024, 1024);
+    }
+    for (t = 0; t < 3; t++)
+      st[O6_C5 + 8 + t] = (int16_t)v6_clp((M->s.more[t] - base - (T * 1024 - 512)) >> 2, -1024, 1024);
+    s1 = o6_lapc(M, T);
+    if (!dir) {
+      w1 = s1;
+      w0 = 32768 - s1;
+    } else if (dir > 0) {
+      w1 = s1;
+      w0 = o6_lapc(M, T - 1) - s1;
+    } else {
+      w1 = s1 - o6_lapc(M, T + 1);
+      w0 = 32768 - s1;
+    }
+    {
+      uint32_t z = (uint32_t)((dir + 1) * 4 + o6_min(n, 3)) + 4096;
+      cx[0] = v6_h3(z, (uint32_t)(bn[0] * 16 + bn[1]), 0);
+      cx[1] = v6_h3(z, (uint32_t)(bn[2] * 16 + bn[4]), 0);
+      cx[2] = v6_h3(z, (uint32_t)(M->x.transient * 2 + M->x.htr[0]), (uint32_t)(b * 16 + bn[1]));
+      cx[3] = v6_h3(z, (uint32_t)(M->x.lm * 4 + M->x.intra * 2 + c), (uint32_t)(b * 64 + T + 32));
+      cx[4] = v6_h3(z, (uint32_t)(bn[4] * 16 + bn[5]), (uint32_t)c);
+      o6_slots(M, bs, cx, 5);
+    }
+    bit = o6_bit5(M, a, st, bs, 5, o6_st(M, v6_clp(w1, 1, 32768), v6_clp(w0, 1, 32768)), enc ? q >= T : 0, 0,
+                  512 + (dir + 1) * 8 + o6_min(n, 3) + (c ? 4 : 0), 600 + b * 4 + dir + 1,
+                  2048 + (dir + 1) * 256 + bn[2] * 16 + bn[1]);
+    if (!dir) dir = bit ? 1 : -1;
+    else if (dir > 0 ? !bit : bit) break;
+    if (dir > 0) T++;
+    else T--;
+  }
+  if (!enc) *v = dir > 0 ? T - 1 : T;
+}
+void poa_o6_fine(O6M *M, ArCore *a, int32_t b, int32_t c, int32_t bits, int32_t *v)
+{
+  int32_t enc = a->enc, p[6], lo = 0, i, t, bit, base = M->x.e[c][b] - 512;
+  uint32_t cx[O6_C5];
+  uint32_t *bs[O6_C5];
+  int16_t st[O6_N5] V6_AL = {0};
+  int32_t vq, cq;
+  const uint32_t fk = (uint32_t)(((b * 2 + c) * 16 + bits) * 256 + M->lfx[c][b]);
+  o6_epred(M, b, c, p, 1);
+  o6_more(M, b, c);
+  vq = o6_vq(M, M->s.vol[c][b]);
+  cq = o6_vq(M, o6_cur(M, b, c));
+  for (i = bits - 1; i >= 0; i--) {
+    int32_t wd = 1024 >> (bits - i), mid = base + (lo + (1 << i)) * (1024 >> bits), d = bits - 1 - i, bn[6],
+            x; /* wd: half the interval */
+    if (d >= 2) {
+      /* noise, but where a frame comes again as it was */
+      uint32_t *fb = M->fb + (v6_h3(fk, (uint32_t)lo, (uint32_t)i) >> 20);
+      const int32_t pb = (*fb & 65535) ? (int32_t)(*fb >> 16) : 32768;
+      bit = ar_code(a, enc ? *v >> i & 1 : 0, M->hf > 170 ? v6_clp(pb, 256, 65280) : 32768);
+      M->hf += (((pb > 32768) == bit && pb != 32768 ? 255 : 0) - M->hf) >> 4;
+      o6_upd(M, fb, bit, 32768, 30);
+      if (bit) lo += 1 << i;
+      continue;
+    }
+    for (t = 0; t < 6; t++) {
+      x = p[t] - mid;
+      bn[t] = v6_clp(x * 4 / wd + 8, 0, 15);
+      st[O6_C5 + 2 + t] = (int16_t)v6_clp(x / 2, -1024, 1024);
+    }
+    for (t = 0; t < 3; t++) st[O6_C5 + 8 + t] = (int16_t)v6_clp((M->s.more[t] - mid) / 2, -1024, 1024);
+    {
+      uint32_t z = (uint32_t)d + 8192;
+      cx[0] = v6_h3(z, (uint32_t)(bn[0] * 16 + bn[1]), 0);
+      cx[1] = v6_h3(z, (uint32_t)(bn[2] * 16 + bn[4]), 0);
+      cx[3] = v6_h3(z, (uint32_t)(b * 2 + c), (uint32_t)bn[4]);
+      cx[2] = v6_h3(z, (uint32_t)(vq * 8 + cq), (uint32_t)bn[0]);
+      cx[4] = v6_h3(z, fk, (uint32_t)lo);
+      o6_slots(M, bs, cx, 5);
+    }
+    bit = o6_bit5(M, a, st, bs, 5, 0, enc ? *v >> i & 1 : 0, 0, 720 + d * 2 + c, 740 + b * 4 + d,
+                  3072 + d * 256 + bn[0] * 16 + bn[1]);
+    if (bit) lo += 1 << i;
+  }
+  if (!enc) *v = lo;
+  M->lfx[c][b] = (int16_t)lo;
+}
+/* the boosts libopus would give from the energies as they are known here */
+static int32_t med3(int32_t a, int32_t b, int32_t c)
+{
+  int32_t l = o6_min(a, b), h = a > b ? a : b;
+  return c < l ? l : c > h ? h : c;
+}
+static int32_t med5(const int32_t *x)
+{
+  int32_t v[5], i, j, t;
+  v6_copy(v, x, sizeof v);
+  for (i = 1; i < 5; i++)
+    for (j = i; j > 0 && v[j] < v[j - 1]; j--) {
+      t = v[j];
+      v[j] = v[j - 1];
+      v[j - 1] = t;
+    }
+  return v[2];
+}
+static void o6_dynpred(O6M *M)
+{
+  int32_t f[2][21], c, i, last, en = M->x.end;
+  if (en < 6) {
+    v6_zero(M->dyn, sizeof M->dyn);
+    return;
+  }
+  for (c = 0; c < M->x.cc; c++) {
+    const int32_t *e = M->x.e[c];
+    int32_t *g = f[c], t;
+    g[0] = e[0];
+    last = 0;
+    for (i = 1; i < en; i++) {
+      if (e[i] > e[i - 1] + 512) last = i;
+      g[i] = o6_min(g[i - 1] + 1536, e[i]);
+    }
+    for (i = last - 1; i >= 0; i--) g[i] = o6_min(g[i], o6_min(g[i + 1] + 2048, e[i]));
+    for (i = 2; i < en - 2; i++) {
+      t = med5(e + i - 2) - 1024;
+      if (g[i] < t) g[i] = t;
+    }
+    t = med3(e[0], e[1], e[2]) - 1024;
+    if (g[0] < t) g[0] = t;
+    if (g[1] < t) g[1] = t;
+    t = med3(e[en - 3], e[en - 2], e[en - 1]) - 1024;
+    if (g[en - 2] < t) g[en - 2] = t;
+    if (g[en - 1] < t) g[en - 1] = t;
+  }
+  for (i = 0; i < en; i++) {
+    int32_t v, w = M->x.cc * ((o6_eb[i + 1] - o6_eb[i]) << M->x.lm);
+    if (M->x.cc == 2) {
+      int32_t a = f[0][i], b = f[1][i];
+      if (b < a - 4096) b = a - 4096;
+      if (a < b - 4096) a = b - 4096;
+      v = (v6_clp(M->x.e[0][i] - a, 0, 1 << 20) + v6_clp(M->x.e[1][i] - b, 0, 1 << 20)) / 2;
+    } else v = v6_clp(M->x.e[0][i] - f[0][i], 0, 1 << 20);
+    if (i < 8) v *= 2;
+    if (i >= 12) v /= 2;
+    if (v > 4096) v = 4096;
+    M->dyn[i] = (w < 6 ? v : w > 48 ? v * 8 : v * w / 6) >> 6;
+  } /* boosts, Q4 */
+}
+void poa_o6_dyn(O6M *M, ArCore *a, int32_t b, int32_t more, int32_t logp, int32_t *v)
+{
+  int32_t bit, x, pb, lb, d, j;
+  uint32_t cx[O6_C5];
+  uint32_t *bs[O6_C5];
+  int16_t st[O6_N5] V6_AL = {0};
+  if (b == M->x.start && !more) {
+    o6_dynpred(M);
+    v6_copy(M->s.pboost, M->s.boost, sizeof M->s.boost);
+    v6_zero(M->s.boost, sizeof M->s.boost);
+  }
+  j = M->s.boost[b];
+  pb = o6_min(M->s.pboost[b], 15);
+  lb = b > M->x.start ? o6_min(M->s.boost[b - 1], 7) : 0;
+  d = M->dyn[b];
+  x = d - (j * 16 + 8);
+  st[O6_C5 + 2] = (int16_t)v6_clp(x * 8, -1024, 1024);
+  st[O6_C5 + 3] = (int16_t)v6_clp((pb - j) * 64, -1024, 1024);
+  st[O6_C5 + 4] = (int16_t)(o6_min(d, 128) * 4);
+  st[O6_C5 + 5] = (int16_t)(o6_min(j, 15) * 32);
+  {
+    uint32_t z = (uint32_t)o6_min(j, 7) + 12288;
+    int32_t bd = o6_min(o6_lg(M, d) / 24, 31), bx = v6_clp((x >> 3) + 8, 0, 15);
+    cx[0] = v6_h3(z, (uint32_t)bx, (uint32_t)pb);
+    cx[1] = v6_h3(z, (uint32_t)bd, (uint32_t)b);
+    cx[2] = v6_h3(z, (uint32_t)(lb * 32 + bd), (uint32_t)(M->x.transient * 2 + M->x.htr[0]));
+    cx[3] = v6_h3(z, (uint32_t)(o6_min(j, 63) * 4 + (pb > j)),
+                  (uint32_t)(b > M->x.start && b < 20 ? o6_min(M->s.pboost[b + 1], 3) : 0));
+    cx[4] = v6_h3(z, (uint32_t)(lb * 8 + M->x.transient), (uint32_t)b);
+    o6_slots(M, bs, cx, 5);
+    bit = o6_bit5(M, a, st, bs, 5, M->st16[4096 >> logp], a->enc ? *v : 0, 0, 840 + o6_min(j, 7),
+                  850 + b * 2 + (j > 0), 3584 + o6_min(pb, 7) * 16 + bx);
+  }
+  if (bit) M->s.boost[b]++;
+  *v = bit;
+}
+/* the frame's energies are known: the slow ones (before poa_o6_end) */
+static void o6_slow(O6M *M)
+{
+  int32_t c, b;
+
+  for (c = 0; c < 2; c++)
+    for (b = 0; b < 21; b++) {
+      int32_t e = M->x.e[M->x.cc == 1 ? 0 : c][b];
+      if (e < -9 * 1024) e = -9 * 1024;
+      M->s.vol[c][b] += (v6_iab(e - M->x.he[0][c][b]) - M->s.vol[c][b]) >> 3;
+      M->s.es[c][b] = M->x.frames ? M->s.es[c][b] + ((e - M->s.es[c][b]) >> 3) : e;
+    }
+  M->s.stcur = -1;
+}
+
+/* the rest, SILK's too: a tree of decisions, the highest bit first */
+
+void poa_o6_sym(O6M *M, ArCore *a, O6Sym *g, int32_t ncx, const uint32_t *gx, const int32_t *nx)
+{
+  int32_t enc = a->enc, nb = g->nb, node = 1, sub = 1, i, d = 0, t, bit, lo = 0, x, range = (int32_t)g->range,
+          el = g->el;
+  int64_t w0, w1;
+  uint32_t cx[O6_C9], z = 0;
+  uint32_t *bs[O6_C9];
+  int16_t st[O6_N9] V6_AL = {0};
+  int32_t cum[33], wt = 0, prior;
+  const uint32_t bnd = (uint32_t)(g->band + 1), info = (uint32_t)g->info;
+  if (range <= 32) {
+    cum[0] = 0;
+    for (x = 0; x < range; x++) cum[x + 1] = cum[x] + (g->kind ? o6_weight(g, x) : 1);
+    wt = 1;
+  }
+  if (ncx)
+    for (t = 0; t < 4; t++) st[O6_C9 + 2 + t] = (int16_t)v6_clp(nx[t], -1024, 1024);
+  for (i = nb - 1; i >= 0; i--, d++) {
+    int32_t mid = lo + (1 << i), hi = o6_min(lo + (2 << i), range);
+    if (!(d & 3)) {
+      z = (uint32_t)(20000 + el * 1024 + node * (d > 0));
+      sub = 1;
+      if (ncx) {
+        for (t = 0; t < 6; t++) cx[t] = v6_h3(z, gx[t], (uint32_t)t);
+        cx[6] = v6_h3(z, bnd, info);
+      } else {
+        cx[0] = v6_h3(z, bnd, info);
+        cx[1] = v6_h3(z, (uint32_t)g->prev, 1);
+        cx[2] = v6_h3(z, (uint32_t)g->last, 2);
+        cx[3] = v6_h3(z, bnd, (uint32_t)g->prev + 77);
+        cx[4] = v6_h3(z, info, g->range);
+        cx[5] = v6_h3(z, bnd * 64 + info, (uint32_t)g->last + 99);
+        cx[6] = v6_h3(z, (uint32_t)g->fl16, 3);
+      }
+      {
+        int32_t pv = g->prev, sh = i >= 3 ? i - 3 : 0,
+                ok = d == 0 ||
+                     (pv >> (i + 1)) == node - (1 << d); /* as last time so far, and how it went on */
+        cx[7] = v6_h3(z - (uint32_t)(node * (d > 0)) + (uint32_t)d, ok ? (uint32_t)((pv >> sh) & 15) + 1 : 0,
+                      ncx ? 5 : bnd);
+      }
+      o6_slots(M, bs, cx, 8);
+    }
+    if (mid >= range) bit = 0;
+    else {
+      if (wt) {
+        w0 = cum[mid] - cum[lo];
+        w1 = cum[hi] - cum[mid];
+      } else {
+        w0 = mid - lo;
+        w1 = hi - mid;
+      }
+      prior = w0 <= 0 ? 2047 : w1 <= 0 ? -2047 : o6_st(M, (int32_t)w1, (int32_t)w0);
+      bit = o6_bit(M, a, st, bs, prior, enc ? (g->val >> i) & 1 : 0, sub, 1024 + el * 8 + o6_min(d, 7),
+                   1536 + (((int32_t)bnd * 37 + (int32_t)info * 11 + el * 101) & 511) * 4 + o6_min(d, 3),
+                   3700 + o6_min(el * 6 + o6_min(d, 5), 390));
+    }
+    node = node * 2 + bit;
+    sub = sub * 2 + bit;
+    if (bit) lo = mid;
+  }
+  if (!enc) g->val = lo;
+}
+
+/* SILK's shell splits: p pulses at level lev, the v in the first half. gx: the
+   pulses near on the left and expected on the right, those a pitch period
+   before each half, the split's place, the frame's type */
+void poa_o6_shell(O6M *M, ArCore *a, const uint8_t *icdf, int32_t lev, int32_t p, const int32_t *gx,
+                  int32_t *v)
+{
+  int32_t enc = a->enc, nb = 32 - __builtin_clz((uint32_t)p), node = 1, lo = 0, i, x, d = 0, bit;
+  const int32_t l = gx[0], r = gx[1], la = gx[2], lb = gx[3], idx = gx[4], ty = gx[5], z = lev * 17 + p,
+                dl = o6_lg(M, l) - o6_lg(M, r), da = o6_lg(M, la) - o6_lg(M, lb);
+  int16_t *pr = M->shp[lev][p];
+  uint32_t cx[5];
+  uint32_t *bs[5];
+  int16_t st[O6_N5] V6_AL = {0};
+  if (!M->sho[lev][p]) {
+    int32_t cum[33]; /* the original pdf at each node, once */
+    M->sho[lev][p] = 1;
+    cum[0] = 0;
+    for (x = 0; x <= p; x++) cum[x + 1] = 256 - icdf[x];
+    for (x = 1; x < 1 << nb; x++) {
+      int32_t dd = 31 - __builtin_clz((uint32_t)x), ii = nb - 1 - dd, l0 = (x - (1 << dd)) << (ii + 1),
+              md = l0 + (1 << ii), hh = o6_min(l0 + (2 << ii), p + 1);
+      pr[x] = (int16_t)(md > p               ? -2047
+                        : cum[md] == cum[l0] ? 2047
+                        : cum[hh] == cum[md] ? -2047
+                                             : o6_st(M, cum[hh] - cum[md], cum[md] - cum[l0]));
+    }
+  }
+  cx[0] = v6_h3((uint32_t)(z + 30000), (uint32_t)(o6_min(l, 15) * 16 + o6_min(r, 15)), 0);
+  cx[1] = v6_h3((uint32_t)(z + 30000), (uint32_t)(o6_min(la, 15) * 16 + o6_min(lb, 15)), 1);
+  cx[2] = v6_h3((uint32_t)(z + 30000), (uint32_t)(idx * 8 + ty), 2);
+  cx[3] = v6_h3((uint32_t)(z + 30000),
+                (uint32_t)(v6_clp(dl / 24 + 8, 0, 15) * 16 + v6_clp(da / 24 + 8, 0, 15)), 3);
+  o6_slots(M, bs, cx, 4);
+  st[O6_C5 + 2] = (int16_t)(dl * 2);
+  st[O6_C5 + 3] = (int16_t)(da * 2);
+  st[O6_C5 + 4] = (int16_t)(gx[6] * 128);
+  st[O6_C5 + 5] = (int16_t)(gx[7] * 128);
+  st[O6_C5 + 6] = (int16_t)(v6_clp(dl * p, -2047, 2047));
+  st[O6_C5 + 7] = (int16_t)v6_clp(da * p, -2047, 2047);
+  for (i = nb - 1; i >= 0; i--, d++) {
+    if (lo + (1 << i) > p) {
+      node *= 2;
+      continue;
+    }
+    bit = o6_bit5(M, a, st, bs, 4, pr[node], enc ? (*v >> i) & 1 : 0, node & 15, 880 + lev * 5 + d,
+                  900 + lev * 17 + p, 3000 + lev * 5 + d);
+    node = node * 2 + bit;
+    if (bit) lo += 1 << i;
+  }
+  if (!enc) *v = lo;
+}
+void poa_o6_sksign(O6M *M, ArCore *a, int32_t j, int32_t info, int32_t icdf0, int32_t *v)
+{
+  uint32_t *s = &M->sksg[(j * 8 + info) & 63];
+  int32_t p0 = icdf0 * 256, p = (*s & 65535) ? (int32_t)(*s >> 16) : p0;
+  p = v6_clp(p, 256, 65280);
+  *v = ar_code(a, *v, p);
+  o6_upd(M, s, *v, (uint32_t)p0, 255);
+}
+
+/* the sign of a pulse where the other half has one: how the two went together */
+static __attribute__((noinline)) int32_t o6_sign(O6M *M, ArCore *a, const int32_t *y, int32_t sl, int32_t off,
+                                                 int32_t j, int32_t mag, int32_t neg)
+{
+  int32_t xo = M->x.xc[!sl][off + j], pc = M->x.pc[8 + off + j], sg = xo < 0,
+          z = v6_clp((pc >> 5) + 8, 0, 15), nl = 0, rel, t2, p1, s_, u, pp, same;
+  uint32_t *s1, *s2;
+  int16_t *w;
+  int16_t tx[8] V6_AL;
+  for (t2 = 1; t2 <= 3; t2++)
+    if (j >= t2) {
+      int32_t v = y[j - t2], x = M->x.xc[!sl][off + j - t2];
+      if (v && x) nl += ((v < 0) == (x < 0) ? 1 : -1) * (t2 == 1 ? 2 : 1);
+    }
+  rel = o6_min(o6_lg(M, v6_iab(xo) >> 4) / 64, 7);
+  s1 = M->sg[0] + (M->x.ms * 1024 + z * 64 + rel * 8 + o6_min(mag, 3) * 2);
+  s2 = M->sg[1] + (M->x.ms * 2048 + (nl + 4) * 128 + rel * 8 + o6_min(mag, 3) * 2);
+  w = M->sw + (M->x.ms * 32 + rel * 4 + o6_min(mag, 3)) * 8;
+  tx[0] = M->st16[(*s1 & 65535) ? *s1 >> 20 : 2048];
+  tx[1] = M->st16[(*s2 & 65535) ? *s2 >> 20 : 2048];
+  tx[2] = (int16_t)(pc * 2);
+  tx[3] = (int16_t)(nl * 128);
+  tx[4] = 0;
+  tx[5] = (int16_t)(pc * rel / 4);
+  tx[6] = tx[7] = 0;
+  s_ = v6_clp(v6_dot(tx, w, 8) >> 14, -2047, 2047);
+  pp = O6SQ(s_);
+  p1 = v6_clp(sg ? 65536 - pp : pp, 256, 65280);
+  u = ar_code(a, !neg, p1);
+  same = (u == 0) == (sg != 0);
+  v6_train(w, tx, v6_clp((((same << 16) - pp) >> 1) * 16 >> 8, -32767, 32767), 8);
+  o6_upd(M, s1, same, 32768, 250);
+  o6_upd(M, s2, same, 32768, 250);
+  return !u;
+}
+void poa_o6_pulses(O6M *M, ArCore *ac, O6Sym *g)
+{
+  ArCore ar = *ac, *a = &ar;
+  int32_t enc = a->enc, n = g->n, k = g->k, r = k, a1 = 0, a2 = 0, a3 = 0;
+  int32_t j, nn, m, mag, bit, sl = M->x.ps_, off = M->x.po_, oth = M->x.other[sl], R0 = 0, R1 = 0, R2 = 0, q;
+  uint32_t band = (uint32_t)g->band;
+  const int32_t *restrict p0 = M->x.pn[0][sl] + 8 + off, *restrict p1 = M->x.pn[1][sl] + 8 + off,
+                          *restrict p2 = M->x.pn[2][sl] + 8 + off;
+  int32_t *restrict y = g->y;
+  int32_t L0_[178], *L0 = L0_ + 1, L2_[178], *L2 = L2_ + 1;
+  int16_t st[O6_NP] V6_AL;
+  const int32_t lkn = o6_lg(M, k) - o6_lg(M, n), dens = o6_min(7, k * 2 / n), jbs = 4096 / n;
+  const int32_t at = (o6_eb[band] << 3) + off, sc = M->x.ms ? sl : M->x.ch, hs = M->hit >> 5;
+  int16_t *ly = M->ly[sc] + at;
+  const int32_t rep = M->ln[sc][at] == n;
+  const int32_t xt = M->on > 0, ni = xt ? O6_NP : 16;
+  int32_t won = 0, miss = 0,
+          sgr = 2; /* coefficients not as the last time; the signs: 0 the same, 1 turned, 2 not known */
+  uint32_t lh = 0, *tq[3];
+  uint32_t *tb = M->tp + ((o6_eb[band] << 3) + off) * 4 + sl * 3200;
+  for (j = 0; j < n; j++) {
+    R0 += p0[j];
+    R1 += p1[j];
+    L0[j] = o6_lg(M, p0[j]);
+  }
+  L0[-1] = L0[0];
+  L0[n] = 0;
+  if (oth) {
+    for (j = 0; j < n; j++) {
+      R2 += p2[j];
+      L2[j] = o6_lg(M, p2[j]);
+    }
+    L2[-1] = L2[0];
+    L2[n] = 0;
+  }
+  st[1] = 256;
+  st[8] = (int16_t)lkn;
+  if (xt)
+    for (j = 0; j < n; j++) lh = (lh + (uint32_t)(ly[j] + 128) + 1) * 0x9E3779B1u;
+  lh = v6_h3(lh, (uint32_t)(at + sc * 1024), (uint32_t)(rep ? k : 0));
+  for (j = 0; j < 8; j++) st[16 + j] = 0;
+  for (j = 0; j < n; j++, tb += 4) {
+    nn = n - j;
+    if (!r) {
+      for (; j < n; j++) y[j] = 0;
+      break;
+    }
+    if (nn == 1) mag = r;
+    else {
+      int32_t lr = o6_lg(M, r * 64), lgr = o6_lg(M, r), l0 = lr - o6_lg(M, R0), l1 = lr - o6_lg(M, R1),
+              m0 = l0 + L0[j], m1 = l1 + o6_lg(M, p1[j]), m2, q1, s0b, s1b;
+      mag = enc ? v6_iab(y[j]) : 0;
+      if (oth) {
+        int32_t l2 = lr - o6_lg(M, R2);
+        m2 = l2 + L2[j];
+        R2 -= p2[j];
+        if (R2 < 1) R2 = 1;
+        st[12] = (int16_t)v6_clp(2 * l2 + L2[j - 1] + L2[j + 1] - 512, -2047, 2047);
+      } else {
+        m2 = lr - o6_lg(M, nn);
+        st[12] = 0;
+      }
+      st[11] = (int16_t)v6_clp(2 * l0 + L0[j - 1] + L0[j + 1] - 512, -2047, 2047);
+      R0 -= p0[j];
+      if (R0 < 1) R0 = 1;
+      R1 -= p1[j];
+      if (R1 < 1) R1 = 1;
+      st[2] = (int16_t)(o6_lg(M, a1) * 2);
+      st[3] = (int16_t)(o6_lg(M, a2) * 2);
+      st[4] = (int16_t)(o6_lg(M, a3) * 2);
+      st[5] = (int16_t)v6_clp(m0 - 256, -2047, 2047);
+      st[6] = (int16_t)v6_clp(m1 - 256, -2047, 2047);
+      st[7] = (int16_t)v6_clp(m2 - 256, -2047, 2047);
+      st[9] = (int16_t)(lgr - o6_lg(M, nn));
+      st[10] = (int16_t)(j * jbs >> 4);
+      st[13] = (int16_t)lgr;
+      q1 = v6_clp((m1 - 64) / 32, 0, 30);
+      s0b = q1;
+      s1b = ((int32_t)band * 8 + dens) * 8 + o6_min(a1, 7);
+      if (xt) {
+        tq[0] =
+            M->tq[0] + (v6_h3((uint32_t)(at + j + sc * 1024),
+                              (uint32_t)(rep ? o6_min(v6_iab(ly[j]), 14) : 15), (uint32_t)o6_min(r, 15)) >>
+                            (32 - O6_TB) &
+                        ~3u);
+        tq[1] = M->tq[1] +
+                (v6_h3((uint32_t)(at + j + sc * 1024), (uint32_t)(n * 256 + k), (uint32_t)r) >> (32 - O6_TB) &
+                 ~3u);
+        tq[2] = M->tq[2] + (v6_h3(lh, (uint32_t)j, (uint32_t)r) >> (32 - O6_TB) & ~3u);
+      }
+      for (m = 0; m < r; m++) {
+        int32_t t = o6_min(m, 3), sa, sb, fs, pr, pa, prior = M->pri[m > 0][nn * 130 + r - m];
+        int16_t *w0 = M->wp[0] + (s0b + t * 32) * O6_NP, *w1 = M->wp[1] + s1b * O6_NP;
+        uint8_t *c0 = &M->cp[0][s0b + t * 32], *c1 = &M->cp[1][s1b];
+        int32_t i1;
+        uint32_t v = tb[t];
+        int32_t kk = (int32_t)(v & 65535);
+        uint32_t *rp = 0;
+        int32_t pm = rep ? v6_iab(ly[j]) : -1;
+        st[14] = 0;
+        if (pm >= m) {
+          rp = M->rp + ((hs * 4 + o6_min(miss, 3)) * 8 + o6_min(m, 3) * 2 + (pm > m));
+          st[14] = (*rp & 65535) ? M->st16[*rp >> 20] : 0;
+        }
+        st[0] = (int16_t)prior;
+        q = M->st16[v >> 20];
+        st[15] = (int16_t)(kk == 0 ? prior : kk < 4 ? prior + (q - prior) * kk / 4 : q);
+        for (sa = 0; sa < 3 && xt; sa++) {
+          const uint32_t x = tq[sa][t];
+          const int32_t kx = (int32_t)(x & 65535), qx = M->st16[x >> 20];
+          st[16 + sa] = (int16_t)(kx == 0 ? 0 : kx < 4 ? (qx - prior) * kx / 4 : qx - prior);
+        }
+        sa = v6_clp(v6_dot(st, w0, ni) >> 14, -2047, 2047);
+        sb = v6_clp(v6_dot(st, w1, ni) >> 14, -2047, 2047);
+        fs = (sa + sb) >> 1;
+        pr = O6SQ(fs);
+        pa = v6_apm(M->ap, fs, (o6_min(m, 7) * 16 + o6_min(r, 15)) * 8 + o6_min(nn >> 1, 7), &i1);
+        q = v6_clp((pr + pa) >> 1, 24, 65535 - 24);
+        bit = ar_code(a, mag > m, q);
+        q = bit << 16;
+        if (xt) won += v6_iab(q - O6SQ(v6_clp(v6_dot(st, w0, 16) >> 14, -2047, 2047))) - v6_iab(q - O6SQ(sa));
+        v6_train(w0, st, v6_clp(((q - O6SQ(sa)) >> 1) * M->rtp[*c0] >> 8, -32767, 32767), ni);
+        v6_train(w1, st, v6_clp(((q - O6SQ(sb)) >> 1) * M->rtp[*c1] >> 8, -32767, 32767), ni);
+        if (*c0 < 255) (*c0)++;
+        if (*c1 < 255) (*c1)++;
+        v6_apu(M->ap, i1, bit ? 65535 : 0);
+        o6_upd(M, tb + t, bit, O6SQ(prior), 250);
+        for (sa = 0; sa < 3 && xt; sa++) o6_upd(M, tq[sa] + t, bit, O6SQ(prior), 250);
+        if (rp) o6_upd(M, rp, bit, 32768, 250);
+        if (!bit) break;
+      }
+      mag = m;
+    }
+    if (mag > 0) {
+      if (oth && M->x.xc[!sl][off + j]) bit = o6_sign(M, a, y, sl, off, j, mag, enc ? y[j] < 0 : 0);
+      else if (rep && ly[j]) {
+        /* as the last time's, or turned */
+        uint32_t *rs = M->rs + (hs * 4 + o6_min(miss, 3)) * 4 + sgr;
+        int32_t s = ly[j] < 0, ps = (*rs & 65535) ? v6_clp((int32_t)(*rs >> 16), 64, 65472) : 32768;
+        bit = ar_code(a, enc ? y[j] < 0 : 0, s ? ps : 65536 - ps);
+        o6_upd(M, rs, bit == s, 32768, 250);
+        sgr = bit != s;
+      } else bit = ar_code(a, enc ? y[j] < 0 : 0, 32768);
+      y[j] = bit ? -mag : mag;
+    } else y[j] = 0;
+    lh = (lh ^ (uint32_t)(y[j] + 128)) * 0x85EBCA6Bu;
+    miss += rep && v6_iab(ly[j]) != mag;
+    r -= mag;
+    a3 = a2;
+    a2 = a1;
+    a1 = mag;
+  }
+  for (j = 0; j < n; j++) ly[j] = (int16_t)y[j];
+  M->ln[sc][at] = (uint8_t)n;
+  M->hit += ((rep && !miss ? 255 : 0) - M->hit) >> 3;
+  if (xt) {
+    M->gain += (won / k - M->gain) >> 7;
+    if (M->gain > O6_WORTH) M->on = o6_min(M->on + 1, 4096);
+    else if (!--M->on) M->off = 8192;
+  } else if (!--M->off) {
+    M->on = 512;
+    M->gain = 0;
+  }
+  *ac = ar;
+}
+/* the frame is over; silence: it was one */
+void poa_o6x_end(O6M *M, int32_t silence)
+{
+  if (silence) poa_o6x_silence(M);
+  o6_slow(M);
+  o6_age(M);
+}
+int64_t poa_o6_size(void) { return sizeof(O6M); }
+static void o6_angles(O6M *M)
+{
+  /* atan(2^-k) in 1/2^8 of 1/16384 of a quarter turn */
+  static const int32_t at[20] = {2097152, 1238021, 654136, 332050, 166669, 83416, 41718, 20860, 10430, 5215,
+                                 2608,    1304,    652,    326,    163,    81,    41,    20,    10,    5};
+  int i, k;
+  /* the angle whose tangent is 2^(i / 128), i up to 512: 90 degrees less the one of 2^(-i / 128) */
+  for (i = 0; i <= 512; i++) {
+    int32_t x = 1 << 24, y = o6_scale(1 << 24, -i * 8), z = 0, t;
+    for (k = 0; k < 20; k++) {
+      t = x;
+      if (y > 0) {
+        x += y >> k;
+        y -= t >> k;
+        z += at[k];
+      } else {
+        x -= y >> k;
+        y += t >> k;
+        z -= at[k];
+      }
+    }
+    z = (z + 128) >> 8;
+    M->ang[512 - i] = (int16_t)z;
+    M->ang[512 + i] = (int16_t)(16384 - z);
+  }
+}
+/* v: V(n, k), the vectors of n values with k pulses, saturated: rows of 131. The prior of "none here", of
+   "no more here" when there was one, with every vector as likely */
+static void o6_priors(O6M *M, const uint64_t *v)
+{
+  int i, k, z;
+#define V(n, k) v[(n) * 131 + (k)]
+  for (i = 2; i <= 176; i++)
+    for (k = 0; k < O6_VK; k++) {
+      uint64_t a = V(i, k), b = V(i - 1, k), s = 0, top = b;
+      int sh = 0;
+      M->pri[0][i * O6_VK + k] = M->st16[ratio12(a - b, a)];
+      while (top >> 50) {
+        top >>= 1;
+        sh++;
+      }
+      for (z = 0; z <= k; z++) s += V(i - 1, z) >> sh;
+      M->pri[1][i * O6_VK + k] = M->st16[ratio12(s - top, s)];
+    }
+#undef V
+}
+void poa_o6_init(O6M *M, const uint64_t *v) /* M: zeros */
+{
+  int i, k, q, g;
+  v6_tabs(M->st16, M->sq16, M->lgt);
+  for (i = 0; i < 256; i++) {
+    M->rec[i] = 131072 / (2 * i + 3);
+    M->rt9[i] = 30 + (i < 255 ? 60 * 16 / (16 + i) : 0);
+    M->rtp[i] = (int16_t)(12 + (i < 255 ? 60 * 16 / (16 + i) : 0));
+  }
+  M->on = 4096;
+  o6_angles(M);
+  o6_priors(M, v);
+  for (q = 0; q < 2; q++) {
+    for (i = 0; i < 1024; i++)
+      for (k = 0; k <= O6_C5; k++) M->w5[q][i * O6_N5 + k] = k < O6_C5 ? 1500 : 8000;
+    for (i = 0; i < 4096; i++)
+      for (k = 0; k <= O6_C9; k++) M->w9[q][i * O6_N9 + k] = k < O6_C9 ? 1500 : 8000;
+    for (i = 0; i < O6_SP; i++) {
+      M->wp[q][i * O6_NP] = 15000;
+      M->wp[q][i * O6_NP + 15] = 1000;
+    }
+    for (i = 0; i < 21; i++) {
+      M->s.lst[i] = M->s.lsts[i] = -1;
+      for (k = 0; k < 32; k++) M->s.lth[q][i][k] = M->s.lths[q][i][k] = -1;
+    }
+  }
+  for (i = 0; i < 1472; i++)
+    if ((g = o6_grp(i)) >= 0) {
+      if (g >= 96 && g < 152) v6_copy(M->w9[0] + i * O6_N9, o6_w[g], sizeof o6_w[g]);
+      else v6_copy(M->w5[0] + i * O6_N5, o6_w[g], 2 * O6_N5);
+    }
+  for (i = 0; i < 128; i++) v6_copy(M->wp[0] + i * O6_NP, o6_wp[i >> 5], sizeof o6_wp[0]);
+  for (i = 0; i < 64 * 8; i++) M->sw[i] = (i & 7) < 2 ? 6000 : (i & 7) < 4 ? 2000 : 0;
+  for (k = 0; k < 33; k++) {
+    uint16_t p = M->sq16[v6_clp(k * 128, 0, 4095)];
+    for (i = 0; i < 4096; i++) M->a9[i * 33 + k] = p;
+    for (i = 0; i < 1024; i++) M->ap[i * 33 + k] = p;
+  }
+}

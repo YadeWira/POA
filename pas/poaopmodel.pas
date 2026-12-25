@@ -45,7 +45,7 @@ type
       Range: LongWord; var V: LongInt); override;
     procedure Pulses(Coder: TOpCoder; Band, Depth, N, K: Integer;
       var Y: array of LongInt); override;
-    procedure StartFrame(Coder: TOpCoder);
+    procedure StartFrame(Coder: TOpCoder); override;
   private
     T: array[0..OM_INPUTS - 1] of TCtxTable;
     TabMask: SizeInt;
@@ -68,6 +68,9 @@ type
     function CodeBit(Bit, Sub, MixSel, ApCtx: Integer): Integer;
     function SymKey(El: TOpElem; Band, Info: Integer): Integer;
   end;
+
+{ V(n, k): the vectors of n values with k pulses, saturated; rows of 131 }
+function OpVectors: PQWord;
 
 implementation
 
@@ -101,6 +104,11 @@ begin
       VTab[n, k] := s;
     end;
   end;
+end;
+
+function OpVectors: PQWord;
+begin
+  Result := @VTab[0, 0];
 end;
 
 function Ratio12(A, B: QWord): Integer;

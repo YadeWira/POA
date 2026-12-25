@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -178,7 +178,7 @@ type
     VmSrc: TVbModelSource;
     V6: TVb6;                   { format 6's Vorbis: the model, and the setup of stream V6k }
     V6k: Integer;
-    Om: TOpModel;
+    Om: TOpHook;                 { TOp6Model from format 6 on, or TOpModel }
     Oc: TOpCoder;
     Tm: TThModel;
     Tc: TThCoder;               { the Theora reader, of one stream at a time }
@@ -505,9 +505,18 @@ begin
   silk := OpusIsSilk(fr.Toc);
   if Om = nil then
   begin
-    if TabBits < 20 then Om := TOpModel.Create(TabBits) else Om := TOpModel.Create(20);
-    Om.Ac := @Ac;
     Oc := TOpCoder.Create;
+    if Format >= 6 then
+    begin
+      Om := TOp6Model.Create;
+      TOp6Model(Om).Ac := @Ac;
+      Oc.Ox := TOp6Model(Om).M;
+    end
+    else
+    begin
+      Om := TOpModel.Create(Min(TabBits, 20));
+      TOpModel(Om).Ac := @Ac;
+    end;
   end;
   for f := 0 to fr.Count - 1 do
   begin
@@ -526,6 +535,7 @@ begin
       if silk then Inc(Stats.SilkRawFrames) else Inc(Stats.OpusRawFrames);
       Continue;
     end;
+    if Format >= 6 then NeedFormat := 6;
     Oc.Hook := Om;
     if silk then
     begin
@@ -1633,7 +1643,6 @@ end;
 function LikelyFormat(cd: TCoder): Byte;
 var
   k: Integer;
-  i: SizeInt;
 begin
   Result := 1;
   if cd.Native then Exit(5);
@@ -1642,14 +1651,7 @@ begin
       ocTheora, ocVorbis: Exit(6);
       ocFlac: Result := 5;
       ocSpeex: if Result < 3 then Result := 3;
-      ocOpus:
-        if Result < 2 then
-          for i := 2 to cd.Streams[k].NPk - 1 do
-            if (Length(cd.Streams[k].Pk[i]) > 0) and not OpusIsCelt(cd.Streams[k].Pk[i][0]) then
-            begin
-              Result := 2;
-              Break;
-            end;
+      ocOpus: if cd.Streams[k].NPk > 2 then Exit(6);
     end;
 end;
 
