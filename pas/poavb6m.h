@@ -60,6 +60,9 @@ typedef struct V6M {
   int16_t ow[3][1024 * V6_ON] V6_AL;
   uint16_t oa[1024 * 33];
   uint32_t ocx[V6_OC];
+  /* how far the arrays below have been written, so that a small packet clears little: acc, q8, sc and cu; cls;
+     pq. rest: every fa and fx are 0 up to there */
+  int32_t wr[V6_MAXC], wrc[V6_MAXC], wrp[2][V6_MAXC], rest[2][V6_MAXC];
   int32_t acc[V6_MAXC][V6_LW];
   int8_t q8[V6_MAXC][V6_LW];
   int16_t cu[V6_MAXC][V6_LW] V6_AL, sc[V6_MAXC][V6_LW] V6_AL, rm[V6_MAXC][V6_LW] V6_AL;

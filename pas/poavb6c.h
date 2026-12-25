@@ -904,11 +904,13 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
   for (i = 0; i < m->steps; i++)
     if (nz[m->mag[i]] || nz[m->ang[i]]) nz[m->mag[i]] = nz[m->ang[i]] = 1;
   for (c = 0; c < s->ch; c++) {
-    v6_zero(M->acc[c], 4 * (size_t)(N + 2 * V6_PAD));
-    v6_zero(M->q8[c], (size_t)(N + 2 * V6_PAD));
-    v6_zero(M->sc[c], 2 * (size_t)(N + 2 * V6_PAD));
-    for (i = 0; i < N + 2 * V6_PAD; i++) M->cu[c][i] = V6_Z0;
-    v6_zero(M->cls[c], sizeof M->cls[c]);
+    const int n = M->wr[c];
+    v6_zero(M->acc[c], 4 * (size_t)n);
+    v6_zero(M->q8[c], (size_t)n);
+    v6_zero(M->sc[c], 2 * (size_t)n);
+    for (i = 0; i < n; i++) M->cu[c][i] = V6_Z0;
+    v6_zero(M->cls[c], (size_t)M->wrc[c]);
+    M->wr[c] = M->wrc[c] = 0;
   }
   M->kn = 0;
   M->hr = 128;
@@ -945,6 +947,10 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
       R[nr].parts = (le - R[nr].lb) / q->psz;
       const int parts = R[nr].parts, *dn = R[nr].dn, *chs = R[nr].chs;
       R[nr].p0 = pp;
+      for (c = 0; c < nc; c++) {
+        j = parts + cpc + 24;
+        if (dn[c] && j > M->wrc[chs[c]]) M->wrc[chs[c]] = j < (int)sizeof M->cls[0] ? j : (int)sizeof M->cls[0];
+      }
       if (enc) {
         int p2 = pp;
         for (pc = 0; pc < parts;) {
@@ -1058,6 +1064,11 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
               g.mxp = 0;
               g.ncl = M->cls[ch][9 + pc];
               if (nch == 1) g.chs[0] = ch;
+              for (w = 0; w < nch; w++) {
+                int to = V6_PAD + v6_p0b(p0 + q->psz, nch) + bk->dims + 1;
+                if (to > V6_LW) to = V6_LW;
+                if (to > M->wr[g.chs[w]]) M->wr[g.chs[w]] = to;
+              }
               for (w = 0; w < cnt; w++) {
                 const int pos = q->type == 0 ? p0 + w : p0 + w * bk->dims;
                 V[w] =
@@ -1109,8 +1120,23 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
   for (c = 0; c < s->ch; c++) {
     int16_t *fa = M->fa[bf][c] + V6_PAD;
     const uint8_t *cv = M->curve[c];
-    v6_copy(M->pq[bf][c], M->cu[c], 2 * (size_t)(N + V6_PAD));
     {
+      const int n = M->wr[c] < N + V6_PAD ? M->wr[c] : N + V6_PAD, o = M->wrp[bf][c];
+      v6_copy(M->pq[bf][c], M->cu[c], 2 * (size_t)n);
+      for (i = n; i < o && i < N + V6_PAD; i++) M->pq[bf][c][i] = V6_Z0;
+      M->wrp[bf][c] = o > N + V6_PAD ? o : n;
+    }
+    if (!M->fl[c].used && !M->wr[c]) { /* silent: they go to 0 */
+      int16_t *fx = M->fx[bf][c] + V6_PAD, z = 0;
+      if (M->rest[bf][c] >= N) continue;
+      for (i = 0; i < N; i++) {
+        fa[i] = (int16_t)(fa[i] + ((int16_t)-fa[i] >> 3));
+        fx[i] = (int16_t)(fa[i] >> 3);
+        z |= fa[i];
+      }
+      if (!z) M->rest[bf][c] = N;
+    } else {
+      M->rest[bf][c] = 0;
       const int16_t *sc = M->sc[c] + V6_PAD;
       int16_t *fx = M->fx[bf][c] + V6_PAD;
       for (i = 0; i < N; i++) {
@@ -1123,8 +1149,11 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
     }
   }
   {
-    int np = 0, n = N, h = M->nh & (V6_HMAX - 1), len;
+    int np = 0, n = 0, h = M->nh & (V6_HMAX - 1), len;
     uint8_t *b;
+    for (c = 0; c < s->ch; c++)
+      if (M->wr[c] - V6_PAD > n) n = M->wr[c] - V6_PAD;
+    n = n < N ? (n + 31) & ~31 : N;
     for (; n > 0; n -= 32) {
       int any = 0;
       for (c = 0; c < s->ch; c++)
@@ -1133,7 +1162,7 @@ static int v6_packet(V6M *M, ArCore *a, V6Setup *s)
     }
     if (n < 0) n = 0;
     for (c = 0; c < s->ch; c++) {
-      int e = V6_CLSN;
+      int e = v6_clp(M->wrc[c], 0, V6_CLSN);
       while (e > 0 && !M->cls[c][7 + e]) e--;
       if (e > np) np = e;
     }
@@ -1218,12 +1247,24 @@ int32_t poa_v6_setup(const uint8_t *m, uint8_t *mem, int64_t cap, const uint8_t 
   for (i = 0; i < s->nbooks; i++)
     if (s->bk[i].grid && !v6_prior(M, s, &s->bk[i], &left)) goto no;
   for (i = 0; i < s->nres; i++)
-    if (!v6_classpri(M, s, &s->res[i])) goto no;
+  {
+    V6Res *q = &s->res[i];
+    int j, k;
+    for (j = 0; j < i && (s->res[j].cbook != q->cbook || s->res[j].ncls != q->ncls); j++) {}
+    if (j == i) {
+      if (!v6_classpri(M, s, q)) goto no;
+      continue;
+    }
+    q->nb = s->res[j].nb;
+    for (k = 0; k < 8; k++) q->cpri[k] = s->res[j].cpri[k];
+  }
   if (!v6_room(s)) goto no;
   return 1;
 no:
   return s->lack ? -1 : 0;
 }
+/* how much of mem the last setup took */
+int64_t poa_v6_used(const uint8_t *mem) { return ((const V6Setup *)mem)->at; }
 /* encoding: 0, or the most bytes the packet takes when poa_v6_encode codes it */
 int32_t poa_v6_check(uint8_t *mem, const uint8_t *p, int32_t n)
 {

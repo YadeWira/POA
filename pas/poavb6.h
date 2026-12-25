@@ -319,6 +319,7 @@ static int v6_ident(V6Setup *s, const uint8_t *p, int n)
 }
 static int v6_setup(V6Setup *s, const uint8_t *p, int n)
 {
+  int32_t cells = 1 << 21; /* of the class books' tables, all together */
   V6Bits r = {p, 56, (int64_t)n * 8, 0};
   int i, j, k, e;
   int64_t left = 1 << 20;
@@ -342,7 +343,7 @@ static int v6_setup(V6Setup *s, const uint8_t *p, int n)
       f->nb = v6_bits(&r, 4) + 1;
       for (j = 0; j < f->nb; j++)
         if ((f->books[j] = v6_bits(&r, 8)) >= s->nbooks) return 0;
-      if (!f->order || !f->ampbits) return 0;
+      if (!f->order || !f->ampbits || f->ampbits > 32) return 0;
     } else if (f->type == 1) {
       int mc = -1;
       f->parts = v6_bits(&r, 5);
@@ -421,10 +422,16 @@ static int v6_setup(V6Setup *s, const uint8_t *p, int n)
       pw *= q->ncls;
       if (pw > 65536) break;
     }
-    if (cb->dims <= 8 && pw <= 65536 && cb->entries <= pw) {
+    if (!q->npass) q->npass = 1; /* no books at all: the class words are read all the same */
+    /* what the class book's lengths say; residues alike share it */
+    for (k = 0; k < i && (s->res[k].cbook != q->cbook || s->res[k].ncls != q->ncls); k++) {}
+    if (k < i)
+      for (j = 0; j < 8; j++) q->mass[j] = s->res[k].mass[j];
+    else if (cb->dims <= 8 && pw <= 65536 && cb->entries <= pw) {
       int32_t qq = pw;
       for (j = 0; j < cb->dims; j++) {
         qq /= q->ncls;
+        if ((cells -= pw / qq) < 0) return 0;
         V6_NEW(q->mass[j], pw / qq * 8);
         for (e = 0; e < cb->entries; e++)
           if (cb->len[e]) q->mass[j][e / qq] += 1ull << (32 - cb->len[e]);

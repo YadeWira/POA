@@ -20,6 +20,7 @@ type
     ModBuf, SetBuf: Pointer;
     Model, Setup: PByte;
     Id, Su: TBytes;               { the headers Setup was made from }
+    First: Int64;                 { the memory a setup is tried with }
     Room: LongInt;                { the most bytes the packet checked takes coded }
   public
     Ready: Boolean;               { the headers were read: packets can be }
@@ -38,12 +39,13 @@ type
 implementation
 
 const
-  SETUP_FIRST = 1 shl 20;         { a setup's memory: tried with this, then twice as much }
+  SETUP_FIRST = 1 shl 20;         { a setup's memory: tried with this or what the last one took, then 4 times as much }
   SETUP_MAX = 1 shl 27;
 
 function poa_v6_size: Int64; cdecl; external;
 procedure poa_v6_init(m: PByte); cdecl; external;
 function poa_v6_setup(m, mem: PByte; cap: Int64; id: PByte; idn: LongInt; su: PByte; sun: LongInt): LongInt; cdecl; external;
+function poa_v6_used(mem: PByte): Int64; cdecl; external;
 function poa_v6_check(mem, p: PByte; n: LongInt): LongInt; cdecl; external;
 function poa_v6_encode(m, mem: PByte; var a: TArCore; p: PByte; n: LongInt): LongInt; cdecl; external;
 function poa_v6_decode(m, mem: PByte; var a: TArCore; out o: PByte): LongInt; cdecl; external;
@@ -64,6 +66,7 @@ begin
   ModBuf := AllocMem(poa_v6_size + 64);
   Model := Align64(ModBuf);
   poa_v6_init(Model);
+  First := SETUP_FIRST;
 end;
 
 destructor TVb6.Destroy;
@@ -83,15 +86,19 @@ begin
   Id := aId;
   Su := aSu;
   if (Length(Id) = 0) or (Length(Su) = 0) then Exit;
-  cap := SETUP_FIRST;
+  cap := First;
   repeat
+    if cap > SETUP_MAX then cap := SETUP_MAX;
     if SetBuf <> nil then FreeMem(SetBuf);
     SetBuf := nil;
     SetBuf := AllocMem(cap + 64);
     Setup := Align64(SetBuf);
     r := poa_v6_setup(Model, Setup, cap, @Id[0], Length(Id), @Su[0], Length(Su));
-    cap := cap * 2;
-  until (r >= 0) or (cap > SETUP_MAX);
+    if (r >= 0) or (cap = SETUP_MAX) then Break;
+    cap := cap * 4;
+  until False;
+  First := poa_v6_used(Setup);
+  if First < SETUP_FIRST then First := SETUP_FIRST;
   Ready := r = 1;
 end;
 

@@ -706,6 +706,18 @@ begin
   Result := V6;
 end;
 
+{ Whether the older reader has room for the amplitudes of the floors of
+  type 0 (32 bits; the format allows 63): if not, the packets go as bytes. }
+function ReadableAmps(const s: TVorbisSetup): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to High(s.Floors) do
+    if (s.Floors[i].FType = 0) and (s.Floors[i].F0.AmpBits > 32) then Exit;
+  Result := True;
+end;
+
 { Format 6: a Vorbis packet that Check took, whole. }
 procedure TCoder.CodeVorbis6(k: Integer; var pk: TPacket);
 var
@@ -990,13 +1002,14 @@ begin
     if Side.CodeFlag(Ac, kind, 1) <> 0 then
     begin
       CodeVorbis6(k, pk);
+      NoteVorbisPacket(k, pk, idx);
       Exit;
     end;
   end
   else if (Streams[k].Codec = ocVorbis) and s^.HaveSetup then
   begin
     if Ac.Encoding then
-      if (Length(pk) > 0) and ((pk[0] and 1) = 0) and not RawAudio and
+      if (Length(pk) > 0) and ((pk[0] and 1) = 0) and not RawAudio and ReadableAmps(s^) and
          (VorbisReadAudio(s^, pk, 0, Length(pk), vp) = vsOk) then
         kind := KIND_VORBIS;
     kind := Side.CodeFlag(Ac, kind, 1);
@@ -1154,6 +1167,11 @@ begin
       CodePacket(k, pk, i);
       Streams[k].Pk[i] := pk;
     end;
+    { a long chain: its setups are not kept (the older model may still look
+      at the last one it had) }
+    if Vm = nil then States[k].Vs := Default(TVorbisSetup);
+    States[k].VbId := nil;
+    States[k].VbSu := nil;
   end;
 end;
 
