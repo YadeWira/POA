@@ -112,10 +112,10 @@ done
 [ "$nref" -ge 36 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file is written in the oldest format that holds it (doc/STABILITY.md):
-# 1 if nothing goes through a model; with frames of any codec that do, 6;
-# with a Theora setup format 6 refuses, 3; a small file with FLAC or Speex as
+# 1 if nothing goes through a model; with frames of any codec that do, 6
+# (theora_badsetup: by its Speex stream); a small file with FLAC or Speex as
 # format 5 has it, where that comes out smaller
-for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:3 speex_16k.spx:6 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 vorbis_two_covers.ogg:6; do
+for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:6 speex_16k.spx:6 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 vorbis_two_covers.ogg:6; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
