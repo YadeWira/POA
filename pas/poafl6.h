@@ -40,6 +40,7 @@
 #define FL6_B 128
 #define FL6_LAMS 3 /* forgetting: 1 - 2^-4 a block */
 #define FL6_DEC(r) ((r) >> FL6_LAMS)
+#define FL6_LOW 3 /* blocks of 256 samples far under the level before the scale follows */
 #define FL6_SD 9
 #define FL6_SK 15
 #define FL6_ED 7
@@ -113,6 +114,9 @@ typedef struct {
   int32_t ea[FL6_NL]; /* running mean of each stage's miss, x128 */
   int32_t lr; /* the stages' scale: the miss in Q8 >> lr */
   int64_t lev; /* running mean of the least squares' miss, Q8 x 256 */
+  int64_t sum; /* of its last samples' miss, Q8 */
+  int64_t low; /* the largest of the last ones, all far under lev... */
+  int32_t nlow; /* ...and how many */
   int64_t p1;
   int32_t v0; /* its miss in the stages' scale */
 } Fl6Chan;
@@ -227,7 +231,12 @@ static void fl6_tab(void)
   }
 }
 
-static inline int64_t shs(int64_t v, int32_t s) { return s >= 0 ? (int64_t)((uint64_t)v << s) : v >> -s; }
+/* v 2^s, for any s */
+static inline int64_t shs(int64_t v, int32_t s)
+{
+  if (s > 63) return 0;
+  return s >= 0 ? (int64_t)((uint64_t)v << s) : v >> (s < -63 ? 63 : -s);
+}
 
 /* w (Q24): the solution of A w = b, k unknowns. A (Q60, its diagonal
    under 1) by rows of FL6_K, its lower half; b Q60. */
@@ -807,6 +816,47 @@ static void fl6_scale(Fl6Chan *h, int32_t at, int32_t want)
   h->lr = want;
 }
 
+/* the stages' scale, by the level of the miss, and with it the stacks';
+   n: the samples of the frame so far. A level that has fallen by far is
+   taken at once: its mean over 1024 samples would hold for thousands. */
+static __attribute__((noinline)) int32_t fl6_level(Fl6Group *g, Fl6Stack *const *stk, int32_t ibps, int32_t n)
+{
+  int32_t c, i, w, lm = 0;
+  for (c = 0; c < g->nc; c++) {
+    Fl6Chan *h = &g->c[c];
+    if (h->lr < 0) h->lev = (int64_t)1 << (ibps + 3);
+    if (n) { /* the sum, of 256 samples: x256 already */
+      if (h->sum < h->lev >> 4) {
+        if (h->sum > h->low) h->low = h->sum;
+        if (++h->nlow == FL6_LOW) {
+          h->lev = h->low;
+          h->low = h->nlow = 0;
+        }
+      } else h->low = h->nlow = 0;
+    }
+    h->sum = 0;
+    w = bitlen((uint64_t)h->lev >> 8) - 9;
+    if (w < 0) w = 0;
+    if (h->lr < 0 || w > h->lr || w < h->lr - 1) fl6_scale(h, FL6_LPAD + n, w);
+    if (h->lr > lm) lm = h->lr;
+  }
+  for (c = 0; c < g->nc; c++) {
+    Fl6Stack *t = stk[c];
+    if (t->lr != lm) {
+      int32_t d = 2 * (t->lr - lm);
+      int64_t mx = 0;
+      for (i = 0; i < FL6_ST; i++)
+        if (t->c[i * FL6_ST + i] > mx) mx = t->c[i * FL6_ST + i];
+      if (d > 0 && bitlen((uint64_t)mx) + d > 40)
+        d = 40 - bitlen((uint64_t)mx); /* far louder then: its weight held */
+      for (i = 0; i < FL6_ST * FL6_ST; i++) t->c[i] = shs(t->c[i], d);
+      for (i = 0; i < FL6_ST; i++) t->b[i] = shs(t->b[i], d);
+      t->lr = lm;
+    }
+  }
+  return lm;
+}
+
 /* w y for the depths up to 16, Q20 */
 static inline int64_t fl6_dotw(const int16_t *wh, const int16_t *wl, const int16_t *y, int32_t n)
 {
@@ -972,30 +1022,16 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
     }
   } else as = 0;
   for (c = 0; c < nc; c++) {
-    Fl6Chan *h = &g->c[c];
-    int32_t w;
-    if (h->lr < 0) h->lev = (int64_t)1 << (f->ibps + 3);
-    w = bitlen((uint64_t)h->lev >> 8) - 9;
-    if (w < 0) w = 0;
-    if (h->lr < 0 || w > h->lr || w < h->lr - 1) fl6_scale(h, FL6_LPAD, w);
+    stk[c] = &s->st[kind[c]];
     lim[c] = ((int64_t)1 << (f->s[c0 + c].bps + f->s[c0 + c].wasted - 1 + 8));
   }
-  lm = g->c[0].lr;
-  if (nc == 2 && g->c[1].lr > lm) lm = g->c[1].lr;
-  for (c = 0; c < nc; c++) {
-    Fl6Stack *t = stk[c] = &s->st[kind[c]];
-    if (t->lr != lm) {
-      int32_t d = 2 * (t->lr - lm);
-      for (i = 0; i < FL6_ST * FL6_ST; i++) t->c[i] = shs(t->c[i], d);
-      for (i = 0; i < FL6_ST; i++) t->b[i] = shs(t->b[i], d);
-      t->lr = lm;
-    }
-  }
+  lm = fl6_level(g, stk, f->ibps, 0);
   /* a value in Q8 to the stacks' scale */
 #define SC(v) cl20(((v) << 3) >> lm)
   for (n = 0; n < bs; n++) {
     int64_t pc[2], q[FL6_NL][2], X[2] = {0, 0}, Y[2], base0 = 0, MV[2], e;
     int32_t fresh = (n & 15) == 0, mv = g->ml > 0, hit = 0;
+    if ((n & 255) == 0 && n) lm = fl6_level(g, stk, f->ibps, n);
     for (c = 0; c < nc; c++) {
       Fl6Chan *h = &g->c[c];
       int64_t d = 0, u;
@@ -1138,6 +1174,7 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       h->y[FL6_PAD + n] = (int32_t)Y[c];
       if (!wide) h->y16[FL6_PAD + n] = (int16_t)sat16(Y[c]); /* not -32768: two of its squares do not fit */
       e = Y[c] * 256 - h->p1;
+      h->sum += e < 0 ? -e : e;
       h->lev += ((e < 0 ? -e : e) * 256 - h->lev) >> 10;
       v = sat16(e >> h->lr);
       for (j = 0; j < FL6_NL; j++) {
@@ -1440,7 +1477,7 @@ static int32_t fl6_alike(const Fl6Frame *f, const Fl6Sub *x, const Fl6Sub *y)
 FL6_IN void poa_fl6_frame(Fl6 *s, ArCore *a, int32_t sbps)
 {
   Fl6Frame *f = &s->fr;
-  int32_t h[7], i, c, bps, enc = a->enc;
+  int32_t h[7] = {0}, i, c, bps, enc = a->enc;
   int64_t want;
   if (enc) {
     h[0] = f->blocking;
@@ -1564,9 +1601,10 @@ FL6_IN void poa_fl6_frame(Fl6 *s, ArCore *a, int32_t sbps)
     if (u->type == 0) {
       int32_t v = (int32_t)((uint32_t)u->x[0] & (uint32_t)((1ull << u->bps) - 1));
       if (fl6_ad(a, &s->pm[28 * 256], v == 0, 4)) v = 0;
-      else
-        v = (int32_t)(fl6_raw(a, (uint32_t)v >> 12, u->bps > 12 ? u->bps - 12 : 0) << 12 |
-                      fl6_raw(a, (uint32_t)v & 4095, 12));
+      else {
+        const uint32_t hi = fl6_raw(a, (uint32_t)v >> 12, u->bps > 12 ? u->bps - 12 : 0);
+        v = (int32_t)(hi << 12 | fl6_raw(a, (uint32_t)v & 4095, 12));
+      }
       v = fl6_sext((uint32_t)v, u->bps);
       for (i = 0; i < f->bs; i++) u->x[i] = v;
     } else if (u->type >= 32) {
@@ -2025,7 +2063,7 @@ static int32_t fl6_l2(uint64_t v)
    square wave, clicks in silence), which the older model learns whole. h:
    FL6_FEW numbers, any. The encoder's choice alone. */
 #define FL6_FEW 8192
-#define FL6_FR 45 /* in 100: near even the estimate is not to be trusted */
+#define FL6_FR 60 /* in 100: near even the estimate is not to be trusted */
 FL6_IN int32_t poa_fl6_few(const Fl6 *s, uint16_t *h)
 {
   const Fl6Frame *f = &s->fr;
@@ -2068,7 +2106,7 @@ FL6_IN void poa_fl6_setlast(Fl6 *s, int64_t num, int32_t bs)
 {
   s->lastnum = num;
   s->lastbs = bs;
-  s->havelast = 1;
+  s->havelast = bs >= 0; /* -1: no frame before */
 }
 FL6_IN int64_t poa_fl6_most(const Fl6 *s) { return (int64_t)s->fr.bs * s->fr.nch * 5 + 4096; }
 /* the most it takes coded: a sample, a sign, 61 steps and a bit of under

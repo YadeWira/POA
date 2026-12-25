@@ -74,7 +74,7 @@ int POA_CALL poa_compress(const void *in, size_t in_size, void **out, size_t *ou
 /* A .poa -> the original, checked against its size and hash. max_size caps
    the original's size (0: no cap but the library's own, 2^31; above the
    cap: POA_E_MEMORY, before decoding); a decode also takes the models'
-   tables, up to about 60 MB. POA_E_VERSION: a newer POA wrote it. */
+   tables, up to about 60 MB (160 MB for a FLAC file of 8 channels). POA_E_VERSION: a newer POA wrote it. */
 int POA_CALL poa_decompress(const void *in, size_t in_size, void **out, size_t *out_size,
                             size_t max_size, int threads);
 

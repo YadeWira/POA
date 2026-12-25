@@ -169,7 +169,6 @@ type
     Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
     FlReady: Boolean;           { FLAC: the STREAMINFO read }
     FlPred: TFlPred;            { FLAC, format 4: the residuals' prediction }
-    Fl6: TFl6;                  { FLAC, format 6: the frames' model }
   end;
 
   TCoder = class
@@ -188,6 +187,8 @@ type
     SpxM: TSxModel;
     SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
     FlM: TFlModel;
+    Fl6: TFl6;                  { FLAC, format 6: the frames' model... }
+    Fl6Stream: Integer;         { ...and the stream it is at }
     FlC: TFlCoder;              { the FLAC reader, set to each stream's STREAMINFO }
     FlStream: Integer;          { the stream FlC predicts frame numbers for }
     Streams: array of TStreamInfo;
@@ -236,6 +237,7 @@ type
     procedure CodeFlac(k: Integer; var pk: TPacket);
     procedure CodeFlac6(k: Integer; var pk: TPacket; used: SizeInt);
     procedure FlacInStep(k: Integer; New: Boolean);
+    procedure FlacModel6(k: Integer);
     function Num(v: QWord; ctx: Integer; hi: QWord): QWord;
     function FlacCoder(k: Integer): TFlCoder;
   end;
@@ -275,11 +277,11 @@ begin
   SpxM.Free;
   FlC.Free;
   FlM.Free;
+  Fl6.Free;
   for k := 0 to High(States) do
   begin
     States[k].Th.Free;
     States[k].FlPred.Free;
-    States[k].Fl6.Free;
   end;
   Tm.Free;
   Side.Free;
@@ -861,12 +863,25 @@ procedure TCoder.FlacInStep(k: Integer; New: Boolean);
 var c: TFlCoder;
 begin
   c := FlacCoder(k);
-  if New then States[k].Fl6.SetLast(c.LastNum, c.LastBlock)
+  if New then Fl6.SetLast(c.LastNum, c.LastBlock)
   else
   begin
-    States[k].Fl6.Last(c.LastNum, c.LastBlock);
+    Fl6.Last(c.LastNum, c.LastBlock);
     c.HaveLast := True;
   end;
+end;
+
+{ Format 6's model at stream k: one for the whole file, as streams come one
+  after another; what it has learnt serves the next one like the last. }
+procedure TCoder.FlacModel6(k: Integer);
+begin
+  with States[k].Fl do
+  begin
+    if (Fl6 <> nil) and ((Fl6.Channels <> Channels) or (Fl6.Bps <> Bps)) then FreeAndNil(Fl6);
+    if Fl6 = nil then Fl6 := TFl6.Create(Channels, Bps)
+    else if Fl6Stream <> k then Fl6.SetLast(0, -1);
+  end;
+  Fl6Stream := k;
 end;
 
 { A FLAC frame through format 6's model (encoding, the one it has just
@@ -874,12 +889,12 @@ end;
 procedure TCoder.CodeFlac6(k: Integer; var pk: TPacket; used: SizeInt);
 var n: SizeInt; most: QWord;
 begin
-  if Ac.Encoding then States[k].Fl6.Encode(Ac)
+  if Ac.Encoding then Fl6.Encode(Ac)
   else
   begin
     most := FLAC_MAX_PACKET;
     if most > Budget then most := Budget;
-    States[k].Fl6.Decode(Ac, pk, most);
+    Fl6.Decode(Ac, pk, most);
     used := Length(pk);
     Dec(Budget, used);
   end;
@@ -1030,11 +1045,11 @@ begin
     if (Format >= 6) and (States[k].Fl.Bps <= 24) then
     begin
       NeedFormat := 6;
-      if States[k].Fl6 = nil then States[k].Fl6 := TFl6.Create(States[k].Fl.Channels, States[k].Fl.Bps);
+      FlacModel6(k);
       used := 0;
       if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) then
-        used := States[k].Fl6.Read(@pk[0], Length(pk));
-      if Side.CodeFlag(Ac, Ord((used > 0) and not States[k].Fl6.Still), 212) <> 0 then
+        used := Fl6.Read(@pk[0], Length(pk));
+      if Side.CodeFlag(Ac, Ord((used > 0) and not Fl6.Still), 212) <> 0 then
       begin
         CodeFlac6(k, pk, used);
         FlacInStep(k, False);
@@ -1050,7 +1065,7 @@ begin
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);
-      if States[k].Fl6 <> nil then FlacInStep(k, True);
+      if (Format >= 6) and (States[k].Fl.Bps <= 24) then FlacInStep(k, True);
       Exit;
     end;
     if (Length(pk) > 0) and (pk[0] = $FF) then Inc(Stats.FlacRawFrames);
@@ -1707,12 +1722,24 @@ end;
 function LikelyFormat(cd: TCoder): Byte;
 var
   k: Integer;
+  inf: TFlInfo;
+  ready: Boolean;
 begin
   Result := 1;
-  if cd.Native then Exit(6);
+  inf := Default(TFlInfo);
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
-      ocTheora, ocVorbis, ocFlac: Exit(6);
+      ocTheora, ocVorbis: Exit(6);
+      ocFlac:
+        begin
+          Result := 5;
+          ready := False;
+          if cd.Streams[k].NPk > 1 then
+            with cd.Streams[k] do
+              if cd.Native then ready := FlacNativeInfo(@Pk[0][0], Length(Pk[0]), inf)
+              else ready := FlacReadInfo(@Pk[0][0], Length(Pk[0]), inf);
+          if ready and (inf.Bps <= 24) then Exit(6);
+        end;
       ocSpeex: if Result < 3 then Result := 3;
       ocOpus: if cd.Streams[k].NPk > 2 then Exit(6);
     end;
@@ -1833,7 +1860,7 @@ var
   ver5: Boolean;
 begin
   Result := EncodeAs(a, POA_FORMAT, st, beside, verified);
-  if (Length(a) > SMALL) or (Result[4] < 6) or (st.Streams <> 1) or (st.FlacFrames = 0) then Exit;
+  if (Length(a) > SMALL) or (Result[4] < 6) or (st.FlacFrames = 0) then Exit;
   other := EncodeAs(a, 5, st5, beside, ver5);
   if Length(other) >= Length(Result) then Exit;
   Result := other;

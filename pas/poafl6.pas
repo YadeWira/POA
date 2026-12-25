@@ -10,6 +10,7 @@ uses SysUtils, poacm;
 
 type
   TFl6 = class
+    Channels, Bps: Integer;
     constructor Create(AChannels, ABps: Integer);
     destructor Destroy; override;
     { the frame at P, of Len bytes at most: its size; 0: not one for this
@@ -22,13 +23,13 @@ type
       no more than these; Raises EPoaFormat) }
     procedure Encode(var Ac: TArith);
     procedure Decode(var Ac: TArith; var Pk: TBytes; Most: SizeInt);
-    { the number of the frame before, kept in step with the older reader's }
+    { the number of the frame before, kept in step with the older reader's;
+      SetLast(0, -1): none, a new stream }
     procedure Last(out Num: Int64; out Block: LongInt);
     procedure SetLast(Num: Int64; Block: LongInt);
   private
     Mem, HistMem: Pointer;
     S: Pointer;
-    Bps: Integer;
     procedure Room;
   end;
 
@@ -53,6 +54,7 @@ procedure poa_fl6_once; cdecl; external;
 constructor TFl6.Create(AChannels, ABps: Integer);
 begin
   inherited Create;
+  Channels := AChannels;
   Bps := ABps;
   Mem := AllocMem(poa_fl6_size(AChannels) + 64);
   S := Align(Mem, 64);
