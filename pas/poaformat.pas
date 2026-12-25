@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -169,6 +169,7 @@ type
     Fl: TFlInfo;                { FLAC: what its STREAMINFO says }
     FlReady: Boolean;           { FLAC: the STREAMINFO read }
     FlPred: TFlPred;            { FLAC, format 4: the residuals' prediction }
+    Fl6: TFl6;                  { FLAC, format 6: the frames' model }
   end;
 
   TCoder = class
@@ -233,6 +234,8 @@ type
     procedure CodeSpeex(k: Integer; var pk: TPacket);
     function SpeexCoder(k: Integer): TSxCoder;
     procedure CodeFlac(k: Integer; var pk: TPacket);
+    procedure CodeFlac6(k: Integer; var pk: TPacket; used: SizeInt);
+    procedure FlacInStep(k: Integer; New: Boolean);
     function Num(v: QWord; ctx: Integer; hi: QWord): QWord;
     function FlacCoder(k: Integer): TFlCoder;
   end;
@@ -276,6 +279,7 @@ begin
   begin
     States[k].Th.Free;
     States[k].FlPred.Free;
+    States[k].Fl6.Free;
   end;
   Tm.Free;
   Side.Free;
@@ -851,6 +855,50 @@ begin
   Inc(Stats.FlacFrames);
 end;
 
+{ The frame number the two FLAC models go on from, taken by the one from
+  the other. }
+procedure TCoder.FlacInStep(k: Integer; New: Boolean);
+var c: TFlCoder;
+begin
+  c := FlacCoder(k);
+  if New then States[k].Fl6.SetLast(c.LastNum, c.LastBlock)
+  else
+  begin
+    States[k].Fl6.Last(c.LastNum, c.LastBlock);
+    c.HaveLast := True;
+  end;
+end;
+
+{ A FLAC frame through format 6's model (encoding, the one it has just
+  read), and the bytes after it. }
+procedure TCoder.CodeFlac6(k: Integer; var pk: TPacket; used: SizeInt);
+var n: SizeInt; most: QWord;
+begin
+  if Ac.Encoding then States[k].Fl6.Encode(Ac)
+  else
+  begin
+    most := FLAC_MAX_PACKET;
+    if most > Budget then most := Budget;
+    States[k].Fl6.Decode(Ac, pk, most);
+    used := Length(pk);
+    Dec(Budget, used);
+  end;
+  n := Num(Length(pk) - used, 210, QWord(High(n)));
+  if n > 0 then
+  begin
+    if not Ac.Encoding then
+    begin
+      if (n > FLAC_MAX_PACKET) or (QWord(n) > Budget) then
+        raise EPoaFormat.Create('damaged stream (FLAC length)');
+      Dec(Budget, n);
+      SetLength(pk, used + n);
+      FillChar(pk[used], n, 0);
+    end;
+    CodeSome(pk, used, n, 1112);
+  end;
+  Inc(Stats.FlacFrames);
+end;
+
 const
   OPUS_SEEN = 4096;
 
@@ -909,7 +957,7 @@ var
   covers: TCovers;
   withCovers, flacCovers: Boolean;
   vp: TVbPacket;
-  i, n, tailBits: SizeInt;
+  i, n, tailBits, used: SizeInt;
   tail: TBytes;
   br: TBitReader;
   bw: TBitWriter;
@@ -978,6 +1026,21 @@ begin
   { a FLAC frame: through the model when it comes back exact }
   if (Streams[k].Codec = ocFlac) and (Format >= 3) and States[k].FlReady and (idx >= 1) then
   begin
+    { deeper than 24 bits: only the older model reads it }
+    if (Format >= 6) and (States[k].Fl.Bps <= 24) then
+    begin
+      NeedFormat := 6;
+      if States[k].Fl6 = nil then States[k].Fl6 := TFl6.Create(States[k].Fl.Channels, States[k].Fl.Bps);
+      used := 0;
+      if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) then
+        used := States[k].Fl6.Read(@pk[0], Length(pk));
+      if Side.CodeFlag(Ac, Ord((used > 0) and not States[k].Fl6.Still), 212) <> 0 then
+      begin
+        CodeFlac6(k, pk, used);
+        FlacInStep(k, False);
+        Exit;
+      end;
+    end;
     if Ac.Encoding and (Length(pk) >= 6) and (Length(pk) <= FLAC_MAX_PACKET) and FlacIsFrame(@pk[0], Length(pk)) then
       if FlacRoundTrip(FlacCoder(k), @pk[0], Length(pk)) then kind := KIND_FLAC;
     if NeedFormat < 3 then NeedFormat := 3;
@@ -987,6 +1050,7 @@ begin
     if Side.CodeFlag(Ac, Ord(kind = KIND_FLAC), 211) <> 0 then
     begin
       CodeFlac(k, pk);
+      if States[k].Fl6 <> nil then FlacInStep(k, True);
       Exit;
     end;
     if (Length(pk) > 0) and (pk[0] = $FF) then Inc(Stats.FlacRawFrames);
@@ -1645,17 +1709,17 @@ var
   k: Integer;
 begin
   Result := 1;
-  if cd.Native then Exit(5);
+  if cd.Native then Exit(6);
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
-      ocTheora, ocVorbis: Exit(6);
-      ocFlac: Result := 5;
+      ocTheora, ocVorbis, ocFlac: Exit(6);
       ocSpeex: if Result < 3 then Result := 3;
       ocOpus: if cd.Streams[k].NPk > 2 then Exit(6);
     end;
 end;
 
-function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
+{ a as a .poa, in no later a format than `most` }
+function EncodeAs(const a: TBytes; most: Byte; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
 var
   cd: TCoder;
   sc: TOggScan;
@@ -1674,6 +1738,7 @@ begin
   check := nil;
   cd := TCoder.Create(Length(a));
   try
+    cd.Format := most;
     cd.Native := SplitNative(a, cd.Streams);
     if cd.Native then cd.NeedFormat := 5
     else
@@ -1687,7 +1752,7 @@ begin
       try
         check := TCheckThread.Create(True);
         check.Pipe := pipe;
-        check.Fmt := LikelyFormat(cd);
+        check.Fmt := Min(LikelyFormat(cd), most);
         if cd.Native then check.Flags := FLAG_NATIVE;
         check.Size := Length(a);
         check.Start;
@@ -1755,6 +1820,25 @@ begin
     end;
     pipe.Free;
   end;
+end;
+
+{ Of a small FLAC file the older model is tried as well: format 6's takes a
+  while to learn, and a tone of a second or two is over by then. }
+function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
+const
+  SMALL = 256 * 1024;
+var
+  other: TBytes;
+  st5: TPoaStats;
+  ver5: Boolean;
+begin
+  Result := EncodeAs(a, POA_FORMAT, st, beside, verified);
+  if (Length(a) > SMALL) or (Result[4] < 6) or (st.Streams <> 1) or (st.FlacFrames = 0) then Exit;
+  other := EncodeAs(a, 5, st5, beside, ver5);
+  if Length(other) >= Length(Result) then Exit;
+  Result := other;
+  st := st5;
+  verified := ver5;
 end;
 
 function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;
