@@ -1409,3 +1409,6 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
 
 /* format 6's FLAC frames (poafl6.pas) */
 #include "poafl6.h"
+
+/* format 6's Speex packets (poasx6.pas) */
+#include "poasx6.h"

@@ -70,6 +70,8 @@ sh "$OUT/same.sh" "$T/test_vb6" "$T/test_vb6s" tests/ogg/vorbis_*.ogg
 "$T/test_sxmodel" tests/ogg/*.spx
 "$T/test_flac" tests/ogg/*.oga
 "$T/test_fl6" tests/ogg/*.oga tests/ogg/*.flac
+"$T/test_sx6" tests/ogg/*.spx
+sh "$OUT/same.sh" "$T/test_sx6" "$T/test_sx6s" tests/ogg/*.spx
 sh "$OUT/same.sh" "$T/test_fl6" "$T/test_fl6s" tests/ogg/*.oga tests/ogg/*.flac
 "$T/test_flmodel" tests/ogg/*.oga
 "$T/test_pipe" tests/ogg/vorbis_click.ogg tests/ogg/vorbis_cover_jpeg.ogg tests/ogg/opus_16k_mono.opus tests/ogg/speex_16k.spx
@@ -110,15 +112,16 @@ done
 [ "$nref" -ge 36 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file is written in the oldest format that holds it (doc/STABILITY.md):
-# 1 if nothing goes through a model; with Speex, 3; with Theora, Vorbis, Opus
-# or FLAC, 6; a small FLAC file as 5, where that comes out smaller
-for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:3 speex_16k.spx:3 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 vorbis_two_covers.ogg:6; do
+# 1 if nothing goes through a model; with frames of any codec that do, 6;
+# with a Theora setup format 6 refuses, 3; a small file with FLAC or Speex as
+# format 5 has it, where that comes out smaller
+for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:3 speex_16k.spx:6 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 vorbis_two_covers.ogg:6; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')
   [ "$got" = "$want" ] || { echo "FAIL: $o written as format $got, not $want"; exit 1; }
 done
-echo "the oldest format that holds a file: 1 with no model, 3 with Speex, 6 with Theora, Vorbis, Opus or FLAC"
+echo "the oldest format that holds a file: 1 with no model, 6 with Vorbis, Opus, FLAC, Speex or Theora"
 echo "== a name in UTF-8, in what the command writes to a file"
 # --json and list, to a file, carry the name as UTF-8 on every system
 # (on Windows the console's code page would turn it into "?": poaconsole)

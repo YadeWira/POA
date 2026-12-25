@@ -1,0 +1,422 @@
+/* Format 6's Speex, 2 of 2: the walk through a packet and its fields' contexts */
+static const int8_t S6_NB[9][8] = {{0},
+                                   {3, 1, 1, 0, 0, 0, 0, 0},
+                                   {3, 1, 0, 0, 5, 0, 4, 4},
+                                   {3, 0, 0, 7, 5, 1, 4, 5},
+                                   {3, 0, 0, 7, 5, 1, 5, 7},
+                                   {5, 0, 0, 7, 7, 3, 8, 6},
+                                   {5, 0, 0, 7, 7, 3, 8, 8},
+                                   {5, 0, 0, 7, 7, 3, 8, 6},
+                                   {3, 1, 1, 0, 0, 0, 2, 5}};
+static const int8_t S6_WB[5][3] = {{0}, {0, 0, 0}, {4, 5, 0}, {5, 7, 1}, {5, 7, 1}};
+static const int8_t *const S6_CB[9] = {0,        0,         SX_E10_16, SX_E10_32, SX_E8_128,
+                                       SX_E5_64, SX_E5_256, SX_E5_64,  SX_E20_32};
+static const int32_t S6_OL[32] = {
+    16,   21,    28,    38,    50,    67,    89,    118,   157,   209,   279,
+    371,  493,   656,   873,   1162,  1546,  2057,  2738,  3643,  4848,  6451,
+    8585, 11424, 15202, 20230, 26920, 35823, 47671, 63437, 84417, 112336}; /* 16 exp(q / 3.5) */
+static const int16_t S6_S3[8] = {63, 167, 318, 438, 569, 736, 961, 1359}, S6_S1[2] = {722, 1077};
+/* the entry of a codebook nearest to a target, 4 (or 1, or 1/2) times finer than the entries */
+static int32_t s6_near(const int8_t *cb, int32_t d, const int32_t *t, int32_t mul)
+{
+  int32_t i, k, b = 0;
+  int64_t bd = (int64_t)1 << 62;
+  for (i = 0; i < 64; i++) {
+    int64_t e = 0;
+    for (k = 0; k < d; k++) {
+      const int32_t x = t[k] - cb[i * d + k] * mul;
+      e += (int64_t)x * x;
+    }
+    if (e < bd) {
+      bd = e;
+      b = i;
+    }
+  }
+  return b;
+}
+#define CX(i, v) (M->s.cx[i] = (int32_t)(v))
+#define F(el, nb, set, nc) s6_f(M, el, nb, set, nc, 0)
+static int32_t s6_ilog(const Sx6 *M, uint64_t e) /* 64 log2 */
+{
+  int32_t s = 0;
+  while (e > 4094) {
+    e >>= 2;
+    s += 128;
+  }
+  return M->lgt[e] + s;
+}
+/* how much the last S6_W samples follow the ones a lag before: 0..7 */
+static int32_t s6_voiced(const Sx6 *M, const int32_t *x, int32_t lag)
+{
+  static const int16_t T[7] = {-192, -128, -91, -64, -43, -27, -12}; /* 64 log2 of 1/8 to 7/8 */
+  int16_t b[S6_W] V6_AL, c[S6_W] V6_AL;
+  int32_t i, mx = 1, sh = 0, d, e;
+  const int32_t *o = x - S6_W;
+  for (i = 0; i < S6_W; i++) mx |= v6_iab(o[i]) | v6_iab(o[i - lag]);
+  while (mx >> sh > 4095) sh++;
+  for (i = 0; i < S6_W; i++) {
+    b[i] = (int16_t)(o[i] >> sh);
+    c[i] = (int16_t)(o[i - lag] >> sh);
+  }
+  d = v6_dot(b, c, S6_W);
+  if (d <= 0) return 0;
+  e = 2 * s6_ilog(M, (uint64_t)d) - s6_ilog(M, (uint64_t)v6_dot(b, b, S6_W) + 64) -
+      s6_ilog(M, (uint64_t)v6_dot(c, c, S6_W) + 64);
+  for (i = 0; i < 7 && e >= T[i];) i++;
+  return i;
+}
+
+static int32_t s6_nb(Sx6 *M)
+{
+  int32_t n2 = 0, ne = 0, v, k, i, j, id, adv, sm, dsf, c = M->s.pm[0], on = M->md != S6_READ;
+  const int8_t *N;
+  for (;;) {
+    if (M->pos + 5 > M->lim) return 0;
+    for (i = 0; i < S6_NC; i++) CX(i, 0);
+    v = F(S6_FLAG, 1, 0, S6_NC);
+    if (v) {
+      M->fail = 1;
+      return 0;
+    }
+    CX(0, c);
+    CX(1, c * 16 + (M->s.f0[0] >> 1));
+    CX(2, M->s.f0[1]);
+    CX(3, c * 256 + M->s.f0[1] * 16 + M->s.f0[2]);
+    CX(4, 1);
+    CX(5, 2);
+    sm = F(S6_MODE, 4, c, S6_NC);
+    if (sm == 15) return 0;
+    if (sm == 14) {
+      CX(0, 0);
+      id = F(S6_INID, 4, 0, S6_NC);
+      adv = id < 2 ? 1 : id < 8 ? 4 : id < 10 ? 8 : id < 12 ? 16 : id < 14 ? 32 : 64;
+      while (adv > 0) {
+        k = adv > 8 ? 8 : adv;
+        CX(0, id);
+        CX(1, id * 256 + adv);
+        v = F(S6_INDATA, k, id, S6_NC);
+        adv -= k;
+      }
+    } else if (sm == 13) {
+      id = F(S6_USIZE, 4, 0, S6_NC);
+      v = F(S6_UDATA, 5, 0, S6_NC);
+      for (i = 0; i < id; i++) {
+        CX(0, i);
+        CX(1, v);
+        CX(2, i * 256 + v);
+        v = F(S6_UDATA, 8, 0, S6_NC);
+      }
+    } else if (sm > 8) {
+      M->fail = 1;
+      return 0;
+    } else break;
+  }
+  M->s.f0[2] = M->s.f0[1];
+  M->s.f0[1] = c;
+  M->s.pm[0] = sm;
+  if (on) {
+    for (i = 0; i < S6_EH; i++) {
+      M->exc[i] = M->exc[i + S6_FR];
+      M->inn[i] = M->inn[i + S6_FR];
+    }
+    for (i = 0; i < S6_FR; i++) M->exc[S6_EH + i] = M->inn[S6_EH + i] = 0;
+  }
+  if (!sm) return 1;
+  N = S6_NB[sm];
+  dsf = N[6] ? 40 / N[6] : 0;
+  /* the spectrum */
+  {
+    int32_t cur[10];
+    for (i = 0; i < 10; i++) cur[i] = 0;
+    for (i = 0; i < N[0]; i++) {
+      static const int8_t *const LC[5] = {SX_L, SX_L_low1, SX_L_low2, SX_L_high1, SX_L_high2};
+      const int32_t *o = M->s.f0 + 8 + 0, *q = M->s.f1 + 8;
+      int32_t st = N[0] == 3 && i == 2 ? 3 : i, p = i ? M->s.ls[0] : 64, b = st;
+      CX(0, b);
+      CX(1, b | o[st] << 4);
+      CX(2, b | p << 4 | (i > 1 ? M->s.ls[1] : 64) << 11);
+      CX(3, b | p << 4 | o[st] << 11);
+      CX(4, b | o[st] << 4 | q[st] << 11);
+      CX(5, b | p << 4 | o[0] << 11);
+      {
+        const int32_t d = st ? 5 : 10, of = st > 2 ? 5 : 0, mu = !st ? 4 : st & 1 ? 2 : 1;
+        int32_t t[10];
+        if (on) {
+          for (k = 0; k < d; k++) t[k] = M->s.plsp[of + k] - cur[of + k];
+          ne = s6_near(LC[st], d, t, mu);
+          for (k = 0; k < d; k++) t[k] = M->s.plsa[of + k] / 16 - cur[of + k];
+          n2 = s6_near(LC[st], d, t, mu);
+        }
+        CX(5, b | n2 << 4);
+        CX(4, b | ne << 4);
+        CX(3, b | ne << 4 | o[st] << 10);
+        v = F(S6_LSP, 6, 1024 + st * 64 + ne, S6_NC);
+        if (on)
+          for (k = 0; k < d; k++) cur[of + k] += LC[st][v * d + k] * mu;
+      }
+      M->s.ls[1] = i ? M->s.ls[0] : 64;
+      M->s.ls[0] = v;
+      M->s.f1[8 + st] = M->s.f0[8 + st];
+      M->s.f0[8 + st] = v;
+    }
+    if (on)
+      for (i = 0; i < 10; i++) M->s.plsa[i] += (cur[i] * 16 - M->s.plsa[i]) / 2;
+    if (on)
+      for (i = 0; i < 10; i++) M->s.plsp[i] = cur[i];
+  }
+  {
+    int32_t ol = 0, qe;
+    if (N[1]) {
+      CX(0, 0);
+      CX(1, M->s.f0[3]);
+      CX(2, M->s.lt);
+      CX(3, sm);
+      CX(4, M->s.f0[3] >> 2);
+      CX(5, M->s.f0[3] * 128 + M->s.f1[3]);
+      ol = F(S6_OLP, 7, 0, S6_NC);
+      M->s.f1[3] = M->s.f0[3];
+      M->s.f0[3] = ol;
+    }
+    if (N[2]) {
+      CX(0, 0);
+      CX(1, M->s.f0[4]);
+      CX(2, M->s.f0[4] * 16 + M->s.f1[4]);
+      CX(3, M->s.f0[5]);
+      CX(4, sm);
+      CX(5, ol);
+      v = F(S6_FG, 4, 0, S6_NC);
+      M->s.f1[4] = M->s.f0[4];
+      M->s.f0[4] = v;
+    }
+    CX(0, sm);
+    CX(1, M->s.f0[5]);
+    CX(2, M->s.f0[5] * 32 + M->s.f1[5]);
+    CX(3, M->s.f0[5] * 64 + M->s.f0[8]);
+    CX(4, M->s.f0[5] * 1024 + M->s.lsg * 128 + (M->s.lpgs >> 3));
+    CX(5, M->s.f0[8] | c << 8);
+    qe = F(S6_QE, 5, M->s.f0[5], S6_NC);
+    M->s.f1[5] = M->s.f0[5];
+    M->s.f0[5] = qe;
+    if (sm == 1) {
+      CX(0, M->s.f0[6]);
+      for (i = 1; i < 6; i++) CX(i, 0);
+      v = F(S6_EXTRA, 4, 0, S6_NC);
+      M->s.f0[6] = v;
+    }
+    for (j = 0; j < 4; j++) {
+      if (on) s6_find(M);
+      int32_t T = M->s.lt, g = 0, sg = 0, en, ab = 0, nc = 0, g0 = 64, lp = 0;
+      int32_t *x = M->exc + S6_EH + j * 40, *y = M->inn + S6_EH + j * 40, P[48];
+      const int8_t *G;
+      int64_t ey = 0, ep = 0;
+      if (N[3]) {
+        CX(0, sm);
+        CX(1, T);
+        CX(2, T * 256 + M->s.f1[7]);
+        CX(3, 5000 + qe);
+        CX(4, T * 256 + (M->s.lpgs >> 2));
+        CX(5, M->s.f1[7]);
+        v = F(S6_PITCH, 7, 128 + j, S6_NC);
+        nc = on ? s6_voiced(M, x, v + 17) : 0;
+        ab = v - T;
+        ab = ab < 0 ? -ab : ab;
+        ab = ab > 7 ? 7 : ab;
+        M->s.f1[7] = T;
+        T = M->s.lt = v;
+      } else if (N[1]) T = ol;
+      if (N[4]) {
+        CX(0, sm);
+        CX(1, M->s.lgi);
+        CX(2, M->s.lgi * 8 + ab);
+        CX(3, ab | nc << 3);
+        CX(4, M->s.lgi | M->s.f1[18] << 7);
+        CX(5, M->s.f0[8] | nc << 7);
+        v = F(S6_PG, N[4], ab * 8 + nc, S6_NC);
+        M->s.f1[18] = M->s.lgi;
+        g = M->s.lgi = v;
+      }
+      /* the long-term prediction */
+      for (i = 0; i < 48; i++) P[i] = 0;
+      if (on && N[4]) {
+        int32_t t1 = T + 17;
+        G = (N[4] == 7 ? SX_G7 : SX_G5) + g * 4;
+        g0 = G[0] + G[1] + G[2] + 96;
+        M->s.lpgs = g0 < 0 ? 0 : g0 > 255 ? 255 : g0;
+        for (i = 0; i < 3; i++) {
+          const int32_t pp = t1 + 1 - i, gg = G[2 - i] + 32;
+          for (k = 0; k < 40; k++)
+            if (k < pp) P[k + 4] += gg * x[k - pp];
+            else if (k < pp + t1) P[k + 4] += gg * x[k - pp - t1];
+        }
+        for (i = 4; i < 44; i++) {
+          P[i] = v6_clp(P[i] >> 6, -(1 << 21), 1 << 21);
+          ep += (int64_t)P[i] * P[i];
+        }
+      }
+      lp = s6_ilog(M, (uint64_t)ep + 40) / 2 - 170 - s6_ilog(M, (uint64_t)S6_OL[qe]);
+      lp = lp < -256 ? 0 : lp > 255 ? 31 : (lp + 256) >> 4;
+      if (N[5]) {
+        CX(0, sm * 8 + M->s.lsg);
+        CX(1, M->s.lgi);
+        CX(2, lp * 8 + M->s.lsg);
+        CX(3, M->s.lsg * 64 + M->s.f1[19] * 8 + j);
+        CX(4, ab * 8 + M->s.lsg);
+        CX(5, lp * 256 + (M->s.lpgs >> 2));
+        v = F(S6_SG, N[5], j * 8 + M->s.lsg, S6_NC);
+        M->s.f1[19] = M->s.lsg;
+        sg = M->s.lsg = v;
+      }
+      en = (int32_t)((int64_t)S6_OL[qe] * (N[5] == 3 ? S6_S3[sg] : N[5] == 1 ? S6_S1[sg] : 1024) >> 10);
+      en = en < 1 ? 1 : en;
+      {
+        int32_t p1 = 0, nn = N[6] * (sm == 7 ? 2 : 1);
+        const int8_t *cb = S6_CB[sm];
+        for (i = 0; i < nn; i++) {
+          const int32_t o = i >= N[6], ii = o ? i - N[6] : i, b = sm | o << 4;
+          int32_t pe = 0;
+          if (on && N[4]) {
+            for (k = 0; k < dsf; k++) pe += v6_iab(P[4 + ii * dsf + k]);
+            pe = pe / dsf * 8 / en;
+            pe = pe > 15 ? 15 : pe;
+          }
+          CX(0, b | M->s.f0[8] << 5);
+          CX(1, b | ii << 5);
+          CX(2, b | p1 << 5);
+          CX(3, b | pe << 5 | sg << 9);
+          v = F(S6_SHAPE, N[7], sm * 16 + pe, 4);
+          p1 = v;
+          if (on)
+            for (k = 0; k < dsf; k++)
+              y[ii * dsf + k] += (int32_t)((int64_t)cb[v * dsf + k] * en * (o ? 465 : 1024) >> 15);
+        }
+      }
+      if (on) {
+        for (k = 0; k < 40; k++) {
+          x[k] = v6_clp(y[k] + P[k + 4], -(1 << 21), 1 << 21);
+          ey += (int64_t)y[k] * y[k];
+        }
+      }
+      M->s.li[0][j] = s6_ilog(M, (uint64_t)ey + 40) / 2 - 170;
+      ey = 0;
+      if (on)
+        for (k = 0; k < 40; k++) ey += (int64_t)x[k] * x[k];
+      M->s.li[1][j] = s6_ilog(M, (uint64_t)ey + 40) / 2 - 170;
+    }
+  }
+  return 1;
+}
+static int32_t s6_wb(Sx6 *M, int32_t ly)
+{
+  int32_t v, i, j, sm, c = M->s.pm[ly];
+  const int8_t *N;
+  int32_t *o = M->s.f0 + 20 + ly * 6, *q = M->s.f1 + 20 + ly * 6;
+  for (i = 0; i < S6_NC; i++) CX(i, ly * 256 + c * 16 + (i & 1 ? M->s.pm[0] : 0));
+  v = s6_f(M, S6_WFLAG, 1, ly, S6_NC, 1);
+  if (M->fail) return 0;
+  if (!v) {
+    M->s.pm[ly] = 5;
+    return 1;
+  }
+  sm = F(S6_WMODE, 3, ly, S6_NC);
+  M->s.pm[ly] = sm;
+  if (!sm) return 1;
+  if (sm > 4 || (ly == 2 && sm != 1)) {
+    M->fail = 1;
+    return 0;
+  }
+  N = S6_WB[sm];
+  for (i = 0; i < 2; i++) {
+    const int32_t b = ly * 2 + i, p = i ? o[0] : 64;
+    CX(0, b);
+    CX(1, b | o[i] << 3);
+    CX(2, b | p << 3);
+    CX(3, b | p << 3 | o[i] << 10);
+    CX(4, b | o[i] << 3 | q[i] << 10);
+    CX(5, b | M->s.f0[8] << 3 | (i ? p : 0) << 10);
+    v = F(S6_WLSP, 6, b, S6_NC);
+    q[i] = o[i];
+    o[i] = v;
+  }
+  for (j = 0; j < 4; j++) {
+    if (!N[0]) {
+      int32_t e = M->s.li[0][j], x, x2;
+      /* the gain is the band's level over the low band's innovation's: 8 steps to e */
+      x = M->s.lfe[ly] - e + 640;
+      x2 = (M->s.lfe[ly] + q[2]) / 2 - e + 640;
+      if (ly == 2) x = x2 = 0;
+      x = x < 0 ? 0 : x > 1279 ? 1279 : x;
+      x2 = x2 < 0 ? 0 : x2 > 1279 ? 1279 : x2;
+      CX(0, ly * 4);
+      CX(1, ly | (x >> 2) << 2);
+      CX(2, ly | o[2] << 2);
+      CX(3, ly | (x >> 4) << 2 | o[2] << 9);
+      CX(4, ly | (x2 >> 3) << 2);
+      CX(5, ly | (x >> 4) << 2 | o[0] << 9);
+      v = F(S6_FOLD, 5, ly * 128 + (x >> 4), S6_NC);
+      q[2] = M->s.lfe[ly];
+      M->s.lfe[ly] = e + v * 185 / 16;
+      o[2] = v;
+    } else {
+      int32_t p1 = 0, p2 = 0, k, g;
+      const int32_t nn = N[0] * (sm == 4 ? 2 : 1);
+      CX(0, sm);
+      CX(1, sm | o[3] << 3);
+      CX(2, sm | o[3] << 3 | q[3] << 7);
+      CX(3, sm | j << 3 | o[3] << 5);
+      CX(4, sm | o[0] << 3);
+      CX(5, sm | (M->s.li[1][j] >> 5) << 3);
+      g = F(S6_QGC, 4, o[3], S6_NC);
+      q[3] = o[3];
+      o[3] = g;
+      for (i = 0; i < nn; i++) {
+        k = i >= N[0] ? i - N[0] : i;
+        if (N[2]) {
+          CX(0, i);
+          CX(1, p1);
+          CX(2, k);
+          CX(3, p2);
+          CX(4, sm);
+          CX(5, g);
+          v = F(S6_WSIGN, 1, sm, S6_NC);
+          p2 = v;
+        }
+        {
+          CX(0, sm | (i >= N[0]) << 3 | g << 4);
+          CX(1, sm | i << 3);
+          CX(2, sm | p1 << 3 | (N[2] ? p2 : 0) << 11);
+          CX(3, sm | g << 3);
+          v = F(S6_WSHAPE, N[1], sm * 16 + g, 4);
+        }
+        p1 = v;
+      }
+    }
+  }
+  return 1;
+}
+static int32_t s6_packet(Sx6 *M)
+{
+  int32_t f, i;
+  for (f = 0; f < M->fpp; f++) {
+    if (M->md != S6_READ) s6_find(M);
+    if (!s6_nb(M)) break;
+    if (M->mode > 0 && !s6_wb(M, 1)) break;
+    if (M->mode > 1 && !s6_wb(M, 2)) break;
+  }
+  if (M->fail) return 0;
+  i = (int32_t)(-M->pos & 7);
+  for (f = 0; f < S6_NC; f++) CX(f, i);
+  (void)s6_f(M, S6_TAIL, i, 0, S6_NC, 0);
+  return !M->fail;
+}
+/* reading leaves the model's memory as it was */
+static int32_t s6_walk(Sx6 *M)
+{
+  int32_t r;
+  M->pos = 0;
+  M->fail = 0;
+  if (M->md != S6_READ) return s6_packet(M);
+  v6_copy(&M->keep, &M->s, sizeof M->s);
+  r = s6_packet(M);
+  v6_copy(&M->s, &M->keep, sizeof M->s);
+  return r;
+}

@@ -32,13 +32,13 @@ V="-Fuvendor/pja/pas -Fivendor/pja/pas -Fuvendor/ppa/pas -Fivendor/ppa/pas -Fo$O
 $FPC -B -O3 -dPOA_FAST -dPJA_FAST -dPPA_FAST $V -Fu"$HERE/pas" -FU"$OUT/rel" -o"$OUT/poa$EXE" "$HERE/pas/poa.pas" > "$OUT/fpc.log" 2>&1 \
   || { cat "$OUT/fpc.log"; exit 1; }
 cp "$OUT/fpc.log" "$OUT/fpc-poa.log"
-for t in test_ogg test_vorbis test_vbmodel test_vb6 test_opus test_silk test_opmodel test_op6 test_theora test_thmodel test_th6 test_speex test_sxmodel test_flac test_flmodel test_fl6 test_pipe test_side test_blake3; do
+for t in test_ogg test_vorbis test_vbmodel test_vb6 test_opus test_silk test_opmodel test_op6 test_theora test_thmodel test_th6 test_speex test_sxmodel test_sx6 test_flac test_flmodel test_fl6 test_pipe test_side test_blake3; do
   $FPC -O1 $V -Fu"$HERE/pas" -FU"$OUT/tests/u" -o"$OUT/tests/$t$EXE" "$HERE/pas/tests/$t.pas" > "$OUT/fpc.log" 2>&1 \
     || { cat "$OUT/fpc.log"; exit 1; }
 done
 # format 6's models without vectors: the same bytes (.github/test.sh)
 sh pas/build_c.sh "$OUT/cs" -DPOA_SCALAR >> "$OUT/cc.log" 2>&1 || { cat "$OUT/cc.log"; exit 1; }
-for t in test_th6 test_vb6 test_op6 test_fl6; do
+for t in test_th6 test_vb6 test_op6 test_fl6 test_sx6; do
   mkdir -p "$OUT/tests/us"
   $FPC -O1 -Fo"$OUT/cs" -Fu"$HERE/pas" -FU"$OUT/tests/us" -o"$OUT/tests/${t}s$EXE" "$HERE/pas/tests/$t.pas" > "$OUT/fpc.log" 2>&1 \
     || { cat "$OUT/fpc.log"; exit 1; }

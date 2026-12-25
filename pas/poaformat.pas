@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -185,6 +185,7 @@ type
     T6: TTh6;                   { format 6's Theora, of one stream at a time: T6k }
     T6k: Integer;
     SpxM: TSxModel;
+    Sx6: TSx6;                  { format 6's, reader and all }
     SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
     FlM: TFlModel;
     Fl6: TFl6;                  { FLAC, format 6: the frames' model... }
@@ -233,6 +234,7 @@ type
     function TheoraCoder(k: Integer): TThCoder;
     procedure NoteTheoraPacket(k: Integer; const pk: TPacket; idx: SizeInt);
     procedure CodeSpeex(k: Integer; var pk: TPacket);
+    function Speex6(k: Integer): TSx6;
     function SpeexCoder(k: Integer): TSxCoder;
     procedure CodeFlac(k: Integer; var pk: TPacket);
     procedure CodeFlac6(k: Integer; var pk: TPacket; used: SizeInt);
@@ -275,6 +277,7 @@ begin
   V6.Free;
   SpxC.Free;
   SpxM.Free;
+  Sx6.Free;
   FlC.Free;
   FlM.Free;
   Fl6.Free;
@@ -749,6 +752,14 @@ begin
   Result := SpxC;
 end;
 
+{ Format 6's Speex model at stream k: one for the whole file. }
+function TCoder.Speex6(k: Integer): TSx6;
+begin
+  if Sx6 = nil then Sx6 := TSx6.Create;
+  Sx6.Stream(States[k].Sx.Mode, States[k].Sx.Fpp);
+  Result := Sx6;
+end;
+
 { A Speex packet that comes back exact: its length, its fields through the
   model, then the bytes after them. }
 procedure TCoder.CodeSpeex(k: Integer; var pk: TPacket);
@@ -765,6 +776,13 @@ begin
     pk := nil;
     SetLength(pk, n);
     FillChar(pk[0], n, 0);
+  end;
+  if Format >= 6 then
+  begin
+    if Ac.Encoding then used := Speex6(k).Encode(Ac, n) else used := Speex6(k).Decode(Ac, pk);
+    if used < n then CodeSome(pk, used, n - used, 1111);
+    Inc(Stats.SpeexPackets);
+    Exit;
   end;
   if SpxM = nil then
   begin
@@ -1029,8 +1047,13 @@ begin
      (idx >= 2 + States[k].Sx.Extra) then
   begin
     if Ac.Encoding and (Length(pk) > 0) and (Length(pk) <= SPEEX_MAX_PACKET) then
-      if SpeexRoundTrip(SpeexCoder(k), @pk[0], Length(pk)) then kind := KIND_SPEEX;
-    if NeedFormat < 3 then NeedFormat := 3;
+      if Format >= 6 then
+      begin
+        if Speex6(k).Read(pk) then kind := KIND_SPEEX;
+      end
+      else if SpeexRoundTrip(SpeexCoder(k), @pk[0], Length(pk)) then kind := KIND_SPEEX;
+    if Format >= 6 then NeedFormat := 6
+    else if NeedFormat < 3 then NeedFormat := 3;
     if Side.CodeFlag(Ac, Ord(kind = KIND_SPEEX), 209) <> 0 then
     begin
       CodeSpeex(k, pk);
@@ -1723,16 +1746,18 @@ function LikelyFormat(cd: TCoder): Byte;
 var
   k: Integer;
   inf: TFlInfo;
+  sx: TSxSetup;
   ready: Boolean;
 begin
   Result := 1;
   inf := Default(TFlInfo);
+  sx := Default(TSxSetup);
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
       ocTheora, ocVorbis: Exit(6);
       ocFlac:
         begin
-          Result := 5;
+          if Result < 5 then Result := 5;
           ready := False;
           if cd.Streams[k].NPk > 1 then
             with cd.Streams[k] do
@@ -1740,7 +1765,10 @@ begin
               else ready := FlacReadInfo(@Pk[0][0], Length(Pk[0]), inf);
           if ready and (inf.Bps <= 24) then Exit(6);
         end;
-      ocSpeex: if Result < 3 then Result := 3;
+      ocSpeex:
+        if (cd.Streams[k].NPk > 0) and (Length(cd.Streams[k].Pk[0]) > 0) and
+           SpeexReadHeader(@cd.Streams[k].Pk[0][0], Length(cd.Streams[k].Pk[0]), sx) and
+           (cd.Streams[k].NPk > 2 + sx.Extra) then Exit(6);
       ocOpus: if cd.Streams[k].NPk > 2 then Exit(6);
     end;
 end;
@@ -1849,8 +1877,9 @@ begin
   end;
 end;
 
-{ Of a small FLAC file the older model is tried as well: format 6's takes a
-  while to learn, and a tone of a second or two is over by then. }
+{ Of a small file with FLAC or Speex the older models are tried as well:
+  format 6's take a while to learn, and a tone of a second or two is over by
+  then. }
 function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
 const
   SMALL = 256 * 1024;
@@ -1860,7 +1889,7 @@ var
   ver5: Boolean;
 begin
   Result := EncodeAs(a, POA_FORMAT, st, beside, verified);
-  if (Length(a) > SMALL) or (Result[4] < 6) or (st.FlacFrames = 0) then Exit;
+  if (Length(a) > SMALL) or (Result[4] < 6) or (st.FlacFrames + st.SpeexPackets = 0) then Exit;
   other := EncodeAs(a, 5, st5, beside, ver5);
   if Length(other) >= Length(Result) then Exit;
   Result := other;
