@@ -288,6 +288,59 @@ static inline int32_t ar_code(ArCore *a, int32_t bit, int32_t p16)
   return bit;
 }
 
+/* a byte of poaside.pas's models: four hashed contexts and the match's guess (e, or -1), mixed. The same
+   arithmetic as poacm's TCtxTable and TMixer */
+typedef struct {
+  const int16_t *stretch, *squash; /* squash: of 0, in the table's middle */
+  const int32_t *rate;
+  uint32_t *t[4], *mt;
+  int32_t *w;
+  uint32_t h[4];
+  int32_t bits, e, ml;
+} SideCore;
+static inline void side_upd(const SideCore *c, uint32_t *s, int32_t bit)
+{
+  const uint32_t v = *s, n = v >> 16;
+  int32_t p = (int32_t)(v & 0xFFFF);
+  if (bit) p += ((65535 - p) * c->rate[n]) >> 16; else p -= (p * c->rate[n]) >> 16;
+  if (p < 32) p = 32;
+  if (p > 65503) p = 65503;
+  *s = (uint32_t)p | (n + (n < 127)) << 16;
+}
+int32_t poa_side_byte(const SideCore *c, ArCore *a, int32_t b)
+{
+  uint32_t node = 1;
+  int32_t i, k;
+  for (i = 7; i >= 0; i--) {
+    uint32_t *s[4], *ms = 0;
+    int32_t x[6], bit = b >> i & 1, eb = 0, pr, err, *w = c->w + node * 6;
+    int64_t dot = 0;
+    for (k = 0; k < 4; k++) {
+      s[k] = c->t[k] + (h3(c->h[k], node, 14) >> (32 - c->bits));
+      x[k] = c->stretch[(*s[k] & 0xFFFF) >> 4];
+    }
+    x[4] = 0;
+    x[5] = 256;
+    if (c->e >= 0 && ((uint32_t)c->e | 0x100) >> (i + 1) == node) { /* only while the bits so far agree */
+      eb = c->e >> i & 1;
+      ms = c->mt + c->ml * 2 + eb;
+      x[4] = c->stretch[(*ms & 0xFFFF) >> 4];
+      if (!eb) x[4] = -x[4];
+      w += 256 * 6;
+    }
+    for (k = 0; k < 6; k++) dot += (int64_t)x[k] * w[k];
+    dot >>= 16;
+    pr = c->squash[dot > 2047 ? 2047 : dot < -2047 ? -2047 : (int32_t)dot];
+    bit = ar_code(a, bit, pr * 16);
+    for (k = 0; k < 4; k++) side_upd(c, s[k], bit);
+    if (ms) side_upd(c, ms, bit == eb);
+    err = ((bit << 12) - pr) * 10;
+    for (k = 0; k < 6; k++) w[k] = (int32_t)((uint32_t)w[k] + (uint32_t)((int64_t)x[k] * err >> 14));
+    node = node << 1 | (uint32_t)bit;
+  }
+  return (int32_t)(node - 256);
+}
+
 static inline int32_t vb_bit(VbCore *c, ArCore *a, int32_t bit, int32_t node, int32_t sel, int32_t sel2, int32_t sel3)
 {
   bit = ar_code(a, bit, poa_vb_predict(c, node, sel, sel2, sel3) * 16);

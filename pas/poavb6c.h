@@ -290,34 +290,62 @@ static void v6_tabs(int16_t *st16, uint16_t *sq16, int16_t *lgt)
     e = (e >> 8) * 4278222849ull >> 24;
   }
 }
-static void v6_init(V6M *M) /* M: zeros */
+/* what a model starts with, besides zeros */
+static void v6_start(V6M *M)
 {
   int i, k, q;
-  v6_tabs(M->st16, M->sq16, M->lgt);
-  for (i = 0; i < 1024; i++) {
-    M->rec[i] = 131072 / (2 * i + 3);
-    M->cfn[i] = i < 3 ? i * 65536 / 3 : 65536;
-  }
+  uint16_t row[33];
+  for (k = 0; k < 33; k++) row[k] = M->sq16[v6_clp(k * 128, 0, 4095)];
   for (i = 0; i < V6_NM; i++)
     for (q = 0; q < 8192; q++)
       v6_copy(M->m[i] + q * V6_NI, V6_W0[i][(q >> 12) * 2 + ((q & 4095) >= 1024)], 2 * V6_NI);
   for (i = 0; i < 4; i++)
     for (k = 0; k < V6_NM; k++) M->mf[i][k] = 65536 / V6_NM;
-  for (i = 0; i < 3; i++) {
-    const int n = i ? 16384 : 1024;
-    for (q = 0; q < n; q++)
-      for (k = 0; k < 33; k++) M->ap[i][q * 33 + k] = M->sq16[v6_clp(k * 128, 0, 4095)];
-  }
+  for (i = 0; i < 3; i++)
+    for (q = 0; q < (i ? 16384 : 1024); q++) v6_copy(M->ap[i] + q * 33, row, sizeof row);
   for (q = 0; q < 128; q++) v6_copy(M->ms + q * 16, V6_SW0[q], 32);
   for (q = 0; q < 1024; q++) {
     v6_copy(M->ow[0] + q * V6_ON, V6_OW0[0][q >> 4], 2 * V6_ON);
     v6_copy(M->ow[1] + q * V6_ON, V6_OW0[1][q >> 5], 2 * V6_ON);
     v6_copy(M->ow[2] + q * V6_ON, V6_OW0[2][q >> 6], 2 * V6_ON);
-    for (k = 0; k < 33; k++) M->oa[q * 33 + k] = M->sq16[v6_clp(k * 128, 0, 4095)];
+    v6_copy(M->oa + q * 33, row, sizeof row);
   }
   for (i = 0; i < V6_MAXC; i++)
     for (k = 0; k < V6_LW; k++) M->cu[i][k] = M->rm[i][k] = M->pq[0][i][k] = M->pq[1][i][k] = V6_Z0;
   M->rlast = -1;
+}
+static void v6_init(V6M *M) /* M: zeros */
+{
+  int i;
+  v6_tabs(M->st16, M->sq16, M->lgt);
+  for (i = 0; i < 1024; i++) {
+    M->rec[i] = 131072 / (2 * i + 3);
+    M->cfn[i] = i < 3 ? i * 65536 / 3 : 65536;
+  }
+  v6_start(M);
+}
+/* a model that has coded a file, wherever it stopped, as v6_init left it. The first tables never change;
+   off, cw and tmp are a packet's own, written before they are read */
+static void v6_reset(V6M *M)
+{
+  const int64_t ring = M->head >> V6_RINGB ? (int64_t)sizeof M->ring : (int64_t)M->head;
+  const int n = M->nh < V6_HMAX ? M->nh : V6_HMAX;
+#define V6_Z(from, to) v6_zero((uint8_t *)M + offsetof(V6M, from), (int64_t)(offsetof(V6M, to) - offsetof(V6M, from)))
+  v6_zero(M->ring, ring);
+  v6_zero(M->hp, n * (int64_t)sizeof M->hp[0]);
+  v6_zero(M->sig, n * (int64_t)sizeof M->sig[0]);
+  v6_zero(M->sic, n * (int64_t)sizeof M->sic[0]);
+  v6_zero(M->hk, n);
+  v6_zero(M->out, M->pend);
+  V6_Z(t, m);
+  V6_Z(mf, ap);
+  V6_Z(sg, ms);
+  V6_Z(ot, ow);
+  V6_Z(ocx, ring);
+  M->head = 0;
+  V6_Z(hd, off);
+  M->pend = 0;
+  v6_start(M);
 }
 
 /* ---- floors, classes, flags ---- */
@@ -1231,6 +1259,7 @@ static int v6_bw(V6M *M, int64_t *pos, uint32_t v, int n)
 /* ---- what poavb6.pas calls ---- */
 int64_t poa_v6_size(void) { return sizeof(V6M); }
 void poa_v6_init(uint8_t *m) { v6_init((V6M *)m); } /* m: zeros, aligned to 64 */
+void poa_v6_reset(uint8_t *m) { v6_reset((V6M *)m); } /* m: after any calls, as after poa_v6_init */
 
 /* A stream's two headers into mem (cap bytes, zeros, aligned to 16): 1 when its packets can be coded, 0 when
    they cannot, -1 when mem is too small. */
@@ -1301,6 +1330,7 @@ int32_t poa_v6_decode(uint8_t *m, uint8_t *mem, ArCore *a, const uint8_t **out)
   v6_zero(M->out, M->pend);
   M->pend = 0;
   if (!v6_packet(M, a, s)) return -1;
+  M->pend = sizeof M->out; /* until the end is known */
   for (i = 0; i < s->y.n; i++) {
     const uint32_t v = s->y.v[i];
     const int b = s->yb[i];

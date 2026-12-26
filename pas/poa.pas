@@ -25,7 +25,7 @@ program poa;
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
   {$ifdef MSWINDOWS} Windows, {$endif}
-  SysUtils, Classes, poablake3, poaformat, poaside, poapack, poafs, poathread, poalimits, poaconsole,
+  SysUtils, Classes, poablake3, poacm, poaformat, poaside, poapack, poafs, poathread, poalimits, poaconsole,
   { the commands for reporting and checking (doc/CLI.md); each format's
     info provider registers itself, the .poa's first (a stored .poa holds
     Ogg pages) }
@@ -178,7 +178,7 @@ end;
   not a bug in POA }
 function NotABug(e: Exception): Boolean;
 begin
-  Result := (e is EInOutError) or (e is EStreamError) or (e is EOSError) or (e is EOutOfMemory);
+  Result := (e is EInOutError) or (e is EStreamError) or (e is EOSError) or (e is EOutOfMemory) or (e is EPoaCpu);
 end;
 
 { What could not be written to the output (a full disk, a closed pipe):

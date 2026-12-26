@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poathread, poacpu, poaformat, poaflnat, poasysinfo, pjamodel, poaogg, poavpk;
+  Classes, SysUtils, poathread, poacpu, poaformat, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -147,10 +147,13 @@ end;
 
 { PJA's codec (the covers' JPEGs) keeps its models in threadvars, about
   18 MB, which nothing frees when a host's thread ends: given back at the
-  end of every call that may have used them (as PPA's libppa does) }
-procedure GiveBackModels;
+  end of every call that may have used them (as PPA's libppa does). Of
+  the Vorbis models, which any thread may use next, 2 stay; after a sound
+  of poa_vorbis_*, as many as there are sounds at once (VB6_KEPT) }
+procedure GiveBackModels(keep: Integer = 2);
 begin
   try
+    Vb6Trim(keep);
     ReleaseThreadModels;
   except
   end;
@@ -470,7 +473,7 @@ begin
       if QWord(Length(c)) >= total then Exit(POA_E_NOT_TAKEN);
       if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
     finally
-      GiveBackModels;
+      GiveBackModels(VB6_KEPT);
     end;
   except
     on EPoaFormat do Result := POA_E_NOT_TAKEN;
@@ -503,7 +506,7 @@ begin
         on EPoaFormat do Exit(POA_E_DATA);
       end;
     finally
-      GiveBackModels;
+      GiveBackModels(VB6_KEPT);
     end;
     if not VpkFromOgg(original, pk) then Exit(POA_E_DATA);
     original := nil;

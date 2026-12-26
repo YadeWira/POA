@@ -73,6 +73,12 @@ sounds gain less than one long one. Measured on five banks of a game
 (452 sounds, 22.9 MB of Vorbis data, every sound back): 87 to 93 % of the
 data, 88.4 % in all (0.7.0).
 
+Between calls the library keeps the models of the sounds just coded, up to
+16 of them (2 on 32 bits) of at most 17 MB each, and what it read of their
+setups: making them again took longer than a short sound. Any call to
+`poa_compress` or `poa_decompress` leaves 2 of them; unloading the library,
+none.
+
 ## The filter
 
 An archiver that puts many files into one stream (7-Zip's solid blocks)

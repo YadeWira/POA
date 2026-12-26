@@ -10,6 +10,10 @@
 # call (-fno-tree-loop-distribute-patterns, clang's -fno-builtin), -fwrapv
 # and -ffp-contract=off for the same arithmetic everywhere, no
 # position-independent code where the executable is not (32-bit x86).
+# 32-bit x86: any 686 with SSE2 (poacm.pas checks for it), told by a flag:
+# clang does not know "#pragma GCC target", and without vectors FLAC takes
+# four times as long. FreePascal does not keep the stack at 16 bytes:
+# -mstackrealign.
 set -eu
 OUT=${1:?usage: build_c.sh <out dir> [extra C flags]}
 shift
@@ -22,7 +26,7 @@ else
   FLAGS="$FLAGS -fno-tree-loop-distribute-patterns"
 fi
 case "$CC $* $($CC -dumpmachine 2>/dev/null)" in
-  *-m32*|*i686*|*i386*|*i586*) FLAGS="$FLAGS -fno-pic -march=i686" ;;
+  *-m32*|*i686*|*i386*|*i586*) FLAGS="$FLAGS -fno-pic -march=i686 -msse2 -mstackrealign" ;;
 esac
 mkdir -p "$OUT"
 # shellcheck disable=SC2086

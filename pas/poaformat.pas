@@ -297,11 +297,67 @@ begin
   inherited Destroy;
 end;
 
+{ The last setups read, by their two headers: many short files, or sounds
+  (libpoa), have the same ones. What is given out shares the tables, which
+  nothing writes to, but not the list of books: the older model notes in it
+  what it works out of each. }
+const
+  SETUPS_KEPT = 4;
+  SETUP_LEFT = MASS_SETUP_CELLS - 1 shl 18;     { nor is one with tables of over 2 MB }
+
+var
+  Setups: array[0..SETUPS_KEPT - 1] of record
+    Id, Su: TBytes;
+    Vs: TVorbisSetup;
+  end;
+  SetupNext: Integer = 0;
+  SetupLock: TRTLCriticalSection;
+
+function SamePacket(const a, b: TBytes): Boolean;
+begin
+  Result := (Length(a) = Length(b)) and (Length(a) > 0) and (CompareByte(a[0], b[0], Length(a)) = 0);
+end;
+
+function KnownSetup(const id, su: TBytes; var vs: TVorbisSetup): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  EnterCriticalSection(SetupLock);
+  try
+    for i := 0 to SETUPS_KEPT - 1 do
+      if SamePacket(Setups[i].Su, su) and SamePacket(Setups[i].Id, id) then
+      begin
+        vs := Setups[i].Vs;
+        SetLength(vs.Books, Length(vs.Books));     { its own copy }
+        Exit(True);
+      end;
+  finally
+    LeaveCriticalSection(SetupLock);
+  end;
+end;
+
+procedure KeepSetup(const id, su: TBytes; const vs: TVorbisSetup);
+begin
+  if not vs.HaveSetup or (vs.MassLeft < SETUP_LEFT) then Exit;
+  EnterCriticalSection(SetupLock);
+  try
+    Setups[SetupNext].Id := id;
+    Setups[SetupNext].Su := su;
+    Setups[SetupNext].Vs := vs;
+    SetLength(Setups[SetupNext].Vs.Books, Length(vs.Books));
+    SetupNext := (SetupNext + 1) mod SETUPS_KEPT;
+  finally
+    LeaveCriticalSection(SetupLock);
+  end;
+end;
+
 { Header packets update the setup; audio packets give their duration. }
 procedure TCoder.NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
 var
   br: TBitReader;
   mode, bs: Integer;
+  known: Boolean;
 begin
   with States[k] do
   begin
@@ -320,7 +376,12 @@ begin
              VbId := pk;
            end;
         5: begin
-             VorbisReadSetup(pk, 0, Length(pk), Vs);
+             if (Vs.Books <> nil) or not KnownSetup(VbId, pk, Vs) then
+             begin
+               known := Vs.Books = nil;
+               VorbisReadSetup(pk, 0, Length(pk), Vs);
+               if known then KeepSetup(VbId, pk, Vs);
+             end;
              VbSu := pk;
            end;
       end;
@@ -2075,4 +2136,8 @@ initialization
     POA's covers are always PPA's defaults, whatever the environment of
     poa, or of the program that loads libpoa or the plugin. }
   ppacodec.ResetTestSettings;
+  InitCriticalSection(SetupLock);
+
+finalization
+  DoneCriticalSection(SetupLock);
 end.

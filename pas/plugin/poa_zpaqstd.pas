@@ -240,4 +240,8 @@ exports
   zpaqstd_threads_v1 name 'zpaqstd_threads_v1';
 {$endif}
 
+begin
+  { zpaq-std's threads, which the runtime does not know of: what they share
+    is counted with locks }
+  IsMultiThread := True;
 end.

@@ -172,6 +172,13 @@ begin
   Result := Hash3(v, 0, 98) shr (32 - HIST_HASH_BITS);
 end;
 
+{ the last dictionary's hash: it is always the same one, made once }
+var
+  DictLock: TRTLCriticalSection;
+  LastDict: PByte = nil;
+  LastLen: SizeInt = 0;
+  LastHash: array of LongInt;
+
 procedure TSideModels.SetDict(p: PByte; n: SizeInt);
 var
   i: SizeInt;
@@ -179,67 +186,70 @@ var
 begin
   Dict := p;
   DictLen := n;
-  SetLength(DictHash, 65536);
-  FillChar(DictHash[0], Length(DictHash) * SizeOf(LongInt), 0);
-  v := 0;
-  for i := 0 to n - 1 do
-  begin
-    v := (v shl 8) or p[i];
-    if i >= 3 then DictHash[Hash4(v)] := i + 2;     { position after the 4 bytes, + 1 }
+  EnterCriticalSection(DictLock);
+  try
+    if (LastDict <> p) or (LastLen <> n) then
+    begin
+      LastDict := nil;
+      LastHash := nil;
+      SetLength(LastHash, 65536);
+      FillChar(LastHash[0], Length(LastHash) * SizeOf(LongInt), 0);
+      v := 0;
+      for i := 0 to n - 1 do
+      begin
+        v := (v shl 8) or p[i];
+        if i >= 3 then LastHash[Hash4(v)] := i + 2;     { position after the 4 bytes, + 1 }
+      end;
+      LastDict := p;
+      LastLen := n;
+    end;
+    DictHash := LastHash;
+  finally
+    LeaveCriticalSection(DictLock);
   end;
 end;
 
+type
+  { poacore.c's SideCore }
+  TSideCore = record
+    Stretch, Squash: PSmallInt;
+    Rate: PInteger;
+    T: array[0..3] of PLongWord;
+    Mt: PLongWord;
+    W: PInteger;
+    H: array[0..3] of LongWord;
+    Bits, E, Ml: LongInt;
+  end;
+
+function poa_side_byte(var c: TSideCore; var a: TArCore; b: LongInt): LongInt; cdecl; external;
+
 function TSideModels.CodeByte(var ac: TArith; b, salt: Integer): Integer;
 var
-  node, i, bit, pr, e, eb, ml: Integer;
-  h: array[0..3] of LongWord;
-  sl: array[0..3] of SizeInt;
-  ms: SizeInt;
+  e: Integer;
   matching: Boolean;
   cand: SizeInt;
+  sc: TSideCore;
+  ar: TArCore;
 begin
-  h[0] := Hash3(LongWord(salt), 0, 10);
-  h[1] := Hash3(LongWord(salt), C1, 11);
-  h[2] := Hash3(LongWord(salt), C1 or (C2 shl 8), 12);
-  h[3] := Hash3(LongWord(salt), C1 or (C2 shl 8) or (C3 shl 16), 13);
+  sc.H[0] := Hash3(LongWord(salt), 0, 10);
+  sc.H[1] := Hash3(LongWord(salt), C1, 11);
+  sc.H[2] := Hash3(LongWord(salt), C1 or (C2 shl 8), 12);
+  sc.H[3] := Hash3(LongWord(salt), C1 or (C2 shl 8) or (C3 shl 16), 13);
   matching := UseMatch and (MPtr >= 0) and (MPtr < DictLen);
-  if matching then e := Dict[MPtr] else e := 0;
-  if MLen > 15 then ml := 15 else ml := MLen;
-  node := 1;
-  ms := 0;
-  for i := 7 downto 0 do
-  begin
-    bit := (b shr i) and 1;
-    for pr := 0 to 3 do
-    begin
-      sl[pr] := ByteT[pr].Slot(Hash3(h[pr], LongWord(node), 14));
-      ByteMx.Add(Stretch(ByteT[pr].P(sl[pr]) shr 4));
-    end;
-    { the match: only while the bits so far agree with the predicted byte }
-    if matching and ((e or $100) shr (i + 1) = node) then
-    begin
-      eb := (e shr i) and 1;
-      ms := ml * 2 + eb;
-      if eb <> 0 then ByteMx.Add(Stretch(MatchT.P(ms) shr 4))
-      else ByteMx.Add(-Stretch(MatchT.P(ms) shr 4));
-      ByteMx.Add(256);
-      pr := ByteMx.Mix(node + 256);
-    end
-    else
-    begin
-      ms := -1;
-      eb := 0;
-      ByteMx.Add(0);
-      ByteMx.Add(256);
-      pr := ByteMx.Mix(node);
-    end;
-    bit := ac.Code(bit, pr * 16);
-    for pr := 0 to 3 do ByteT[pr].Update(sl[pr], bit);
-    if ms >= 0 then MatchT.Update(ms, Ord(bit = eb));
-    ByteMx.Update(bit);
-    node := (node shl 1) or bit;
-  end;
-  Result := node - 256;
+  if matching then e := Dict[MPtr] else e := -1;
+  if MLen > 15 then sc.Ml := 15 else sc.Ml := MLen;
+  sc.E := e;
+  sc.Stretch := @StretchTab[0];
+  sc.Squash := @SquashTab[0];
+  sc.Rate := @RateTab[0];
+  for cand := 0 to 3 do sc.T[cand] := @ByteT[cand].S[0];
+  sc.Bits := ByteT[0].Bits;
+  sc.Mt := @MatchT.S[0];
+  sc.W := @ByteMx.W[0];
+  { eight decisions: at most four bytes each }
+  ac.ToC(ar, 64);
+  Result := poa_side_byte(sc, ar, b and 255);
+  ac.FromC(ar);
   C3 := C2; C2 := C1; C1 := Result;
   { follow or find the match }
   if UseMatch then
@@ -323,4 +333,9 @@ begin
   Dict := sd; DictLen := sl;
 end;
 
+initialization
+  InitCriticalSection(DictLock);
+
+finalization
+  DoneCriticalSection(DictLock);
 end.

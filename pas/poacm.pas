@@ -34,6 +34,7 @@ const
 type
   { a .poa that is damaged, or not one (poaside and poaformat name it too) }
   EPoaFormat = class(Exception);
+  EPoaCpu = class(Exception);   { a processor POA does not run on }
 
   { poacore.c's view of a TArith }
   TArCore = record
@@ -281,8 +282,36 @@ end;
 
 { ---- arithmetic coder ---- }
 
+{$ifdef cpui386}
+{ poacore.c is built for SSE2 (every 32-bit processor since 2004): one
+  without it gets an error here, where all coding starts, not a crash }
+var
+  NoSse2: Boolean = False;
+
+{$push}{$asmmode intel}
+function HaveSse2: Boolean; assembler; nostackframe;
+asm
+  push ebx
+  mov eax, 1
+  cpuid
+  mov eax, edx
+  shr eax, 26
+  and eax, 1
+  pop ebx
+end;
+{$pop}
+{$endif}
+
+procedure NeedCpu; inline;
+begin
+{$ifdef cpui386}
+  if NoSse2 then raise EPoaCpu.Create('this processor has no SSE2, which POA needs');
+{$endif}
+end;
+
 procedure TArith.InitEncode;
 begin
+  NeedCpu;
   Encoding := True;
   X1 := 0;
   X2 := $FFFFFFFF;
@@ -295,6 +324,7 @@ procedure TArith.InitDecode(const a: TBytes; first: SizeInt);
 var
   i: Integer;
 begin
+  NeedCpu;
   Encoding := False;
   X1 := 0;
   X2 := $FFFFFFFF;
@@ -503,4 +533,7 @@ end;
 
 initialization
   InitTables;
+{$ifdef cpui386}
+  NoSse2 := not HaveSse2;
+{$endif}
 end.
