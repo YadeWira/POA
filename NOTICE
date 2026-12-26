@@ -36,9 +36,10 @@ Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
 Mark Borgerding, Erik de Castro Lopo, Mozilla, Amazon, distributed under
 the BSD license in doc/opus-COPYING.
 
-The Theora frame reading in pas/poatheora.pas (the order of a frame's
-symbols, the run, mode and motion vector codes, the super block geometry
-and the setup header's codebooks) follows libtheora 1.2
+The Theora frame reading in pas/poatheora.pas and pas/poath6.h (the order of
+a frame's symbols, the run, mode and motion vector codes, the super block
+geometry and the setup header's codebooks), and the picture's reconstruction
+in pas/poath6.h and pas/poath6m.h, follow libtheora 1.2
 (https://www.theora.org, lib/decode.c, state.c, huffdec.c, dequant.c,
 decinfo.c). libtheora is Copyright (C) 2002-2009 Xiph.org Foundation,
 distributed under the BSD license in doc/theora-COPYING.

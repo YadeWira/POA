@@ -109,7 +109,7 @@ for f in tests/poa*/*.poa; do
     || { echo "FAIL: $f does not extract to tests/ogg/$o"; exit 1; }
   nref=$((nref + 1))
 done
-[ "$nref" -ge 36 ] || { echo "FAIL: only $nref reference files"; exit 1; }
+[ "$nref" -ge 60 ] || { echo "FAIL: only $nref reference files"; exit 1; }
 echo "$nref reference files of earlier releases back byte for byte"
 # a file is written in the oldest format that holds it (doc/STABILITY.md):
 # 1 if nothing goes through a model; with frames of any codec that do, 6

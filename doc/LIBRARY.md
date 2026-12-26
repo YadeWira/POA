@@ -28,7 +28,7 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 
 | function | what it does |
 |---|---|
-| `poa_version()` | `"poa 0.6.1"` |
+| `poa_version()` | `"poa 0.7.0"` |
 | `poa_compress(in, size, &out, &out_size, threads)` | an Ogg file, or a native FLAC one (since 0.6.0) -> a `.poa` (the same format as the `poa` command), verified by decoding it back. `POA_E_NOT_TAKEN` when it is not Ogg or would not get smaller: the caller stores it its own way |
 | `poa_decompress(in, size, &out, &out_size, max_size, threads)` | a `.poa` -> the original, checked against its size and BLAKE3-128. `max_size` caps the original (0: the library's own cap, 2 GiB) |
 | `poa_filter_encode(read, ctx, write, ctx, threads)` | the filter (below) over a stream given by callbacks |
@@ -70,8 +70,8 @@ the caller's.
 
 One call is one sound: each starts with an empty model, so many short
 sounds gain less than one long one. Measured on five banks of a game
-(452 sounds, 22.9 MB of Vorbis data, every sound back): 87 to 94 % of the
-data, 89.1 % in all.
+(452 sounds, 22.9 MB of Vorbis data, every sound back): 87 to 93 % of the
+data, 88.4 % in all (0.7.0).
 
 ## The filter
 
@@ -151,17 +151,15 @@ with 7-Zip on Windows and with 7-Zip 23 or later on Linux and macOS; p7zip
 (the old port, `7z` 16.02) builds its interfaces differently and does not
 load it.
 
-Measured on 11/11/2026 with 7-Zip 25.01 on Linux, on the 45 audio files of
-our test corpus (Vorbis, Opus, Speex; 25,587,561 bytes), every file
-extracted and compared:
+Measured on 25/12/2026 with 7-Zip 25.01 on Linux and POA 0.7.0, 8 threads,
+on a mixed folder of 98 files (58 Ogg files, 73 MB, and 40 documents,
+images, texts and programs; 97,331,954 bytes), every file extracted and
+compared:
 
 | | archive | of the input | write / extract |
 |---|---|---|---|
-| 7-Zip + POA (`-m0=POA -m1=LZMA2 -mmt=8`) | 22,600,015 | **88.32%** | 23.9 s / 12.7 s |
-| 7-Zip alone (`-m0=LZMA2 -mx=9`) | 24,366,066 | 95.23% | 2.4 s |
-
-POA models Vorbis only for now: the Opus and Speex files of the set go
-through it nearly as they are.
+| 7-Zip + POA (`-m0=POA -m1=LZMA2:d=64m -mmt=8`) | 64,163,003 | **65.92%** | 102.0 s / 39.1 s |
+| 7-Zip alone (`-mx=9 -mmt=8`) | 78,453,748 | 80.60% | 20.4 s / 2.5 s |
 
 The method ID, `03 7F 50`, is in the slot 7-Zip's `DOC/Methods.txt` keeps
 for an experimental method; the family shares that slot by decades (PJA

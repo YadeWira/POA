@@ -11,7 +11,7 @@ and format of its own, smaller and verified before anything is written.
 | Latest release | [![Release][relBadge]][relLink] |
 
 ```sh
-poa a song.ogg           # -> song.ogg.poa, about 18% smaller (Vorbis)
+poa a song.ogg           # -> song.ogg.poa, about 21% smaller (Vorbis)
 poa x song.ogg.poa       # -> song.ogg, the same file byte for byte
 ```
 
@@ -48,30 +48,28 @@ comes back byte for byte, and nothing is written unless it verified.
 - **The Ogg container**, whatever is inside: pages rebuilt from their
   packets (a few bits a page), chained and interleaved streams, wrong
   CRCs, streams cut short, bytes between pages.
-- **Vorbis**: every audio packet read down to its symbols and coded with a
-  context-mixing model; the headers against a dictionary of libvorbis's
-  setups. 74 to 90% of a file at normal quality.
-- **Opus**: every frame read down to its symbols and coded with its own
-  model. CELT (music), with libopus's bit allocation: 92 to 98% of real
-  music. SILK and hybrid (speech, since 0.2.0): 65 to 94% of a file,
-  78.91% over 20 speech files (0.1.0 kept them as bytes: about 87%).
+- **Vorbis**: every audio packet read down to its symbols and coded, whole,
+  from the packets most like it; the headers against a dictionary of
+  libvorbis's setups. 73 to 90% of a file at normal quality.
+- **Opus**: every frame read down to its symbols, with libopus's bit
+  allocation, and its spectrum rebuilt to say what comes next. CELT
+  (music): 87 to 95% of real music. SILK and hybrid (speech): 20 speech
+  files to 77.20%.
 - **Cover art** of Vorbis, Opus and FLAC streams: a JPEG through
   [PJA](https://github.com/YadeWira/PJA)'s codec, a PNG through
   [PPA](https://github.com/YadeWira/PPA)'s (a Vorbis file with a 17.6 KB
   JPEG cover: 60%).
-- **Theora** video (since 0.3.0): each frame read to its symbols (block
-  flags, modes, motion vectors, DCT tokens) with the codebooks of its
-  stream's setup header, through a context model: 13 Theora videos
-  (47.8 MB) to 77.00%, where 0.2.0 gave 87.90% and 7-Zip `-mx=9` 89.5%.
-- **Speex** voice (since 0.3.0): each packet read to its fields (LSP,
-  pitch, gains, codebook indices, in every layer) with the mode of its
-  stream's header, through a context model: 5 Speex files (6.3 MB) to
-  77.62%, where 0.2.1 gave 89.45%.
-- **FLAC** in Ogg (since 0.3.0) and native `.flac` files (since 0.6.0):
-  each frame read to its fields and residuals (its CRCs worked out, not
-  stored), a residual coded less what adaptive filters predict from those
-  before it: 19 `.flac` files of music and voice, 16 and 24 bits, from
-  libFLAC, ffmpeg and others (84.1 MB) to 92.55%.
+- **Theora** video: the pictures rebuilt as a decoder does, each block
+  coded from what is around it and what it was: 13 videos (47.8 MB) to
+  67.98%, where 7-Zip `-mx=9` gives 89.5%.
+- **Speex** voice: each packet read to its fields (LSP, pitch, gains,
+  codebook indices, in every layer), the voice's excitation rebuilt to say
+  what they may be: 4 files (6.3 MB) to 75.82%.
+- **FLAC**, in Ogg and native `.flac` files: each frame read to its fields
+  and residuals (its CRCs worked out, not stored), each sample against
+  what a stack of adaptive filters expects: 24 `.flac` files of music and
+  voice, 8 to 24 bits (79.4 MB), to 90.52%; audio that repeats exactly,
+  far lower.
 
 A file POA does not make smaller is stored as it is (30 bytes larger); a
 file that is neither Ogg nor FLAC is refused. `poa info` says what POA does with a
@@ -80,9 +78,9 @@ file ([details][wHandles]).
 ## Install
 
 From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34
-or later), macOS (Apple silicon) or Windows (x64 on 7 and later, x86 on
-XP and later, checked in VMs); a `.poa` made on
-one opens on any other ([installing][wInstall], [platforms][wPlat], [the
+or later), Windows (x64 on 7 and later, x86 on XP and later, checked in
+VMs) or macOS (Apple silicon: built and tested in CI only, not tried on a
+real Mac); a `.poa` made on one opens on any other ([installing][wInstall], [platforms][wPlat], [the
 manual](doc/CLI.md)).
 
 ```sh
@@ -93,34 +91,32 @@ poa list packed/*.poa                    # sizes and hashes
 
 ## Against other compressors
 
-POA 0.5.0 (0.6.1 writes the same bytes) against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
+POA 0.7.0 against [balrogg](https://github.com/iczelia/balrogg) 1.7.4
 (f7f2ca7), the other lossless recompressor of Ogg Vorbis and Opus, at its
 default effort (`-8`) and its highest (`-20`), and xz and zstd for
 reference; one file at a time on one thread, each set's whole output
-against its input, every file extracted and compared (21/12/2026, Xeon
-E5-2697A v4; [details][wComp]).
+against its input, every file extracted and compared (25/12/2026, Xeon
+E5-2697A v4 without turbo, other work on it; [details][wComp]).
 
-| set | files | size | POA 0.5.0 | balrogg `-8` | balrogg `-20` | xz `-9e` | zstd `-19` |
+| set | files | size | POA 0.7.0 | balrogg `-8` | balrogg `-20` | xz `-9e` | zstd `-19` |
 |---|---|---|---|---|---|---|---|
-| Vorbis, both take every file | 45 | 9.9 MB | 81.55% | 83.31% | **79.65%** | 98.55% | 98.49% |
-| Opus (music, speech, tones) | 11 | 7.7 MB | 89.89% | 92.58% | **87.64%** | 95.39% | 95.24% |
-| Opus speech (SILK and hybrid: WhatsApp, Discord, Telegram, the RFC 6716 test vectors, libopus at 8 to 16 kb/s) | 20 | 1.8 MB | **78.91%** | 81.80% | 79.10% | 90.45% | 89.95% |
+| Vorbis | 45 | 9.9 MB | **79.09%** | 83.31% | 79.65% | 98.55% | 98.49% |
+| Opus (music, speech, tones) | 11 | 7.7 MB | **86.39%** | 92.58% | 87.64% | 95.39% | 95.24% |
+| Opus speech (SILK and hybrid: WhatsApp, Discord, Telegram, the RFC 6716 test vectors, libopus at 8 to 16 kb/s) | 20 | 1.8 MB | **77.20%** | 81.80% | 79.10% | 90.45% | 89.95% |
 
 | time, one thread | POA | balrogg `-8` | balrogg `-20` |
 |---|---|---|---|
-| Vorbis: compress / extract | 55.3 / 29.4 s | **6.3 / 6.4 s** | 178.9 / 203.9 s |
-| Opus: compress / extract | 43.6 / 18.4 s | **2.6 / 2.3 s** | 83.0 / 83.4 s |
-| Opus speech: compress / extract | 13.2 / 6.2 s | **1.3 / 1.2 s** | 12.6 / 11.4 s |
+| Vorbis: compress / extract | 38.4 / 19.4 s | **6.9 / 6.6 s** | 191.3 / 187.4 s |
+| Opus: compress / extract | 33.0 / 13.9 s | **2.7 / 2.5 s** | 90.5 / 87.4 s |
+| Opus speech: compress / extract | 10.3 / 4.5 s | **1.1 / 1.0 s** | 12.5 / 11.9 s |
 
-POA sits between balrogg's two ends on music. Against its default (`-8`)
-it is 1.8 points smaller on Vorbis and 2.7 on Opus, and 5 to 17 times
-slower. Against its highest effort (`-20`) it is 1.9 points larger on
-Vorbis and 2.3 on Opus, and four to seven times faster to extract. On
-Opus speech it is the smallest of the three. Its models cost as
-much to decode as to code (about 330 KB/s of Vorbis to extract on one
-thread), and `poa a` also extracts, to verify (`--no-verify` halves it;
-since 0.6.1 a second thread, when there is one to spare, checks a file
-while it is coded, and it takes about half the time of 0.6.0).
+POA is the smallest of the three on every set: 0.6 to 1.9 points below
+balrogg's highest effort (`-20`), in 20 to 83% of its time to compress and
+10 to 38% to extract. Against its default (`-8`) it is 4.2 to 6.2 points
+smaller and 3 to 12 times slower. Its models cost as much to decode as to
+code (about 510 KB/s of Vorbis to extract on one thread), and `poa a` also
+extracts, to verify: with a second thread to spare it does so while it
+codes, and `--no-verify` leaves it out.
 
 ## Safe by design
 
@@ -146,18 +142,18 @@ backups) or authenticate it (the hash catches accidents).
 
 One archive of a mixed folder (58 Ogg files of a sample corpus, 73 MB,
 and 40 documents, images, texts and programs, 24 MB), 8 threads, every
-file extracted and compared: 7-Zip 25.01 with POA 0.5.0's plugin
+file extracted and compared: 7-Zip 25.01 with POA 0.7.0's plugin
 (`-m0=POA -m1=LZMA2`), 7-Zip alone (`-mx=9`) and zpaq 7.15 (`-m5`)
-(21/12/2026).
+(25/12/2026).
 
 | | 7-Zip + POA | 7-Zip `-mx=9` | zpaq `-m5` |
 |---|---|---|---|
-| size (97.3 MB in) | **69.59 MB (71.50%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
-| write / extract | 82.5 / 32.8 s | **10.4 / 1.8 s** | 307.0 / 328.2 s |
+| size (97.3 MB in) | **64.16 MB (65.92%)** | 78.45 MB (80.60%) | 76.79 MB (78.90%) |
+| write / extract | 102.0 / 39.1 s | **20.4 / 2.5 s** | 417.5 / 326.5 s |
 
-7-Zip with POA's plugin is 11.3% smaller than 7-Zip alone and 9.4%
-smaller than zpaq's slowest method, and three to ten times faster than
-zpaq. Most of the Ogg bytes of this folder are Theora video (48 of 73 MB).
+7-Zip with POA's plugin is 18.2% smaller than 7-Zip alone and 16.4%
+smaller than zpaq's slowest method. Most of the Ogg bytes of this folder
+are Theora video (48 of 73 MB).
 
 ## In 7-Zip and zpaq-std
 
@@ -174,7 +170,7 @@ chain as a filter: it recompresses the Ogg files of the solid block and
 passes every other byte on. Extracting needs the plugin too ([details][wLib]).
 The same library is a C API (`poa.h`) for any program, also for Vorbis
 packets without Ogg, as games keep them in FMOD's FSB5 banks
-(`poa_vorbis_*`: 452 sounds of a game, 89.1% of their data).
+(`poa_vorbis_*`: 452 sounds of a game, 88.4% of their data).
 
 **[zpaq-std](https://github.com/YadeWira/zpaq-std)** (since 0.4.0): put
 the `poa.so` (`poa.dll`; `poa32.dll` for a 32-bit zpaq-std) of
@@ -186,7 +182,8 @@ zpaq-std a music.zpaq music/ -sae:poa:poa1   # -sat: every block also decoded by
 ```
 
 Its codec, **poa1**, takes Ogg files with Vorbis audio (no Opus, FLAC,
-Speex or Theora: those go as `-m` says) with POA's Vorbis model. Every
+Speex or Theora: those go as `-m` says) with the Vorbis model of POA's
+format 1, not format 6's. Every
 block carries poa1's decoder in ZPAQL (33 KB), so zpaq-std without the
 plugin, and zpaq 7.15, extract the archive too, at about 65 KB/s. 45 Ogg
 files of the corpus (9.6 MB): 82.7% ([details](doc/ZPAQSTD.md),

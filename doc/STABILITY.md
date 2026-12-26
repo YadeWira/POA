@@ -49,10 +49,12 @@ STREAMINFO POA reads, is format 5; any other as before (format 1, 2 or
 3), byte for byte. From 0.7.0, a file with a Theora or Vorbis stream whose
 headers format 6's readers take, with an Opus frame that goes through the
 model, with a FLAC stream of up to 24 bits, or with Speex packets, is
-format 6; any other as before (format 1, 3 or 5), byte for byte. Formats 2
-and 4 are read, and no longer written, nor is the older Opus model; the
-older Theora and Vorbis ones are, only for the setups those readers refuse,
-and the older FLAC one for deeper samples and the frames named above. A
+format 6; any other as before (format 1, 3 or 5), byte for byte. Formats 2 and 4 are read, and no longer
+written. The older Theora and Vorbis models are written for the setups those
+readers refuse, and the older FLAC one for deeper samples and the frames
+named above; all the older models, Opus's too, are also written for every
+stream of a file with FLAC or Speex that is kept in format 5 or 3 by the
+rule that follows. A
 file of up to 256 KB with FLAC frames or Speex packets is coded as format 5
 has it as well (3 without FLAC), and the smaller of the two is kept; so is a
 longer one with FLAC frames whose first 256 KB come out smaller that way, or
@@ -70,7 +72,8 @@ by 0.2.0 (the same, and Opus SILK and hybrid); `tests/poa3/` holds 3
 written by 0.3.0 (Theora, Speex and FLAC, which format 3 is the first to
 model); `tests/poa4/` holds the FLAC one as 0.5.0 wrote it (format 4);
 `tests/poa5/` holds 4 written by 0.6.0 (FLAC in Ogg, with covers, native,
-native after an ID3 tag). `.github/test.sh` extracts
+native after an ID3 tag); `tests/poa6/` holds 24 written by 0.7.0 (every
+kind of stream, format 6). `.github/test.sh` extracts
 each on the six platforms and compares it with its original. A later
 format adds its own folder and keeps these.
 
