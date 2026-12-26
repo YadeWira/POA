@@ -57,6 +57,35 @@ if [ -L sl.ogg ]; then
 else
   echo "  x -f s.poa -o sl.ogg, a link to the input: skipped (no symbolic links here)"
 fi
+# the input by another name: a hard link (NTFS has them too), and a linked
+# folder (on Windows a junction). $1: x's output, $2: what it has to say
+refused() {
+  expect 1 "$1" "$POA" x -f "${@:4}"
+  grep -q "$2" err.txt && cmp -s "$3" "$3.ref" && ok "refused, $3 untouched" || { cat err.txt; fail "$3 replaced"; }
+}
+linkdir() {
+  if [ "${OS:-}" = Windows_NT ]; then cmd //c "mklink /J $2 $1" > /dev/null 2>&1; else ln -s "$1" "$2"; fi
+}
+if ln s.poa hard.ogg 2> /dev/null && [ s.poa -ef hard.ogg ]; then
+  refused "x -f s.poa -o hard.ogg, a hard link to the input" "is the input itself (a link to it)" s.poa s.poa -o hard.ogg
+else
+  echo "  hard link to the input: skipped (none here)"
+fi
+mkdir real in1
+linkdir real dl
+if [ -d dl ]; then
+  cp s.poa real/s.ogg; cp s.poa real/s.ogg.ref
+  refused "x -f real/s.ogg -o dl/s.ogg, the input through a linked folder" "is the input itself (a link to it)" real/s.ogg real/s.ogg -o dl/s.ogg
+  cp s.poa in1/s.ogg.poa
+  refused "x -f onto another input, through a linked folder" "also an input of this run (a link to" real/s.ogg -th 1 in1/s.ogg.poa real/s.ogg --output-dir=dl
+  rm -f real/*; cp a.ogg real/a.ogg
+  expect 1 "a real/a.ogg dl/a.ogg: one output by two names" "$POA" a -f real/a.ogg dl/a.ogg
+  grep -q "also the output of real/a.ogg in this run" err.txt && [ -f real/a.ogg.poa ] && ok "the first one is written, the second refused" || { cat err.txt; fail "two outputs, one file"; }
+  expect 0 "a through a linked folder alone" "$POA" a -f dl/a.ogg
+  if [ "${OS:-}" = Windows_NT ]; then cmd //c "rmdir dl"; else rm dl; fi
+else
+  echo "  linked folder: skipped (none here)"
+fi
 expect 2 "--threads 4 (a space): usage error" "$POA" a --threads 4 a.ogg
 grep -q 'write --threads=4' err.txt && ok "it says to write --threads=4" || fail "--threads message"
 expect 0 "--version"               "$POA" --version

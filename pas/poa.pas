@@ -497,8 +497,9 @@ end;
 
 var
   { every output this run has taken, and every input, by PathKey; Objects
-    is the job's index }
-  outKeys, inKeys: TStringList;
+    is the job's index. outIds and inIds are the same by what the names
+    lead to: an output's folder and name, an input's file (EntryId) }
+  outKeys, inKeys, outIds, inIds: TStringList;
   claimLock: TRTLCriticalSection;
 
 { The same file for the same text: absolute, without . and .., and on
@@ -518,29 +519,32 @@ begin
   Result.Sorted := True;
 end;
 
-{ Whether a and b are one file (Unix: the same device and inode, through
-  links), when both are there; Windows: only the names (PathKey). From PJA
-  f63a3d4. }
-function SameFileAs(const a, b: string): Boolean;
-{$ifdef UNIX} var sa, sb: Stat; {$endif}
+{ An output that may not be there yet, by the folder it really goes to: two
+  names of one folder (a link; on Windows also a junction or a short 8.3
+  name) give the same text. '' if the folder is not there. }
+function OutputId(const path: string): string;
+var dir, name: string;
 begin
-  {$ifdef UNIX}
-  sa := Default(Stat);
-  sb := Default(Stat);
-  Result := (fpStat(a, sa) = 0) and (fpStat(b, sb) = 0) and
-            (sa.st_dev = sb.st_dev) and (sa.st_ino = sb.st_ino);
-  {$else}
-  Result := False;
-  {$endif}
+  dir := ExtractFilePath(path);
+  if dir = '' then dir := '.';
+  Result := EntryId(dir);
+  if Result = '' then Exit;
+  name := ExtractFileName(path);
+  {$ifdef MSWINDOWS} name := UTF8Encode(WideLowerCase(UTF8Decode(name))); {$endif}
+  { macOS's disks take X.ogg and x.ogg for one file unless made otherwise }
+  {$ifdef DARWIN} name := LowerCase(name); {$endif}
+  Result := Result + '/' + name;
 end;
 
 { Takes path as the output of the current job. Without this, with -f two
   inputs with the same output (the same name from two
   folders with --output-dir) both said they were written, and only the last
   one was there; one could also replace another job's input before it was
-  read. False, and the job failed, if the path is another job's. }
+  read. False, and the job failed, if the path is another job's. The names
+  are compared first, then what they lead to: through a linked folder,
+  x -f replaced another input of the run (12/2026). }
 function Claim(const path: string): Boolean;
-var key: string; i, j, k: Integer;
+var key, id: string; i, j, k: Integer;
 begin
   key := PathKey(path); k := CurJob^.index;
   Result := False;
@@ -561,8 +565,29 @@ begin
         Exit;
       end;
     end;
-    { the same file under another name: a link to the input }
-    if SameFileAs(path, jobs[k].name) then begin Fail(path + ': is the input itself (a link to it)'); Exit; end;
+    { the same file under another name }
+    id := EntryId(path);
+    if (id <> '') and inIds.Find(id, i) then begin
+      while (i > 0) and (inIds[i - 1] = id) do Dec(i);
+      j := PtrInt(inIds.Objects[i]);
+      while (i < inIds.Count) and (inIds[i] = id) do begin
+        if PtrInt(inIds.Objects[i]) = k then j := k;
+        Inc(i);
+      end;
+      if j = k then Fail(path + ': is the input itself (a link to it)')
+      else Fail(path + ': also an input of this run (a link to ' + jobs[j].name + ')');
+      Exit;
+    end;
+    id := OutputId(path);
+    if id <> '' then begin
+      if outIds.Find(id, i) then begin
+        j := PtrInt(outIds.Objects[i]);
+        if j <> k then begin
+          Fail(path + ': also the output of ' + jobs[j].name + ' in this run (by another name of its folder)');
+          Exit;
+        end;
+      end else outIds.AddObject(id, TObject(PtrInt(k)));
+    end;
     outKeys.AddObject(key, TObject(PtrInt(k)));
     Result := True;
   finally
@@ -1185,7 +1210,7 @@ begin
   end;
 end;
 
-var i, n, workers: Integer; pool: array of TWorker; path: string; started: Double;
+var i, n, workers: Integer; pool: array of TWorker; path, id: string; started: Double;
 begin
   { On Unix only '/' separates: the RTL's ExtractFileName and ChangeFileExt
     also cut at '\', a plain character there, so 'a\x.ogg' and 'b\x.ogg'
@@ -1217,11 +1242,16 @@ begin
   SetLength(jobs, inputs.Count);
   InitCriticalSection(claimLock);
   outKeys := NewKeyList; inKeys := NewKeyList;
+  outIds := NewKeyList; inIds := NewKeyList;
   for i := 0 to inputs.Count - 1 do begin
     jobs[i] := Default(TFileJob);
     jobs[i].name := inputs[i];
     jobs[i].index := i;
     inKeys.AddObject(PathKey(inputs[i]), TObject(PtrInt(i)));
+    if command in [cmCompress, cmExtract] then begin
+      id := EntryId(inputs[i]);
+      if id <> '' then inIds.AddObject(id, TObject(PtrInt(i)));
+    end;
   end;
   { the outputs of a and x follow from the names alone (a .poa keeps no
     name): taken here, in the order of the inputs, so it is always the later

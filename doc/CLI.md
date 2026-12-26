@@ -92,8 +92,12 @@ All warnings and errors go to stderr.
   the name is taken only if it is still free. A run cut short never leaves a
   partial file under the output's name. An output that is its own input is
   refused, with or without `-f` (`poa a -f x.ogg -o x.ogg` replaced the Ogg
-  with its `.poa` before 12/2026); on Unix also a name that leads to the
-  input through a link (the same device and inode). A temporary left by `kill -9` or a
+  with its `.poa` before 12/2026), and so is any other name of it: a
+  link, a hard link, a linked folder, and on Windows a junction or a short
+  8.3 name. The same goes for the other inputs of the run, and for two
+  outputs that would be one file. (Not seen: a drive that gives its files
+  no number, as some network ones on Windows; and on Linux, two outputs
+  that differ only in case on a disk that ignores it.) A temporary left by `kill -9` or a
   power cut is named by the next run that writes there, and deleted only
   with `--clean-temps`.
 

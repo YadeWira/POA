@@ -113,6 +113,11 @@ const
   `clean`. }
 function CheckLeftovers(const fileName: RawByteString; clean: Boolean): RawByteString;
 
+{ Which file or folder p leads to, through links: the same text for every
+  name of one entry (a link, a hard link; on Windows also a junction or a
+  short 8.3 name). '' if it is not there, or the system gives no number. }
+function EntryId(const p: RawByteString): RawByteString;
+
 { Exposed for the tests. A name (no directory) of POA's temporary pattern;
   pid is 0 for the old pattern without one. }
 function IsTempName(const name: RawByteString; out pid: Int64): Boolean;
@@ -155,6 +160,25 @@ end;
 { The entry, without following links (GetFileAttributes does not follow them). }
 function EntryExists(const p: RawByteString): Boolean;
 begin Result := GetFileAttributesW(PWideChar(W(p))) <> INVALID_FILE_ATTRIBUTES; end;
+
+function EntryId(const p: RawByteString): RawByteString;
+var h: THandle; fi: TByHandleFileInformation; got: Boolean;
+begin
+  Result := '';
+  if Pos(#0, p) <> 0 then Exit;
+  fi := Default(TByHandleFileInformation);
+  { no access asked: also a file another program holds; BACKUP_SEMANTICS:
+    also a folder }
+  h := CreateFileW(PWideChar(W(p)), 0, FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE_, nil,
+                   OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+  if h = INVALID_HANDLE_VALUE then Exit;
+  got := GetFileInformationByHandle(h, fi);
+  CloseHandle(h);
+  { some network and FAT drivers have no number to give }
+  if not got or ((fi.nFileIndexHigh = 0) and (fi.nFileIndexLow = 0)) then Exit;
+  Result := IntToHex(Int64(fi.dwVolumeSerialNumber), 8) + ':' + IntToHex(Int64(fi.nFileIndexHigh), 8) +
+            IntToHex(Int64(fi.nFileIndexLow), 8);
+end;
 
 function LastError: LongInt; begin Result := LongInt(GetLastError); end;
 const E_NOT_FOUND = ERROR_FILE_NOT_FOUND; E_NOT_FOUND2 = ERROR_PATH_NOT_FOUND;
@@ -255,6 +279,16 @@ begin Result := (Pos(#0, p) = 0) and (fpStat(PChar(p), st) = 0) and fpS_ISDIR(st
 function EntryExists(const p: RawByteString): Boolean;
 var st: Stat;
 begin Result := (Pos(#0, p) = 0) and (fpLstat(PChar(p), st) = 0); end;
+
+function EntryId(const p: RawByteString): RawByteString;
+var st: Stat;
+begin
+  Result := '';
+  st := Default(Stat);
+  if (Pos(#0, p) <> 0) or (fpStat(PChar(p), st) <> 0) then Exit;
+  { as text: st_dev is signed on some systems, and the range checks are on }
+  Result := IntToStr(st.st_dev) + ':' + IntToStr(st.st_ino);
+end;
 
 function LastError: LongInt; begin Result := fpgeterrno; end;
 const E_NOT_FOUND = ESysENOENT; E_NOT_FOUND2 = ESysENOENT;
