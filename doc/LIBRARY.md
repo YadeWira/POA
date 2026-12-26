@@ -28,7 +28,7 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 
 | function | what it does |
 |---|---|
-| `poa_version()` | `"poa 0.7.0"` |
+| `poa_version()` | `"poa 0.7.1"` |
 | `poa_compress(in, size, &out, &out_size, threads)` | an Ogg file, or a native FLAC one (since 0.6.0) -> a `.poa` (the same format as the `poa` command), verified by decoding it back. `POA_E_NOT_TAKEN` when it is not Ogg or would not get smaller: the caller stores it its own way |
 | `poa_decompress(in, size, &out, &out_size, max_size, threads)` | a `.poa` -> the original, checked against its size and BLAKE3-128. `max_size` caps the original (0: the library's own cap, 2 GiB) |
 | `poa_filter_encode(read, ctx, write, ctx, threads)` | the filter (below) over a stream given by callbacks |
@@ -74,10 +74,11 @@ sounds gain less than one long one. Measured on five banks of a game
 data, 88.4 % in all (0.7.0).
 
 Between calls the library keeps the models of the sounds just coded, up to
-16 of them (2 on 32 bits) of at most 21 MB each: making them again took
-longer than a short sound. Any call to
-`poa_compress` or `poa_decompress` leaves 2 of them; unloading the library,
-none.
+16 of them (2 on 32 bits), about 21 MB each and never more than 27: making
+them again took longer than a short sound. Any call to `poa_compress` or
+`poa_decompress` leaves 2 of them; unloading the library, none. Load it
+once: each thread that called it and is still alive when it is unloaded
+loses up to some 2 MB of small blocks.
 
 ## The filter
 

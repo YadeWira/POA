@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poathread, poacpu, poaformat, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
+  Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -226,6 +226,7 @@ begin
       j.output := nil; j.ok := 0;
       if not packing then j.cause := 2;
     end;
+    on EPoaCpu do if not packing then j.cause := 2;
     else begin
       if j.output <> nil then FreeMem(j.output);
       j.output := nil; j.ok := 0;
@@ -602,9 +603,11 @@ exports
 
 begin
   IsMultiThread := True;
-  { a call takes and leaves some 3 MB of small blocks: not given back to
-    the system and asked for again each time, while the thread lives }
-  MaxKeptOSChunks := 16;
+  { a call takes and leaves some 3 MB of small blocks: most are not given
+    back to the system and asked for again each time, while the thread
+    lives. Not more than 8 (4 is FreePascal's): what a thread of the host
+    keeps is lost if the library is unloaded before the thread ends }
+  MaxKeptOSChunks := 8;
   host.alloc := @HostAlloc;
   host.release := @HostRelease;
   host.poolOpen := @OpenPool;
