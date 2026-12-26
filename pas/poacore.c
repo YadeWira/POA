@@ -266,14 +266,8 @@ static inline uint32_t magq(int32_t m)
 }
 static inline uint32_t sq(int32_t v) { return v < 0 ? magq(-v) | 32 : magq(v); }
 static inline int32_t iabs(int32_t v) { return v < 0 ? -v : v; }
-static inline int32_t ar_code(ArCore *a, int32_t bit, int32_t p16)
+static inline void ar_shift(ArCore *a)
 {
-  uint32_t mid;
-  if (p16 < 1) p16 = 1;
-  if (p16 > 65535) p16 = 65535;
-  mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * (uint32_t)p16) >> 16);
-  if (!a->enc) bit = a->x <= mid;
-  if (bit) a->x2 = mid; else a->x1 = mid + 1;
   while (((a->x1 ^ a->x2) & 0xFF000000u) == 0) {
     if (a->enc) CHK(a->pos < a->len);
     if (a->enc) a->buf[a->pos++] = (uint8_t)(a->x2 >> 24);
@@ -285,6 +279,29 @@ static inline int32_t ar_code(ArCore *a, int32_t bit, int32_t p16)
     }
     a->x1 <<= 8; a->x2 = (a->x2 << 8) | 255;
   }
+}
+static inline int32_t ar_code(ArCore *a, int32_t bit, int32_t p16)
+{
+  uint32_t mid;
+  if (p16 < 1) p16 = 1;
+  if (p16 > 65535) p16 = 65535;
+  mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * (uint32_t)p16) >> 16);
+  if (!a->enc) bit = a->x <= mid;
+  if (bit) a->x2 = mid; else a->x1 = mid + 1;
+  ar_shift(a);
+  return bit;
+}
+/* the same with no branch on the bit, p16 in 1..65535: where the work of learning it follows, which a wrong
+   guess here would throw away (Vorbis; the others are faster with ar_code) */
+static inline int32_t ar_codew(ArCore *a, int32_t bit, uint32_t p16)
+{
+  const uint32_t mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * p16) >> 16);
+  uint32_t m;
+  if (!a->enc) bit = a->x <= mid;
+  m = bit ? ~0u : 0;
+  a->x2 += (mid - a->x2) & m;
+  a->x1 += (mid + 1 - a->x1) & ~m;
+  ar_shift(a);
   return bit;
 }
 

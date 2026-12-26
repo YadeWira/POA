@@ -11,7 +11,7 @@ enum { V6P_NONE = -30001, V6P_YES = 3000, V6P_NO = 3001, V6P_END = 3002, V6P_SKI
 static const int16_t v6_zeros[4] = {0};
 #define FLV(x) ((x) * 93 >> 4) /* a floor's step in the levels' units */
 #define V6_LV(x) ((uint32_t)((x) + 192) >> 5)
-#define V6_SG(v) ((v) < 0 ? 1u : (v) > 0 ? 2u : 0u)
+#define V6_SG(v) ((uint32_t)((v) < 0) + 2 * (uint32_t)((v) > 0))
 V6_INL void v6_setval(V6M *M, int c, int j, int32_t d, V6Part *g)
 {
   int32_t *A = &M->acc[c][j], x;
@@ -19,11 +19,11 @@ V6_INL void v6_setval(V6M *M, int c, int j, int32_t d, V6Part *g)
   if (v6_iab(*A) > 1 << 24) *A = 0;
   x = v6_iab(*A);
   M->q8[c][j] = (int8_t)v6_clp(*A / 16, -127, 127);
-  x = v6_lg(M, x > 4000 ? 4000 : x);
+  x = M->lgt[x > 4000 ? 4000 : x];
   M->cu[c][j] = (int16_t)(x + V6_Z0);
   M->sc[c][j] = (int16_t)(*A < 0 ? -x : x);
   g->nzp += d != 0;
-  if (x > g->mxp) g->mxp = x;
+  g->mxp = x > g->mxp ? x : g->mxp;
 }
 /* one residue vector; pos: its place in the residue's own domain; returns the entry */
 static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part *g, int pos, int step)
@@ -41,7 +41,6 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
     ci = 0;
     bin = pos;
   }
-  st[V6_NC + 1] = 256;
   for (k = 0; k < b->dims; k++) {
     if (k) {
       if (nch > 1) {
@@ -70,11 +69,8 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
                      la1 = V6_LV(cu[-1]);
       const int32_t lpq = M->pq[bf][c][j], qpv = (int32_t)V6_LV(cu[0] > lpq ? cu[0] : lpq),
                     hq = v6_hqt[(M->hr + 4) >> 3], nq = g->nzp > 6 ? 7 : g->nzp, cbo = cb * 4096;
-      const int rem = g->psz - g->posp - k, rq = rem > 16  ? 5
-                                                 : rem > 8 ? 4
-                                                 : rem > 4 ? 3
-                                                 : rem > 2 ? 2
-                                                           : rem > 1;
+      const int rem = g->psz - g->posp - k,
+                rq = (rem > 1) + (rem > 2) + (rem > 4) + (rem > 8) + (rem > 16);
       int dr = z, rk;
       if (M->kn) {
         const int kk = M->kcur;
@@ -83,10 +79,11 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
         dr = b->near[v6_clp((want >> 4) + 512, 0, 1023)];
       }
       rk = dr - z;
+#define V6_LINE(q, base, A)                                                                                  \
+  (M->t[q] + ((size_t)(v6_h2(base, (uint32_t)(A) + ((uint32_t)q << 28)) >> (32 - V6_TB)) << 4))
 #define V6_CTX(q, A)                                                                                         \
   {                                                                                                          \
-    uint32_t h = v6_h2(base, (uint32_t)(A) + ((uint32_t)q << 28)) >> (32 - V6_TB);                           \
-    l[q] = M->t[q] + ((size_t)h << 4);                                                                       \
+    l[q] = V6_LINE(q, base, A);                                                                              \
     __builtin_prefetch(l[q], 1);                                                                             \
   }
       V6_CTX(0, lp | la1 << 6)
@@ -94,11 +91,18 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
       V6_CTX(2, l0 | lp << 6 | (uint32_t)V6_LV(M->rm[c][j]) << 12)
       V6_CTX(3, (uint32_t)rq | (uint32_t)nq << 3 | V6_LV(g->mxp + V6_Z0) << 6 | (uint32_t)g->ncl << 12)
       V6_CTX(4, (uint32_t)(v6_clp(rk, -15, 15) + 16) | (uint32_t)hq << 5)
+      { /* the next value's line that is known before this one is coded: the others wait for it */
+        const int n = ci + 1 < nch ? ci + 1 : 0, nc = g->chs[n], nj = j + (n ? 0 : nch > 1 ? 1 : step);
+        if (nj < V6_LW) {
+          const uint32_t nl = V6_LV(M->cu[nc][nj]) | (uint32_t)(M->acc[nc][nj] < 0) << 5;
+          __builtin_prefetch(V6_LINE(1, (uint32_t)(g->book * 2 + (nc > 0)) * 8 + (uint32_t)g->pass,
+                                     (uint32_t)(nj - V6_PAD) | nl << 16), 1);
+        }
+      }
       if (a->enc) {
         d = b->rankof[rest % (uint32_t)lv];
         rest /= (uint32_t)lv;
       } else d = z;
-      st[V6_NC + 2] = (int16_t)(fl - 700);
       put8(st + 8, cu - 6, 0);
       put44(st + 16, two ? co - 2 : v6_zeros, fa - 2, fl + 192);
       put44(st + 24, M->rm[c] + j - 2, M->pq[bf][c] + j - 2, 0);
@@ -107,7 +111,7 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
         cs[0] = (g->book & 15) * 64 + ((bin >> 3) & 63) + cbo;
         cs[1] = ((((pz + 2048) >> 7) * 32 + qpv) & 1023) + cbo;
         cs[2] = hq * 32 + v6_clp(rk, -7, 7) + 8 + cbo;
-        bit = v6_bit(M, a, d != z, l, st, 0, pz, cs, 0);
+        bit = v6_bit(M, a, d != z, l, st, 0, pz, fl - 700, cs, 0);
       }
       if (!bit) d = z;
       else {
@@ -141,12 +145,16 @@ static uint32_t v6_vec(V6M *M, ArCore *a, const V6Book *b, uint32_t val, V6Part 
             cs[0] = 1024 + (g->book & 31) * 32 + (i < 15 ? i : 15) * 2 + bit + cbo;
             cs[1] = 1024 + ((((q + 2048) >> 7) * 32 + qpv) & 1023) + cbo;
             cs[2] = 1024 + hq * 32 + v6_clp(rk * t - i, -3, 3) + 4 + 8 * (i > 2 ? 2 : i) + cbo;
-            if (!v6_bit(M, a, tv > i, l, st, 1 + (i < 14 ? i : 14), q, cs, 1 + (i > 0))) break;
+            if (!v6_bit(M, a, tv > i, l, st, 1 + (i < 14 ? i : 14), q, fl - 700, cs, 1 + (i > 0)))
+              break;
           }
         }
         d = z + t * (1 + i);
       }
-      if (M->kn && (d != z || dr != z)) M->hr += ((d == dr ? 255 : 0) - M->hr) / 8;
+      if (M->kn) {
+        const int hr = M->hr;
+        M->hr = hr + (((255 & -(d == dr)) - hr) / 8 & -((d != z) | (dr != z)));
+      }
     }
     d = b->byrank[d];
     e += (uint32_t)d * pw;
@@ -250,14 +258,9 @@ static int64_t ilog2q(uint64_t v)
   uint64_t m = l > 31 ? v >> (l - 31) : v << (31 - l);
   int64_t r = l;
   for (i = 0; i < 32; i++) {
-    uint64_t q = m * m;
-    if (q >> 63) {
-      m = q >> 32;
-      r = r * 2 + 1;
-    } else {
-      m = q >> 31;
-      r = r * 2;
-    }
+    const uint64_t q = m * m, u = q >> 63;
+    m = q >> (31 + u);
+    r = r * 2 + (int64_t)u;
   }
   return r;
 }
@@ -267,22 +270,24 @@ static void v6_tabs(int16_t *st16, uint16_t *sq16, int16_t *lgt)
   int i, k;
   const int64_t LN2 = 2977044472ll;
   uint64_t e = 1ull << 40; /* ln 2 in 1/2^32; e = exp(-i / 256) in 1/2^40 */
-  for (i = 0; i < 4096; i++) {
-    int64_t d = ilog2q((uint64_t)(2 * i + 1)) - ilog2q((uint64_t)(8191 - 2 * i)), a = d < 0 ? -d : d,
-            x = ((a >> 8) * LN2 + (1ll << 47)) >> 48;
-    st16[i] = (int16_t)v6_clp((int32_t)(d < 0 ? -x : x), -2047, 2047);
-    lgt[i] = (int16_t)((ilog2q((uint64_t)i + 1) * 64 + (1ll << 31)) >> 32);
+  for (i = 0; i < 2048; i++) {
+    const int64_t l = ilog2q((uint64_t)(2 * i + 1)), d = ilog2q((uint64_t)(8191 - 2 * i)) - l,
+                  x = ((d >> 8) * LN2 + (1ll << 47)) >> 48;
+    st16[4095 - i] = (int16_t)v6_clp((int32_t)x, -2047, 2047);
+    st16[i] = (int16_t)-st16[4095 - i];
+    lgt[2 * i] = (int16_t)((l * 64 + (1ll << 31)) >> 32);
+    lgt[2 * i + 1] = (int16_t)(lgt[i] + 64);
   }
   /* p and 1 - p at i / 256 from the middle; exp(-1/256) = 4278222848.7 / 2^32 */
   for (i = 0; i <= 2048; i++) {
     /* 2^57 / (2^40 + e), bit by bit, halved and rounded */
     uint64_t up = 0, rest = 1ull << 57;
     int32_t p;
-    for (k = 17; k >= 0; k--)
-      if (rest >= ((1ull << 40) + e) << k) {
-        rest -= ((1ull << 40) + e) << k;
-        up |= 1ull << k;
-      }
+    for (k = 17; k >= 0; k--) {
+      const uint64_t d = ((1ull << 40) + e) << k, u = rest >= d;
+      rest -= d & (0 - u);
+      up |= u << k;
+    }
     up = (up + 1) >> 1;
     p = v6_clp((int32_t)up, 16, 65520);
     if (i < 2048) sq16[2048 + i] = (uint16_t)p;
@@ -317,6 +322,9 @@ static void v6_start(V6M *M)
 static void v6_init(V6M *M) /* M: zeros */
 {
   int i;
+  /* a write first in every huge page of what is always used: Linux gives a page that is read first in small
+     ones when it is written */
+  for (i = 0; i < (int)offsetof(V6M, ring); i += 1 << 21) ((volatile uint8_t *)M)[i] = 0;
   v6_tabs(M->st16, M->sq16, M->lgt);
   for (i = 0; i < 1024; i++) {
     M->rec[i] = 131072 / (2 * i + 3);
@@ -349,56 +357,61 @@ static void v6_reset(V6M *M)
 }
 
 /* ---- floors, classes, flags ---- */
-static int v6_other(V6M *M, ArCore *a, int bit, int node, int prior, int s1, int s2, int s3)
+#define V6_OSP(i, node)                                                                                      \
+  (M->ot[i] + (((M->ocx[i] >> (32 - V6_OB)) + (uint32_t)(node) * 0x9E5u) & ((1u << V6_OB) - 1)))
+/* n0, n1: the node after a 0 and after a 1, for its lines to come while this one learns; under 1: none */
+static int v6_other(V6M *M, ArCore *a, int bit, int node, int prior, int s1, int s2, int s3, int n0, int n1)
 {
   int16_t st[V6_ON] V6_AL;
   int16_t *w[3] = {M->ow[0] + (s1 & 1023) * V6_ON, M->ow[1] + (s2 & 1023) * V6_ON,
                    M->ow[2] + (s3 & 1023) * V6_ON};
   uint32_t *sp[V6_OC], p0 = SQZ(prior);
-  int i, s[3], p[3], fs, pr, pa, q, i1, tgt;
+  int i, s[3], er[3], fs, pr, pa, q, i1, tgt;
   for (i = 0; i < V6_OC; i++) {
     uint32_t v;
     int n, x;
-    sp[i] = M->ot[i] + (((M->ocx[i] >> (32 - V6_OB)) + (uint32_t)node * 0x9E5u) & ((1u << V6_OB) - 1));
+    sp[i] = V6_OSP(i, node);
     v = *sp[i];
     n = v & 65535;
     x = M->st16[v >> 20];
-    st[i] = (int16_t)(n < 4 ? x * n / 4 : x);
+    st[i] = (int16_t)(x * (n < 4 ? n : 4) / 4);
   }
   st[12] = (int16_t)prior;
   st[13] = 256;
   st[14] = st[15] = 0;
-  for (i = 0; i < 3; i++) {
-    s[i] = v6_clp(v6_dot(st, w[i], V6_ON) >> 14, -2047, 2047);
-    p[i] = SQZ(s[i]);
-  }
+  v6_dot3(s, st, w, V6_ON);
   fs = (s[0] + s[1] + s[2]) / 3;
   pr = SQZ(fs);
   pa = v6_apm(M->oa, fs, s1 & 1023, &i1);
-  bit = ar_code(a, bit, (uint32_t)v6_clp((pr + pa) >> 1, 32, 65504));
+  bit = ar_codew(a, bit, (uint32_t)v6_clp((pr + pa) >> 1, 32, 65504));
+  n0 = bit ? n1 : n0;
+  if (n0 > 0)
+    for (i = 0; i < V6_OC; i++) __builtin_prefetch(V6_OSP(i, n0), 1);
   q = bit << 16;
   tgt = q - bit;
-  for (i = 0; i < 3; i++) v6_train(w[i], st, v6_clp(((q - p[i]) >> 1) * 40 >> 8, -32767, 32767), V6_ON);
+  for (i = 0; i < 3; i++) er[i] = ((q - SQZ(s[i])) >> 1) * 40 >> 8;
+  v6_train3(w, st, er, V6_ON);
   v6_apu(M->oa, i1, tgt);
-  for (i = 0; i < V6_OC; i++) v6_upd(M, sp[i], tgt, p0, 127);
+  for (i = 0; i < V6_OC; i++) *sp[i] = v6_upc(M, *sp[i], tgt, p0, 127);
   return bit;
 }
-static void v6_oslot(V6M *M, const uint32_t *c)
+static void v6_oslot(V6M *M, const uint32_t *c, int node)
 {
   int i;
   for (i = 0; i < V6_OC; i++) {
     M->ocx[i] = v6_h3(c[i], (uint32_t)i, 7);
-    __builtin_prefetch(M->ot[i] + (M->ocx[i] >> (32 - V6_OB)), 1);
+    __builtin_prefetch(V6_OSP(i, node), 1);
   }
 }
 static uint32_t v6_oraw(V6M *M, ArCore *a, uint32_t v, int nb, int tag, const uint32_t *c)
 {
   uint32_t r = 0, node = 1;
   int d;
-  v6_oslot(M, c);
+  v6_oslot(M, c, 1);
   for (d = nb - 1; d >= 0; d--) {
-    int i = d < 15 ? d : 15, b = v6_other(M, a, v >> d & 1, (int)(node & 0xffffff), 0, tag * 16 + i,
-                                          512 + tag * 32 + i * 2, tag * 64 + 32 + i * 2);
+    const int i = d < 15 ? d : 15, nx = d ? (int)(node * 2 & 0xffffff) : -1,
+              b = v6_other(M, a, v >> d & 1, (int)(node & 0xffffff), 0, tag * 16 + i, 512 + tag * 32 + i * 2,
+                           tag * 64 + 32 + i * 2, nx, nx + 1);
     r |= (uint32_t)b << d;
     node = node << 1 | (uint32_t)b;
   }
@@ -408,12 +421,13 @@ static uint32_t v6_ocode(V6M *M, ArCore *a, uint32_t v, const V6Book *b, int bi,
                          int s2)
 {
   int node = 0, d = 0;
-  v6_oslot(M, c);
+  v6_oslot(M, c, 0);
   for (;;) {
     int bit = a->enc ? b->code[v] >> (b->len[v] - 1 - d) & 1 : 0, i = d < 15 ? d : 15;
     if (!b->tree[node][0]) bit = 1;
     else if (!b->tree[node][1]) bit = 0;
-    else bit = v6_other(M, a, bit, node, 0, tag * 16 + i, (bi & 31) * 32 + i * 2, tag * 64 + i * 4 + s2);
+    else bit = v6_other(M, a, bit, node, 0, tag * 16 + i, (bi & 31) * 32 + i * 2, tag * 64 + i * 4 + s2,
+                        b->tree[node][0], b->tree[node][1]);
     node = b->tree[node][bit];
     d++;
     if (node < 0) return (uint32_t)(-node - 1);
@@ -635,7 +649,7 @@ static uint32_t v6_class(V6M *M, ArCore *a, const V6Setup *s, const V6Res *q, in
       for (x = 0; x < M->fkn; x++) t2 += part < M->fnp[x] ? M->fkc[x][c][part] : 0;
       cx[3] = v6_h3(bs, t2 * 2 / (uint32_t)M->fkn | pc1 << 8, 17);
     }
-    v6_oslot(M, cx);
+    v6_oslot(M, cx, 1);
     for (bb = nb - 1; bb >= 0; bb--) {
       const int pr = w[node];
       if (pr >= V6P_YES) x = pr == V6P_YES;
@@ -643,7 +657,7 @@ static uint32_t v6_class(V6M *M, ArCore *a, const V6Setup *s, const V6Res *q, in
         int sel = 256 + (node & 15) + 16 * (int)(pe >> 2);
         if (sel > 383) sel = 383;
         x = v6_other(M, a, v >> bb & 1, node, pr, sel, (int)pp * 16 + (node & 15),
-                     (q->cbook & 15) * 16 + (node & 15));
+                     (q->cbook & 15) * 16 + (node & 15), bb ? node * 2 : -1, bb ? node * 2 + 1 : -1);
       }
       hv = hv * 2 + x;
       node = node * 2 + x;

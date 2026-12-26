@@ -133,6 +133,12 @@ V6_INL int32_t v6_dot(const int16_t *a, const int16_t *b, int n)
   x = _mm_add_epi32(x, _mm_shuffle_epi32(x, 0xB1));
   return _mm_cvtsi128_si32(x);
 }
+/* eight inputs, whole: no load waits for eight small stores */
+V6_INL void v6_set8(int16_t *d, int a, int b, int c, int e, int f, int g, int h, int i)
+{
+  _mm_store_si128((__m128i *)d, _mm_setr_epi16((int16_t)a, (int16_t)b, (int16_t)c, (int16_t)e, (int16_t)f,
+                                               (int16_t)g, (int16_t)h, (int16_t)i));
+}
 V6_INL void v6_train(int16_t *w, const int16_t *st, int32_t e, int n)
 {
   __m128i ee = _mm_set1_epi16((int16_t)e), one = _mm_set1_epi16(1);
@@ -175,6 +181,17 @@ V6_INL void v6_train(int16_t *w, const int16_t *st, int32_t e, int n)
   for (i = 0; i < n; i++)
     w[i] = (int16_t)v6_clp(w[i] + ((((int16_t)(st[i] * 16) * e >> 16) + 1) >> 1), -32768, 32767);
 }
+V6_INL void v6_set8(int16_t *d, int a, int b, int c, int e, int f, int g, int h, int i)
+{
+  d[0] = (int16_t)a;
+  d[1] = (int16_t)b;
+  d[2] = (int16_t)c;
+  d[3] = (int16_t)e;
+  d[4] = (int16_t)f;
+  d[5] = (int16_t)g;
+  d[6] = (int16_t)h;
+  d[7] = (int16_t)i;
+}
 V6_INL void put8(int16_t *d, const int16_t *s, int sub)
 {
   int i;
@@ -195,98 +212,98 @@ V6_INL int32_t v6_sad(const uint8_t *a, const uint8_t *b, int n)
   return s;
 }
 #endif
+/* three sets of weights: their sums, each as a probability's stretch; and what they learn */
+V6_INL void v6_dot3(int32_t *s, const int16_t *st, int16_t *const *w, int n)
+{
+  int i;
+  for (i = 0; i < 3; i++) s[i] = v6_clp(v6_dot(st, w[i], n) >> 14, -2047, 2047);
+}
+V6_INL void v6_train3(int16_t *const *w, const int16_t *st, const int32_t *e, int n)
+{
+  int i;
+  for (i = 0; i < 3; i++) v6_train(w[i], st, e[i], n);
+}
 V6_INL int32_t v6_apm(const uint16_t *t, int32_t s, int32_t ctx, int32_t *idx)
 {
   int32_t x = s + 2048, lo = x >> 7, w = x & 127, i = ctx * 33 + lo;
   *idx = i + (w >> 6);
-  return (int32_t)(((uint32_t)t[i] * (uint32_t)(128 - w) + (uint32_t)t[i + 1] * (uint32_t)w) >> 7);
+  return t[i] + ((t[i + 1] - t[i]) * w >> 7);
 }
 V6_INL void v6_apu(uint16_t *t, int32_t i, int32_t tgt)
 { t[i] = (uint16_t)(t[i] + ((tgt - (int32_t)t[i]) >> 6)); }
-/* a counter: probability (16 bits), times seen (16); the mean of what was seen, then a slow average */
-V6_INL void v6_upd(const V6M *M, uint32_t *s, int32_t tgt, uint32_t p0, uint32_t lim)
+/* a counter: probability (16 bits), times seen (16); the mean of what was seen, then a slow average. Never
+   seen, it is 0 and starts from p0. The step is a product's upper half, and goes where it is: in 32 bits */
+V6_INL uint32_t v6_upc(const V6M *M, uint32_t v, int32_t tgt, uint32_t p0, uint32_t lim)
 {
-  uint32_t v = *s, n = v & 65535;
-  int32_t p = n ? (int32_t)(v >> 16) : (int32_t)p0;
-  p += (int32_t)(((int64_t)(tgt - p) * M->rec[n]) >> 16);
-  *s = (uint32_t)p << 16 | (n + (n < lim));
-}
-
-V6_INL uint32_t v6_upc(const V6M *M, uint32_t v, int32_t tgt, int32_t p0)
-{
-  const uint32_t n = v & 1023;
-  int32_t p = n ? (int32_t)(v >> 16) : p0;
-  p += (int32_t)(((int64_t)(tgt - p) * M->rec[n]) >> 16);
-  return (uint32_t)p << 16 | (n + (n < 250));
+  const uint32_t n = v & 65535;
+  if (!n) v = p0 << 16;
+  return v + (((uint32_t)tgt - (v >> 16)) * (uint32_t)M->rec[n] & 0xFFFF0000u) + (n < lim);
 }
 /* one decision of a residue value */
-V6_INL int v6_bit(V6M *M, ArCore *a, int bit, uint32_t *const *l, int16_t *st, int node, int32_t prior,
+V6_INL int v6_bit(V6M *M, ArCore *a, int bit, uint32_t *const *l, int16_t *st, int node, int32_t prior, int fl,
                   const int32_t *cs, int cf)
 {
-  int32_t s0, s1, s2, p0, p1, p2, fs, pr, q, i1, i2, i3, tgt, e;
-  int16_t *w0 = M->m[0] + cs[0] * V6_NI, *w1 = M->m[1] + cs[1] * V6_NI, *w2 = M->m[2] + cs[2] * V6_NI;
+  int32_t s[3], er[3], fs, pr, q, i1, i2, i3, tgt, e, i;
+  int16_t *const w[3] = {M->m[0] + cs[0] * V6_NI, M->m[1] + cs[1] * V6_NI, M->m[2] + cs[2] * V6_NI};
   int32_t *wf = M->mf[cf];
-  const int32_t pp = SQZ(prior);
+  const uint32_t pp = SQZ(prior);
   uint32_t *c0 = l[0] + node, *c1 = l[1] + node, *c2 = l[2] + node, *c3 = l[3] + node, *c4 = l[4] + node;
   const uint32_t v0 = *c0, v1 = *c1, v2 = *c2, v3 = *c3, v4 = *c4;
-#define V6_IN(i, v) st[i] = (int16_t)(prior + ((M->st16[v >> 20] - prior) * M->cfn[v & 1023] >> 16));
-  V6_IN(0, v0) V6_IN(1, v1) V6_IN(2, v2) V6_IN(3, v3) V6_IN(4, v4) st[V6_NC] = (int16_t)prior;
-  s0 = v6_clp(v6_dot(st, w0, V6_NI) >> 14, -2047, 2047);
-  s1 = v6_clp(v6_dot(st, w1, V6_NI) >> 14, -2047, 2047);
-  s2 = v6_clp(v6_dot(st, w2, V6_NI) >> 14, -2047, 2047);
-  p0 = SQZ(s0);
-  p1 = SQZ(s1);
-  p2 = SQZ(s2);
-  fs = v6_clp(
-      (int32_t)(((int64_t)s0 * wf[0] + (int64_t)s1 * wf[1] + (int64_t)s2 * wf[2] + (int64_t)256 * wf[3]) >>
-                16),
-      -2047, 2047);
+  /* where the prior alone would read them: mostly the lines that are read */
+  __builtin_prefetch(M->ap[1] + ((cs[1] & 1023) * 16 + node) * 33 + ((prior + 2048) >> 7), 1);
+  __builtin_prefetch(M->ap[2] + ((cs[2] & 1023) * 16 + node) * 33 + ((prior + 2048) >> 7), 1);
+#define V6_IN(v) (prior + ((M->st16[v >> 20] - prior) * M->cfn[v & 1023] >> 16))
+  v6_set8(st, V6_IN(v0), V6_IN(v1), V6_IN(v2), V6_IN(v3), V6_IN(v4), prior, 256, fl);
+  v6_dot3(s, st, w, V6_NI);
+  fs = v6_clp((int32_t)(((int64_t)s[0] * wf[0] + (int64_t)s[1] * wf[1] + (int64_t)s[2] * wf[2] +
+                         (int64_t)256 * wf[3]) >>
+                        16),
+              -2047, 2047);
   pr = SQZ(fs);
   q = pr + v6_apm(M->ap[0], fs, cs[0] & 1023, &i1) + v6_apm(M->ap[1], fs, (cs[1] & 1023) * 16 + node, &i2) +
       v6_apm(M->ap[2], fs, (cs[2] & 1023) * 16 + node, &i3);
-  bit = ar_code(a, bit, (uint32_t)v6_clp(q >> 2, 32, 65504));
+  bit = ar_codew(a, bit, (uint32_t)v6_clp(q >> 2, 32, 65504));
   q = bit << 16;
   tgt = q - bit;
-#define V6_TR(w, p)                                                                                          \
-  {                                                                                                          \
-    const int32_t er = q - p;                                                                                \
-    if (v6_iab(er) >= 4000) v6_train(w, st, (er >> 1) * 18 >> 8, V6_NI);                                     \
+  for (i = 0; i < 3; i++) {
+    e = q - SQZ(s[i]);
+    er[i] = ((e >> 1) * 18 >> 8) & -((uint32_t)(e + 3999) > 7998);
   }
-  V6_TR(w0, p0) V6_TR(w1, p1) V6_TR(w2, p2) e = ((q - pr) >> 4) * 2;
-  wf[0] += (s0 * e) >> 14;
-  wf[1] += (s1 * e) >> 14;
-  wf[2] += (s2 * e) >> 14;
+  if (er[0] | er[1] | er[2]) v6_train3(w, st, er, V6_NI);
+  e = ((q - pr) >> 4) * 2;
+  wf[0] += (s[0] * e) >> 14;
+  wf[1] += (s[1] * e) >> 14;
+  wf[2] += (s[2] * e) >> 14;
   wf[3] += (256 * e) >> 14;
   v6_apu(M->ap[0], i1, tgt);
   v6_apu(M->ap[1], i2, tgt);
   v6_apu(M->ap[2], i3, tgt);
-  *c0 = v6_upc(M, v0, tgt, pp);
-  *c1 = v6_upc(M, v1, tgt, pp);
-  *c2 = v6_upc(M, v2, tgt, pp);
-  *c3 = v6_upc(M, v3, tgt, pp);
-  *c4 = v6_upc(M, v4, tgt, pp);
+  *c0 = v6_upc(M, v0, tgt, pp, 250);
+  *c1 = v6_upc(M, v1, tgt, pp, 250);
+  *c2 = v6_upc(M, v2, tgt, pp, 250);
+  *c3 = v6_upc(M, v3, tgt, pp, 250);
+  *c4 = v6_upc(M, v4, tgt, pp, 250);
   return bit;
 }
 V6_INL int v6_sign(V6M *M, ArCore *a, int bit, int32_t prior, const uint32_t *cx, int sel, const int16_t *sc,
                    const int16_t *so)
 {
   int16_t st[16] V6_AL;
-  int i, s, p, tgt;
+  int i, s, p, tgt, x[5];
   int16_t *w = M->ms + sel * 16;
   uint32_t *sp[5], p0 = SQZ(prior);
   for (i = 0; i < 5; i++) {
     sp[i] = M->sg[i] + (cx[i] >> 18);
-    st[i] = (*sp[i] & 65535) ? M->st16[*sp[i] >> 20] : (int16_t)prior;
+    x[i] = M->st16[*sp[i] >> 20];
+    if (!*sp[i]) x[i] = prior; /* never seen */
   }
-  st[5] = (int16_t)prior;
-  st[6] = so ? so[0] : 0;
-  st[7] = so ? so[-1] : 0;
+  v6_set8(st, x[0], x[1], x[2], x[3], x[4], prior, so ? so[0] : 0, so ? so[-1] : 0);
   put8(st + 8, sc - 6, 0);
   s = v6_clp(v6_dot(st, w, 16) >> 14, -2047, 2047);
   p = SQZ(s);
-  bit = ar_code(a, bit, (uint32_t)p);
+  bit = ar_codew(a, bit, (uint32_t)p);
   v6_train(w, st, (((bit << 16) - p) * 40) >> 12, 16);
   tgt = bit ? 65535 : 0;
-  for (i = 0; i < 5; i++) v6_upd(M, sp[i], tgt, p0, 255);
+  for (i = 0; i < 5; i++) *sp[i] = v6_upc(M, *sp[i], tgt, p0, 255);
   return bit;
 }

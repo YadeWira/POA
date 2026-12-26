@@ -114,7 +114,7 @@ type
     Modes: array of TMode;
     ModeBits: Integer;
     HaveIdent, HaveSetup: Boolean;
-    MassLeft: Int64;              { cells the codebook tables of this setup may still take }
+    HaveMass: Boolean;            { VorbisMasses was called }
   end;
 
   { The syntax element an event belongs to. }
@@ -166,6 +166,10 @@ type
   that type (the stream is then left as bytes). }
 function VorbisReadIdent(const a: TBytes; first, len: SizeInt; var s: TVorbisSetup): Boolean;
 function VorbisReadSetup(const a: TBytes; first, len: SizeInt; var s: TVorbisSetup): Boolean;
+
+{ The codebook probability tables (TVorbisBook.Mass, TResidue.ClassMass),
+  when they are not there yet: TVbModel needs them, format 6 does not. }
+procedure VorbisMasses(var s: TVorbisSetup);
 
 function VorbisReadAudio(const s: TVorbisSetup; const a: TBytes; first, len: SizeInt;
   var p: TVbPacket): TVbStatus;
@@ -244,7 +248,7 @@ end;
 function MakeCodes(var bk: TVorbisBook): Boolean;
 var
   marker: array[0..32] of LongWord;
-  i, j, l, node, b: Integer;
+  i, j, l, node, b, n: Integer;
   entry: LongWord;
 begin
   Result := False;
@@ -282,10 +286,10 @@ begin
   if bk.Used <> 1 then
     for i := 1 to 32 do
       if (marker[i] and ($FFFFFFFF shr (32 - i))) <> 0 then Exit;
-  { the tree }
-  SetLength(bk.Tree, 1);
-  bk.Tree[0][0] := 0;
-  bk.Tree[0][1] := 0;
+  { the tree: Used - 1 nodes, or as many as the only codeword's bits }
+  bk.Tree := nil;
+  SetLength(bk.Tree, bk.Used + 32);
+  n := 1;
   for i := 0 to bk.Entries - 1 do
   begin
     l := bk.Lengths[i];
@@ -304,15 +308,14 @@ begin
         if bk.Tree[node][b] < 0 then Exit;
         if bk.Tree[node][b] = 0 then
         begin
-          SetLength(bk.Tree, Length(bk.Tree) + 1);
-          bk.Tree[High(bk.Tree)][0] := 0;
-          bk.Tree[High(bk.Tree)][1] := 0;
-          bk.Tree[node][b] := High(bk.Tree);
+          bk.Tree[node][b] := n;
+          Inc(n);
         end;
         node := bk.Tree[node][b];
       end;
     end;
   end;
+  SetLength(bk.Tree, n);
   Result := True;
 end;
 
@@ -620,6 +623,19 @@ begin
   end;
 end;
 
+procedure VorbisMasses(var s: TVorbisSetup);
+var
+  i: Integer;
+  left: Int64;
+begin
+  if s.HaveMass then Exit;
+  s.HaveMass := True;
+  left := MASS_SETUP_CELLS;       { what the tables of this setup may still take }
+  for i := 0 to High(s.Books) do BookMass(s.Books[i], left);
+  for i := 0 to High(s.Residues) do
+    with s.Residues[i] do ClassMassOf(s.Books[ClassBook], Classes, ClassMass, left);
+end;
+
 function VorbisReadSetup(const a: TBytes; first, len: SizeInt; var s: TVorbisSetup): Boolean;
 var
   br: TBitReader;
@@ -628,6 +644,7 @@ var
 begin
   Result := False;
   s.HaveSetup := False;
+  s.HaveMass := False;
   if not s.HaveIdent or not CheckSig(a, first, len, 5) then Exit;
   br.Init(a, first + 7, len - 7);
 
@@ -635,9 +652,6 @@ begin
   SetLength(s.Books, n);
   for i := 0 to n - 1 do
     if not ReadBook(br, s.Books[i]) then Exit;
-  s.MassLeft := MASS_SETUP_CELLS;
-  for i := 0 to n - 1 do
-    BookMass(s.Books[i], s.MassLeft);
 
   n := br.Read(6) + 1;
   for i := 1 to n do
@@ -753,7 +767,6 @@ begin
           else
             Books[j][k] := -1;
       if br.Eop then Exit;
-      ClassMassOf(s.Books[ClassBook], Classes, ClassMass, s.MassLeft);
     end;
 
   n := br.Read(6) + 1;

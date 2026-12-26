@@ -116,7 +116,7 @@ type
     { tabBits: log2 of each context table's slots (TableBits of the input size) }
     procedure SetSlots;
     constructor Create(tabBits: Integer = VM_TAB_BITS);
-    procedure SetSetup(const s: TVorbisSetup);
+    procedure SetSetup(var s: TVorbisSetup);
     procedure StartPacket;
     { the packet coded last is done with now, while the setup it was coded
       with still stands: before a header packet replaces that setup }
@@ -217,8 +217,9 @@ begin
   TailT.Init(12);
 end;
 
-procedure TVbModel.SetSetup(const s: TVorbisSetup);
+procedure TVbModel.SetSetup(var s: TVorbisSetup);
 begin
+  VorbisMasses(s);
   Setup := @s;
 end;
 

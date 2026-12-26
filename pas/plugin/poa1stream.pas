@@ -134,6 +134,7 @@ begin
       else if (pk[0] = 5) and s.HaveIdent then
       begin
         if not VorbisReadSetup(pk, 0, Length(pk), s) then Exit;
+        VorbisMasses(s);
         Inc(words, SetupWords(s));
       end;
     end;
