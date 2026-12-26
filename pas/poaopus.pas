@@ -1878,5 +1878,5 @@ begin
 end;
 
 initialization
-  poa_op_uinit;
+  if HaveCpu then poa_op_uinit;
 end.

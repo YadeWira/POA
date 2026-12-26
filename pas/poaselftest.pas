@@ -24,7 +24,7 @@ function RunSelftest(quiet: Boolean; onePath: Boolean = False; only: TCpuPath = 
 
 implementation
 
-uses SysUtils, poablake3, poapack, poainfo;
+uses SysUtils, poablake3, poacm, poapack, poainfo;
 
 {$I poaselftest.inc}
 
@@ -36,6 +36,7 @@ end;
 function RunSelftest(quiet: Boolean; onePath: Boolean; only: TCpuPath): Integer;
 var k, checks, failed: Integer; data, got, back: TBytes; r: TPackResult; h: THash16; why, hex: string;
 begin
+  NeedCpu;                      { not a failed check: an error of its own }
   checks := 0; failed := 0;
   if not quiet then
     Writeln('poa selftest: ', SELFTEST_COUNT, ' samples inside the binary, on the path ',

@@ -185,6 +185,11 @@ type
 function Stretch(p12: Integer): Integer; inline;     { ln(p/(1-p)), scaled by 256, p in 12 bits }
 function Squash(d: Integer): Integer;        { inverse; returns 12 bits }
 function Hash3(a, b, c: LongWord): LongWord;
+{ poacore.c is built for SSE2 on 32-bit x86 (every processor since 2004).
+  Without it: HaveCpu is False, for the units that call it as they start,
+  and NeedCpu, where all coding does, raises EPoaCpu }
+function HaveCpu: Boolean;
+procedure NeedCpu;
 function poa_vb_predict(var c: TVbCore; node, sel, sel2, sel3: LongInt): LongInt; cdecl; external;
 procedure poa_vb_update(var c: TVbCore; bit: LongInt); cdecl; external;
 procedure poa_vb_prior(stretch: PSmallInt; lv, dims, z: LongInt; byrank: PLongInt; mass: Pointer;
@@ -283,8 +288,6 @@ end;
 { ---- arithmetic coder ---- }
 
 {$ifdef cpui386}
-{ poacore.c is built for SSE2 (every 32-bit processor since 2004): one
-  without it gets an error here, where all coding starts, not a crash }
 var
   NoSse2: Boolean = False;
 
@@ -302,11 +305,14 @@ end;
 {$pop}
 {$endif}
 
-procedure NeedCpu; inline;
+function HaveCpu: Boolean;
 begin
-{$ifdef cpui386}
-  if NoSse2 then raise EPoaCpu.Create('this processor has no SSE2, which POA needs');
-{$endif}
+  Result := {$ifdef cpui386}not NoSse2{$else}True{$endif};
+end;
+
+procedure NeedCpu;
+begin
+  if not HaveCpu then raise EPoaCpu.Create('this processor has no SSE2, which POA needs');
 end;
 
 procedure TArith.InitEncode;

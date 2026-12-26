@@ -37,8 +37,8 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 | `poa_vorbis_decompress(in, size, &packets, &packets_size, &sizes, &count, max_size, threads)` | that `.poa` -> the packets and their sizes |
 | `poa_free(p)` | frees what the library returned (never `free()`) |
 
-Errors: `POA_E_DATA` (damaged, or not POA's), `POA_E_MEMORY` (out of memory
-or over a cap), `POA_E_READ`/`POA_E_WRITE` (a callback failed),
+Errors: `POA_E_DATA` (damaged, or not POA's), `POA_E_MEMORY` (out of memory,
+over a cap, or a 32-bit processor without SSE2), `POA_E_READ`/`POA_E_WRITE` (a callback failed),
 `POA_E_ARG` (a null pointer), `POA_E_VERSION` (a newer POA wrote it). Every
 function may be called from several threads at once; no exception leaves
 the library.

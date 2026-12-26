@@ -108,7 +108,7 @@ function DotNumber(v: Double; digits: Integer): string;
 
 implementation
 
-uses poablake3, poaformat, poapack;
+uses poablake3, poacm, poaformat, poapack;
 
 type
   TProvider = record
@@ -418,6 +418,7 @@ function DescribeFile(const name: string; const d: TBytes; verify: Boolean; maxO
                       depth: TInfoDepth): TInfoNode;
 var act: TInfoNode; summary: string;
 begin
+  NeedCpu;                      { not a bug: an error of its own }
   Result := TInfoNode.Create(ikObject);
   Result.Str('file', name);
   InfoMaxOutput := maxOutput;

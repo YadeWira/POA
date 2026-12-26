@@ -137,5 +137,5 @@ begin
 end;
 
 initialization
-  poa_fl6_once;
+  if HaveCpu then poa_fl6_once;
 end.
