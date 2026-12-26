@@ -189,6 +189,7 @@ type
     SpxC: TSxCoder;             { the Speex reader, set to each stream's header }
     FlM: TFlModel;
     Fl6: TFl6;                  { FLAC, format 6: the frames' model... }
+    Fl6Was: TFl6;               { ...the one before, of other channels or depth... }
     Fl6Stream: Integer;         { ...and the stream it is at }
     FlC: TFlCoder;              { the FLAC reader, set to each stream's STREAMINFO }
     FlStream: Integer;          { the stream FlC predicts frame numbers for }
@@ -281,6 +282,7 @@ begin
   FlC.Free;
   FlM.Free;
   Fl6.Free;
+  Fl6Was.Free;
   for k := 0 to High(States) do
   begin
     States[k].Th.Free;
@@ -755,7 +757,7 @@ end;
 { Format 6's Speex model at stream k: one for the whole file. }
 function TCoder.Speex6(k: Integer): TSx6;
 begin
-  if Sx6 = nil then Sx6 := TSx6.Create;
+  if Sx6 = nil then Sx6 := TSx6.Create(TabBits);
   Sx6.Stream(States[k].Sx.Mode, States[k].Sx.Fpp);
   Result := Sx6;
 end;
@@ -892,10 +894,17 @@ end;
 { Format 6's model at stream k: one for the whole file, as streams come one
   after another; what it has learnt serves the next one like the last. }
 procedure TCoder.FlacModel6(k: Integer);
+var m: TFl6;
 begin
   with States[k].Fl do
   begin
-    if (Fl6 <> nil) and ((Fl6.Channels <> Channels) or (Fl6.Bps <> Bps)) then FreeAndNil(Fl6);
+    if (Fl6 <> nil) and ((Fl6.Channels <> Channels) or (Fl6.Bps <> Bps)) then
+    begin
+      m := Fl6Was;
+      Fl6Was := Fl6;
+      Fl6 := m;
+      if (Fl6 <> nil) and ((Fl6.Channels <> Channels) or (Fl6.Bps <> Bps)) then FreeAndNil(Fl6);
+    end;
     if Fl6 = nil then Fl6 := TFl6.Create(Channels, Bps)
     else if Fl6Stream <> k then Fl6.SetLast(0, -1);
   end;
@@ -1742,7 +1751,7 @@ end;
 { The format the stream will most likely be written as (TCoder.NeedFormat
   says it at the end): what the check reads it as. Wrong, the check is
   made again on the .poa. }
-function LikelyFormat(cd: TCoder): Byte;
+function LikelyFormat(cd: TCoder; most: Byte): Byte;
 var
   k: Integer;
   inf: TFlInfo;
@@ -1752,6 +1761,16 @@ begin
   Result := 1;
   inf := Default(TFlInfo);
   sx := Default(TSxSetup);
+  { the older models, tried of a file with FLAC or Speex (Encode) }
+  if most < 6 then
+  begin
+    for k := 0 to High(cd.Streams) do
+      case cd.Streams[k].Codec of
+        ocFlac: Result := 5;
+        ocSpeex, ocTheora: if Result < 3 then Result := 3;
+      end;
+    Exit;
+  end;
   for k := 0 to High(cd.Streams) do
     case cd.Streams[k].Codec of
       ocTheora, ocVorbis: Exit(6);
@@ -1807,7 +1826,7 @@ begin
       try
         check := TCheckThread.Create(True);
         check.Pipe := pipe;
-        check.Fmt := Min(LikelyFormat(cd), most);
+        check.Fmt := Min(LikelyFormat(cd, most), most);
         if cd.Native then check.Flags := FLAG_NATIVE;
         check.Size := Length(a);
         check.Start;
@@ -1879,17 +1898,28 @@ end;
 
 { Of a small file with FLAC or Speex the older models are tried as well:
   format 6's take a while to learn, and a tone of a second or two is over by
-  then. }
+  then. Of a longer one with FLAC, when its start comes out smaller so: a sound
+  made of steps or of a few shapes repeated can. }
 function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
 const
   SMALL = 256 * 1024;
 var
-  other: TBytes;
+  other, head: TBytes;
   st5: TPoaStats;
   ver5: Boolean;
 begin
   Result := EncodeAs(a, POA_FORMAT, st, beside, verified);
-  if (Length(a) > SMALL) or (Result[4] < 6) or (st.FlacFrames + st.SpeexPackets = 0) then Exit;
+  if st.FlacFrames + st.SpeexPackets = 0 then Exit;
+  if Result[5] and FLAG_STORED = 0 then
+  begin
+    if Result[4] < 6 then Exit;
+    if Length(a) > SMALL then
+    begin
+      if st.FlacFrames = 0 then Exit;
+      head := Copy(a, 0, SMALL);
+      if Length(EncodeAs(head, 5, st5, False, ver5)) >= Length(EncodeAs(head, POA_FORMAT, st5, False, ver5)) then Exit;
+    end;
+  end;
   other := EncodeAs(a, 5, st5, beside, ver5);
   if Length(other) >= Length(Result) then Exit;
   Result := other;

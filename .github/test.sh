@@ -115,7 +115,7 @@ echo "$nref reference files of earlier releases back byte for byte"
 # 1 if nothing goes through a model; with frames of any codec that do, 6
 # (theora_badsetup: by its Speex stream); a small file with FLAC or Speex as
 # format 5 has it, where that comes out smaller
-for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:6 speex_16k.spx:6 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 vorbis_two_covers.ogg:6; do
+for c in vorbis_click.ogg:6 vorbis_9ch.ogg:1 vorbis_amp33.ogg:1 vorbis_nobooks.ogg:6 opus_64k_st.opus:6 opus_16k_mono.opus:6 theora_vorbis.ogv:6 theora_badsetup.ogg:6 speex_16k.spx:6 flac_mono.oga:6 flac_covers.oga:6 flac_native.flac:6 flac_native_id3.flac:6 flac_51_twins.flac:6 flac_24.flac:5 flac_24_bursts.flac:5 vorbis_two_covers.ogg:6; do
   o=${c%:*}; want=${c#*:}
   "$OUT/poa$EXE" a -q -f -o "$R/$o.poa" "tests/ogg/$o"
   got=$(od -An -tu1 -j4 -N1 "$R/$o.poa" | tr -d ' ')

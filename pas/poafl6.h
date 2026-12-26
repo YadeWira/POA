@@ -806,12 +806,15 @@ static void fl6_scale(Fl6Chan *h, int32_t at, int32_t want)
   int32_t d = want - h->lr, i, j;
   if (h->lr >= 0 && d)
     for (i = 0; i < FL6_NL; i++) {
+      int64_t t;
       Fl6Lms *l = &h->l[i];
       l->pw = 0;
       for (j = at - l->n; j < at; j++) { l->v[j] = (int16_t)sat16(shs(l->v[j], -d)); }
       for (j = at - l->n; j < at; j++) l->pw += l->v[j] * l->v[j];
-      h->ea[i] = (int32_t)shs(h->ea[i], -d);
-      l->p = (int32_t)shs(l->p, -d);
+      t = shs(h->ea[i], -d); /* to a scale far lower: no more than a miss can be */
+      h->ea[i] = t > 1 << 23 ? 1 << 23 : (int32_t)t;
+      t = shs(l->p, -d);
+      l->p = t > 1 << 17 ? 1 << 17 : t < -(1 << 17) ? -(1 << 17) : (int32_t)t;
     }
   h->lr = want;
 }
@@ -829,7 +832,7 @@ static __attribute__((noinline)) int32_t fl6_level(Fl6Group *g, Fl6Stack *const 
       if (h->sum < h->lev >> 4) {
         if (h->sum > h->low) h->low = h->sum;
         if (++h->nlow == FL6_LOW) {
-          h->lev = h->low;
+          if (h->low >= 1 << 16) h->lev = h->low; /* under a unit a sample: silence, the sound comes back */
           h->low = h->nlow = 0;
         }
       } else h->low = h->nlow = 0;

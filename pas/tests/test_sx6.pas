@@ -82,7 +82,7 @@ var
   pk: TBytes;
 begin
   Result := 0;
-  m := TSx6.Create;
+  m := TSx6.Create(16);
   try
     m.Stream(setup.Mode, setup.Fpp);
     for j := 0 to High(pks) do

@@ -5,13 +5,10 @@
 #include "poasx6t.h"
 #define S6_NC 6 /* context tables */
 #define S6_NI 8 /* inputs: those, a bias, and the field where the last ones were seen before */
-#define S6_TB 18
 #define S6_W 80 /* samples the voicing is measured over */
 #define S6_EH 512 /* excitation kept */
 #define S6_FR 160 /* a frame of it */
 #define S6_TAPE 65536 /* the most fields in a packet */
-#define S6_HB 18 /* log2 of the fields kept for repeats */
-#define S6_KB 16
 #define S6_ML 12 /* fields that must be the same */
 enum {
   S6_FLAG,
@@ -46,13 +43,18 @@ typedef struct {
   int32_t f0[40], f1[40]; /* the last fields, and the ones before */
   int32_t pm[3]; /* the layers' last submodes */
   int32_t cx[S6_NC];
+  /* the pulses' entries by layer, subframe and place: the last frame's and the one before's;
+     how often they were the last frame's lately, 0..15 */
+  uint8_t sh[2][4][2][20];
+  int32_t hs[2];
   int32_t lt, lgi, lsg, lpgs, li[2][4], lfe[3], ls[2], plsp[10], plsa[10];
 } S6Past;
 typedef struct {
   int16_t st16[4096], lgt[4096];
   uint16_t sq16[4096];
   int32_t rec[1024];
-  uint32_t tb[S6_NC][1 << S6_TB] V6_AL;
+  int32_t bits; /* log2 of a table's places: 14 to 20 */
+  uint32_t *tb[S6_NC];
   int16_t w[2][4096 * S6_NI] V6_AL;
   uint16_t ap[4096 * 33];
   int32_t mode, fpp; /* the header's */
@@ -65,8 +67,8 @@ typedef struct {
   S6Past s, keep;
   int32_t exc[S6_EH + S6_FR], inn[S6_EH + S6_FR]; /* the last S6_EH before the frame, then it */
   /* the fields so far, and where the last S6_ML of them were seen */
-  uint16_t hist[1 << S6_HB];
-  uint32_t seen[1 << S6_KB];
+  uint16_t *hist; /* 2^(bits + 2) */
+  uint32_t *seen, hm; /* 2^(bits - 1); hist's mask */
   uint32_t hp, mp, hh; /* the next one's place, the one it may be like, the last ones hashed */
   int32_t ml, miss; /* fields the same so far; the ones wrong lately */
   uint32_t mc[32 * 4];
@@ -80,27 +82,34 @@ static inline void s6_upd(const Sx6 *M, uint32_t *s, int32_t bit)
   else p -= (uint32_t)(((uint64_t)p * (uint32_t)M->rec[n]) >> 16);
   *s = p << 10 | (n + (n < 1023));
 }
-/* a field of nb bits, by nc of the contexts M->s.cx; set: the second mixer's weights */
-static inline __attribute__((always_inline)) int32_t s6_symn(Sx6 *M, int32_t el, int32_t v, int32_t nb,
-                                                             int32_t set, int32_t nc)
+/* a field of nb bits, by the contexts M->s.cx; set: the second mixer's weights */
+static __attribute__((noinline)) int32_t s6_sym(Sx6 *M, int32_t el, int32_t v, int32_t nb, int32_t set)
 {
   int32_t i, k, node = 1, bit, like = -1;
-  uint32_t h[S6_NC];
+  uint32_t h[S6_NC], *ln[S6_NC];
+  int32_t loc = 1;
   int16_t st[S6_NI] V6_AL;
-  for (i = 0; i < nc; i++) h[i] = v6_h2((uint32_t)(el * 64 + i), (uint32_t)M->s.cx[i]) >> (32 - S6_TB);
+  for (i = 0; i < S6_NC; i++) h[i] = v6_h2((uint32_t)(el * 64 + i), (uint32_t)M->s.cx[i]);
   for (i = 0; i < S6_NI; i++) st[i] = 0;
   st[S6_NC] = 256;
   if (M->ml) {
-    like = M->hist[M->mp & ((1u << S6_HB) - 1)];
+    like = M->hist[M->mp & M->hm];
     like = like >> 8 == el ? (like & 255) | 1 << nb : -1;
   }
   for (k = nb - 1; k >= 0; k--) {
+    if ((nb - 1 - k) % 4 == 0) { /* four bits' decisions in a line of the cache */
+      for (i = 0; i < S6_NC; i++) {
+        ln[i] = M->tb[i] + (((h[i] + (uint32_t)node * 0x9E3779B1u) >> (36 - M->bits)) << 4);
+        __builtin_prefetch(ln[i], 1);
+      }
+      loc = 1;
+    }
     uint32_t *s[S6_NC], *mc = 0;
     int32_t p, q, s0, s1, p0, p1, e, i1, lb = 0;
-    const int32_t nd = node & 255, sel = (el * 128 + (node < 128 ? node : 127)) & 4095;
+    const int32_t sel = (el * 128 + (node < 128 ? node : 127)) & 4095;
     int16_t *w0 = M->w[0] + sel * S6_NI, *w1 = M->w[1] + (set & 4095) * S6_NI;
-    for (i = 0; i < nc; i++) {
-      s[i] = M->tb[i] + ((h[i] + (uint32_t)nd * 0x25u) & ((1u << S6_TB) - 1));
+    for (i = 0; i < S6_NC; i++) {
+      s[i] = ln[i] + loc;
       e = (int32_t)(*s[i] & 1023);
       p = M->st16[*s[i] >> 20];
       st[i] = (int16_t)(e < 4 ? p * e >> 2 : p);
@@ -127,9 +136,10 @@ static inline __attribute__((always_inline)) int32_t s6_symn(Sx6 *M, int32_t el,
     v6_train(w0, st, ((e - p0) >> 1) * 30 >> 8, S6_NI);
     v6_train(w1, st, ((e - p1) >> 1) * 30 >> 8, S6_NI);
     v6_apu(M->ap, i1, e);
-    for (i = 0; i < nc; i++) s6_upd(M, s[i], bit);
+    for (i = 0; i < S6_NC; i++) s6_upd(M, s[i], bit);
     if (mc) s6_upd(M, mc, bit == lb);
     node = node * 2 + bit;
+    loc = loc * 2 + bit;
   }
   v = node - (1 << nb);
   /* where the last fields were the same */
@@ -144,24 +154,20 @@ static inline __attribute__((always_inline)) int32_t s6_symn(Sx6 *M, int32_t el,
       if (++M->miss > 7) M->ml = M->miss = 0;
     }
   }
-  M->hist[M->hp++ & ((1u << S6_HB) - 1)] = (uint16_t)(el << 8 | v);
+  M->hist[M->hp++ & M->hm] = (uint16_t)(el << 8 | v);
   return v;
 }
-static __attribute__((noinline)) int32_t s6_sym6(Sx6 *M, int32_t el, int32_t v, int32_t nb, int32_t set)
-{ return s6_symn(M, el, v, nb, set, S6_NC); }
-static __attribute__((noinline)) int32_t s6_sym4(Sx6 *M, int32_t el, int32_t v, int32_t nb, int32_t set)
-{ return s6_symn(M, el, v, nb, set, 4); }
 
 /* a subframe starts: whether the last S6_ML fields were seen before */
 static void s6_find(Sx6 *M)
 {
-  const uint32_t m = (1u << S6_HB) - 1;
+  const uint32_t m = M->hm;
   uint32_t h = 0, *t;
   int32_t i;
   if (M->hp < S6_ML) return;
   for (i = 1; i <= S6_ML; i++) h = (h + M->hist[(M->hp - (uint32_t)i) & m] + 1) * 0x2F0B4C47u;
-  t = M->seen + ((h ^ h >> 15) * 0x9E3779B1u >> (32 - S6_KB));
-  if (!M->ml && *t && M->hp - *t < m - 4096) {
+  t = M->seen + ((h ^ h >> 15) * 0x9E3779B1u >> (33 - M->bits));
+  if (!M->ml && *t && M->hp != *t && M->hp - *t < m - 4096) {
     for (i = 1; i <= S6_ML && M->hist[(M->hp - (uint32_t)i) & m] == M->hist[(*t - (uint32_t)i) & m];) i++;
     if (i > S6_ML) {
       M->mp = *t;
@@ -173,7 +179,7 @@ static void s6_find(Sx6 *M)
 }
 
 /* a field of the packet: read, coded or decoded. peek: a layer's flag, there only when it is 1 */
-static int32_t s6_f(Sx6 *M, int32_t el, int32_t nb, int32_t set, int32_t nc, int32_t peek)
+static int32_t s6_f(Sx6 *M, int32_t el, int32_t nb, int32_t set, int32_t peek)
 {
   int32_t v = 0, i;
   if (!nb || M->fail) return 0;
@@ -193,7 +199,7 @@ static int32_t s6_f(Sx6 *M, int32_t el, int32_t nb, int32_t set, int32_t nc, int
     return v;
   }
   if (M->md == S6_CODE) v = M->tape[M->at++];
-  v = nc == 4 ? s6_sym4(M, el, v, nb, set) : s6_sym6(M, el, v, nb, set);
+  v = s6_sym(M, el, v, nb, set);
   if (peek && !v) return 0;
   if (M->pos + nb > M->lim) {
     M->fail = 1;
@@ -207,10 +213,20 @@ static int32_t s6_f(Sx6 *M, int32_t el, int32_t nb, int32_t set, int32_t nc, int
 }
 #include "poasx6c.h"
 
-int64_t poa_s6_size(void) { return sizeof(Sx6); }
-void poa_s6_init(Sx6 *M) /* M: zeros, aligned to 64 */
+#define S6_HEAD ((sizeof(Sx6) + 63) & ~(size_t)63)
+int64_t poa_s6_size(int32_t bits) { return (int64_t)S6_HEAD + ((int64_t)(S6_NC * 4 + 8 + 2) << bits); }
+void poa_s6_init(Sx6 *M, int32_t bits) /* M: zeros, aligned to 64 */
 {
   int32_t i, k, q;
+  uint32_t *p = (uint32_t *)((uint8_t *)M + S6_HEAD);
+  M->bits = bits;
+  for (q = 0; q < S6_NC; q++, p += 1 << bits) {
+    M->tb[q] = p;
+    for (i = 0; i < 1 << bits; i++) p[i] = 0x80000000u;
+  }
+  M->seen = p;
+  M->hist = (uint16_t *)(p + (1 << (bits - 1)));
+  M->hm = (4u << bits) - 1;
   v6_tabs(M->st16, M->sq16, M->lgt);
   for (i = 0; i < 1024; i++) M->rec[i] = 131072 / (2 * i + 3);
   for (q = 0; q < 2; q++)
@@ -218,8 +234,6 @@ void poa_s6_init(Sx6 *M) /* M: zeros, aligned to 64 */
       for (k = 0; k < S6_NC; k++) M->w[q][i * S6_NI + k] = 3500;
       M->w[q][i * S6_NI + 7] = 6000;
     }
-  for (q = 0; q < S6_NC; q++)
-    for (i = 0; i < 1 << S6_TB; i++) M->tb[q][i] = 0x80000000u;
   for (i = 0; i < 32 * 4; i++) M->mc[i] = 0xC0000000u;
   for (i = 0; i < 4096; i++)
     for (k = 0; k < 33; k++) M->ap[i * 33 + k] = M->sq16[k * 128 > 4095 ? 4095 : k * 128];

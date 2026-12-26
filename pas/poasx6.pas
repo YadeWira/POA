@@ -15,7 +15,8 @@ type
     Buf, M: Pointer;
     Fpp: LongInt;
   public
-    constructor Create;
+    { ABits: log2 of the tables' places, 14 to 20 }
+    constructor Create(ABits: LongInt);
     destructor Destroy; override;
     { a stream's mode (0 narrowband, 1 wideband, 2 ultra-wideband) and frames
       a packet; what was learnt before stays }
@@ -30,18 +31,19 @@ type
 
 implementation
 
-function poa_s6_size: Int64; cdecl; external;
-procedure poa_s6_init(m: Pointer); cdecl; external;
+function poa_s6_size(bits: LongInt): Int64; cdecl; external;
+procedure poa_s6_init(m: Pointer; bits: LongInt); cdecl; external;
 procedure poa_s6_stream(m: Pointer; mode, fpp: LongInt); cdecl; external;
 function poa_s6_read(m: Pointer; p: PByte; len: LongInt): LongInt; cdecl; external;
 function poa_s6_code(m: Pointer; var a: TArCore; p: PByte; len: LongInt): LongInt; cdecl; external;
 
-constructor TSx6.Create;
+constructor TSx6.Create(ABits: LongInt);
 begin
   inherited Create;
-  Buf := AllocMem(poa_s6_size + 64);
+  if ABits < 14 then ABits := 14 else if ABits > 20 then ABits := 20;
+  Buf := AllocMem(poa_s6_size(ABits) + 64);
   M := Align(Buf, 64);
-  poa_s6_init(M);
+  poa_s6_init(M, ABits);
 end;
 
 destructor TSx6.Destroy;

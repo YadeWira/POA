@@ -35,7 +35,7 @@ static int32_t s6_near(const int8_t *cb, int32_t d, const int32_t *t, int32_t mu
   return b;
 }
 #define CX(i, v) (M->s.cx[i] = (int32_t)(v))
-#define F(el, nb, set, nc) s6_f(M, el, nb, set, nc, 0)
+#define F(el, nb, set) s6_f(M, el, nb, set, 0)
 static int32_t s6_ilog(const Sx6 *M, uint64_t e) /* 64 log2 */
 {
   int32_t s = 0;
@@ -73,7 +73,7 @@ static int32_t s6_nb(Sx6 *M)
   for (;;) {
     if (M->pos + 5 > M->lim) return 0;
     for (i = 0; i < S6_NC; i++) CX(i, 0);
-    v = F(S6_FLAG, 1, 0, S6_NC);
+    v = F(S6_FLAG, 1, 0);
     if (v) {
       M->fail = 1;
       return 0;
@@ -84,27 +84,27 @@ static int32_t s6_nb(Sx6 *M)
     CX(3, c * 256 + M->s.f0[1] * 16 + M->s.f0[2]);
     CX(4, 1);
     CX(5, 2);
-    sm = F(S6_MODE, 4, c, S6_NC);
+    sm = F(S6_MODE, 4, c);
     if (sm == 15) return 0;
     if (sm == 14) {
       CX(0, 0);
-      id = F(S6_INID, 4, 0, S6_NC);
+      id = F(S6_INID, 4, 0);
       adv = id < 2 ? 1 : id < 8 ? 4 : id < 10 ? 8 : id < 12 ? 16 : id < 14 ? 32 : 64;
       while (adv > 0) {
         k = adv > 8 ? 8 : adv;
         CX(0, id);
         CX(1, id * 256 + adv);
-        v = F(S6_INDATA, k, id, S6_NC);
+        v = F(S6_INDATA, k, id);
         adv -= k;
       }
     } else if (sm == 13) {
-      id = F(S6_USIZE, 4, 0, S6_NC);
-      v = F(S6_UDATA, 5, 0, S6_NC);
+      id = F(S6_USIZE, 4, 0);
+      v = F(S6_UDATA, 5, 0);
       for (i = 0; i < id; i++) {
         CX(0, i);
         CX(1, v);
         CX(2, i * 256 + v);
-        v = F(S6_UDATA, 8, 0, S6_NC);
+        v = F(S6_UDATA, 8, 0);
       }
     } else if (sm > 8) {
       M->fail = 1;
@@ -150,7 +150,7 @@ static int32_t s6_nb(Sx6 *M)
         CX(5, b | n2 << 4);
         CX(4, b | ne << 4);
         CX(3, b | ne << 4 | o[st] << 10);
-        v = F(S6_LSP, 6, 1024 + st * 64 + ne, S6_NC);
+        v = F(S6_LSP, 6, 1024 + st * 64 + ne);
         if (on)
           for (k = 0; k < d; k++) cur[of + k] += LC[st][v * d + k] * mu;
       }
@@ -173,7 +173,7 @@ static int32_t s6_nb(Sx6 *M)
       CX(3, sm);
       CX(4, M->s.f0[3] >> 2);
       CX(5, M->s.f0[3] * 128 + M->s.f1[3]);
-      ol = F(S6_OLP, 7, 0, S6_NC);
+      ol = F(S6_OLP, 7, 0);
       M->s.f1[3] = M->s.f0[3];
       M->s.f0[3] = ol;
     }
@@ -184,7 +184,7 @@ static int32_t s6_nb(Sx6 *M)
       CX(3, M->s.f0[5]);
       CX(4, sm);
       CX(5, ol);
-      v = F(S6_FG, 4, 0, S6_NC);
+      v = F(S6_FG, 4, 0);
       M->s.f1[4] = M->s.f0[4];
       M->s.f0[4] = v;
     }
@@ -194,13 +194,13 @@ static int32_t s6_nb(Sx6 *M)
     CX(3, M->s.f0[5] * 64 + M->s.f0[8]);
     CX(4, M->s.f0[5] * 1024 + M->s.lsg * 128 + (M->s.lpgs >> 3));
     CX(5, M->s.f0[8] | c << 8);
-    qe = F(S6_QE, 5, M->s.f0[5], S6_NC);
+    qe = F(S6_QE, 5, M->s.f0[5]);
     M->s.f1[5] = M->s.f0[5];
     M->s.f0[5] = qe;
     if (sm == 1) {
       CX(0, M->s.f0[6]);
       for (i = 1; i < 6; i++) CX(i, 0);
-      v = F(S6_EXTRA, 4, 0, S6_NC);
+      v = F(S6_EXTRA, 4, 0);
       M->s.f0[6] = v;
     }
     for (j = 0; j < 4; j++) {
@@ -216,7 +216,7 @@ static int32_t s6_nb(Sx6 *M)
         CX(3, 5000 + qe);
         CX(4, T * 256 + (M->s.lpgs >> 2));
         CX(5, M->s.f1[7]);
-        v = F(S6_PITCH, 7, 128 + j, S6_NC);
+        v = F(S6_PITCH, 7, 128 + j);
         nc = on ? s6_voiced(M, x, v + 17) : 0;
         ab = v - T;
         ab = ab < 0 ? -ab : ab;
@@ -231,7 +231,7 @@ static int32_t s6_nb(Sx6 *M)
         CX(3, ab | nc << 3);
         CX(4, M->s.lgi | M->s.f1[18] << 7);
         CX(5, M->s.f0[8] | nc << 7);
-        v = F(S6_PG, N[4], ab * 8 + nc, S6_NC);
+        v = F(S6_PG, N[4], ab * 8 + nc);
         M->s.f1[18] = M->s.lgi;
         g = M->s.lgi = v;
       }
@@ -262,17 +262,18 @@ static int32_t s6_nb(Sx6 *M)
         CX(3, M->s.lsg * 64 + M->s.f1[19] * 8 + j);
         CX(4, ab * 8 + M->s.lsg);
         CX(5, lp * 256 + (M->s.lpgs >> 2));
-        v = F(S6_SG, N[5], j * 8 + M->s.lsg, S6_NC);
+        v = F(S6_SG, N[5], j * 8 + M->s.lsg);
         M->s.f1[19] = M->s.lsg;
         sg = M->s.lsg = v;
       }
       en = (int32_t)((int64_t)S6_OL[qe] * (N[5] == 3 ? S6_S3[sg] : N[5] == 1 ? S6_S1[sg] : 1024) >> 10);
       en = en < 1 ? 1 : en;
       {
-        int32_t p1 = 0, nn = N[6] * (sm == 7 ? 2 : 1);
+        int32_t p1 = 0, p2 = 0, nn = N[6] * (sm == 7 ? 2 : 1);
         const int8_t *cb = S6_CB[sm];
         for (i = 0; i < nn; i++) {
           const int32_t o = i >= N[6], ii = o ? i - N[6] : i, b = sm | o << 4;
+          uint8_t *u = M->s.sh[0][j][0] + i;
           int32_t pe = 0;
           if (on && N[4]) {
             for (k = 0; k < dsf; k++) pe += v6_iab(P[4 + ii * dsf + k]);
@@ -280,10 +281,16 @@ static int32_t s6_nb(Sx6 *M)
             pe = pe > 15 ? 15 : pe;
           }
           CX(0, b | M->s.f0[8] << 5);
-          CX(1, b | ii << 5);
+          CX(1, b | ii << 5 | p1 << 8 | p2 << 16);
           CX(2, b | p1 << 5);
           CX(3, b | pe << 5 | sg << 9);
-          v = F(S6_SHAPE, N[7], sm * 16 + pe, 4);
+          CX(4, b | ii << 5 | j << 8 | u[0] << 10);
+          CX(5, b | u[20] << 5 | u[0] << 13);
+          v = F(S6_SHAPE, N[7], 2048 + (M->s.hs[0] >> 2) * 256 + sm * 16 + pe);
+          M->s.hs[0] = v == u[0] ? (M->s.hs[0] > 13 ? 15 : M->s.hs[0] + 2) : M->s.hs[0] * 3 / 4;
+          u[20] = u[0];
+          u[0] = (uint8_t)v;
+          p2 = p1;
           p1 = v;
           if (on)
             for (k = 0; k < dsf; k++)
@@ -311,13 +318,13 @@ static int32_t s6_wb(Sx6 *M, int32_t ly)
   const int8_t *N;
   int32_t *o = M->s.f0 + 20 + ly * 6, *q = M->s.f1 + 20 + ly * 6;
   for (i = 0; i < S6_NC; i++) CX(i, ly * 256 + c * 16 + (i & 1 ? M->s.pm[0] : 0));
-  v = s6_f(M, S6_WFLAG, 1, ly, S6_NC, 1);
+  v = s6_f(M, S6_WFLAG, 1, ly, 1);
   if (M->fail) return 0;
   if (!v) {
     M->s.pm[ly] = 5;
     return 1;
   }
-  sm = F(S6_WMODE, 3, ly, S6_NC);
+  sm = F(S6_WMODE, 3, ly);
   M->s.pm[ly] = sm;
   if (!sm) return 1;
   if (sm > 4 || (ly == 2 && sm != 1)) {
@@ -333,7 +340,7 @@ static int32_t s6_wb(Sx6 *M, int32_t ly)
     CX(3, b | p << 3 | o[i] << 10);
     CX(4, b | o[i] << 3 | q[i] << 10);
     CX(5, b | M->s.f0[8] << 3 | (i ? p : 0) << 10);
-    v = F(S6_WLSP, 6, b, S6_NC);
+    v = F(S6_WLSP, 6, b);
     q[i] = o[i];
     o[i] = v;
   }
@@ -352,7 +359,7 @@ static int32_t s6_wb(Sx6 *M, int32_t ly)
       CX(3, ly | (x >> 4) << 2 | o[2] << 9);
       CX(4, ly | (x2 >> 3) << 2);
       CX(5, ly | (x >> 4) << 2 | o[0] << 9);
-      v = F(S6_FOLD, 5, ly * 128 + (x >> 4), S6_NC);
+      v = F(S6_FOLD, 5, ly * 128 + (x >> 4));
       q[2] = M->s.lfe[ly];
       M->s.lfe[ly] = e + v * 185 / 16;
       o[2] = v;
@@ -365,7 +372,7 @@ static int32_t s6_wb(Sx6 *M, int32_t ly)
       CX(3, sm | j << 3 | o[3] << 5);
       CX(4, sm | o[0] << 3);
       CX(5, sm | (M->s.li[1][j] >> 5) << 3);
-      g = F(S6_QGC, 4, o[3], S6_NC);
+      g = F(S6_QGC, 4, o[3]);
       q[3] = o[3];
       o[3] = g;
       for (i = 0; i < nn; i++) {
@@ -377,15 +384,21 @@ static int32_t s6_wb(Sx6 *M, int32_t ly)
           CX(3, p2);
           CX(4, sm);
           CX(5, g);
-          v = F(S6_WSIGN, 1, sm, S6_NC);
+          v = F(S6_WSIGN, 1, sm);
           p2 = v;
         }
         {
+          uint8_t *u = M->s.sh[1][j][0] + i;
           CX(0, sm | (i >= N[0]) << 3 | g << 4);
           CX(1, sm | i << 3);
           CX(2, sm | p1 << 3 | (N[2] ? p2 : 0) << 11);
           CX(3, sm | g << 3);
-          v = F(S6_WSHAPE, N[1], sm * 16 + g, 4);
+          CX(4, sm | i << 3 | j << 8 | u[0] << 10);
+          CX(5, sm | u[20] << 5 | u[0] << 13);
+          v = F(S6_WSHAPE, N[1], 3072 + (M->s.hs[1] >> 2) * 256 + sm * 16 + g);
+          M->s.hs[1] = v == u[0] ? (M->s.hs[1] > 13 ? 15 : M->s.hs[1] + 2) : M->s.hs[1] * 3 / 4;
+          u[20] = u[0];
+          u[0] = (uint8_t)v;
         }
         p1 = v;
       }
@@ -405,7 +418,7 @@ static int32_t s6_packet(Sx6 *M)
   if (M->fail) return 0;
   i = (int32_t)(-M->pos & 7);
   for (f = 0; f < S6_NC; f++) CX(f, i);
-  (void)s6_f(M, S6_TAIL, i, 0, S6_NC, 0);
+  (void)s6_f(M, S6_TAIL, i, 0, 0);
   return !M->fail;
 }
 /* reading leaves the model's memory as it was */
