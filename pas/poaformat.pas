@@ -348,6 +348,14 @@ begin
   raise EPoaFormat.Create('damaged stream (cover ' + what + ')');
 end;
 
+{ after a cover's codec: it lacked memory (`seen` is ShortOf from before), and
+  gave up or went another, longer way. That is an error as anywhere else:
+  the .poa does not depend on the memory free when it is made }
+procedure CoverHadMemory(seen: LongInt);
+begin
+  if ShortOf <> seen then OutOfMemoryError;
+end;
+
 { The pictures of a comment header: how many; for each, where its base64
   starts (after the end of the one before), the PICTURE block's fields as
   bytes, and its image: a JPEG through PJA (version 7's model, verified),
@@ -394,12 +402,14 @@ begin
     mode := IMG_BYTES;
     if Ac.Encoding then
     begin
+      seen := ShortOf;
       img := Copy(c[i].Block, c[i].DataPos, Length(c[i].Block) - c[i].DataPos);
       if (Length(img) > 4) and (img[0] = $FF) and (img[1] = $D8) then
       begin
         r := pjacodec.Compress(img, st, True, 1, False, True, True);
         { a JPEG that PJA takes as bytes (asBytes) stays bytes here: it seldom shrinks }
         if r.Ok and not r.asBytes and (Length(st) < Length(img)) then mode := IMG_PJA;
+        CoverHadMemory(seen);
       end
       else if (Length(img) > 8) and (img[0] = $89) and (img[1] = Ord('P')) and (img[2] = Ord('N')) and
               (img[3] = Ord('G')) then
@@ -407,6 +417,7 @@ begin
         { a PNG through PPA (verified); one PPA does not take or shrink stays bytes }
         if ppacodec.Compress(img, st, why, pst, True, 1) and (Length(st) < Length(img)) then
           mode := IMG_PPA;
+        CoverHadMemory(seen);
       end;
     end;
     { the image's way: JPEG through PJA, PNG through PPA, or bytes }
@@ -1549,7 +1560,8 @@ begin
         cur[k].LastGran := gran;
       end;
       { sequence number }
-      if cur[k].Pages = 0 then v := 0 else v := cur[k].Seq + 1;
+      { after the last number comes 0 }
+      if (cur[k].Pages = 0) or (cur[k].Seq = High(cur[k].Seq)) then v := 0 else v := cur[k].Seq + 1;
       if enc then i := Ord(pg.SeqNo = v) else i := 0;
       i := Side.CodeFlag(Ac, i, 70);
       if i <> 0 then

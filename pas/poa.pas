@@ -519,6 +519,12 @@ begin
   Result.Sorted := True;
 end;
 
+{$ifdef DARWIN}
+const
+  PC_CASE_SENSITIVE = 11;
+function c_pathconf(path: PAnsiChar; name: LongInt): PtrInt; cdecl; external 'c' name 'pathconf';
+{$endif}
+
 { An output that may not be there yet, by the folder it really goes to: two
   names of one folder (a link; on Windows also a junction or a short 8.3
   name) give the same text. '' if the folder is not there. }
@@ -532,7 +538,7 @@ begin
   name := ExtractFileName(path);
   {$ifdef MSWINDOWS} name := UTF8Encode(WideLowerCase(UTF8Decode(name))); {$endif}
   { macOS's disks take X.ogg and x.ogg for one file unless made otherwise }
-  {$ifdef DARWIN} name := LowerCase(name); {$endif}
+  {$ifdef DARWIN} if c_pathconf(PAnsiChar(dir), PC_CASE_SENSITIVE) <> 1 then name := LowerCase(name); {$endif}
   Result := Result + '/' + name;
 end;
 

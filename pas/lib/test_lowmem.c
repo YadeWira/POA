@@ -84,13 +84,13 @@ static int z_code(void *c, src_t *s, dst_t *d) {
   return r == 0 ? 0 : r == 0x8007000E ? POA_E_MEMORY : (int)r;
 }
 
-/* a result other than the usual one is not wrong yet: without memory for a
-   cover's codec, say, the .poa is a larger one. Kept, and read once the
-   limit is off */
-typedef struct { int n[3]; uint8_t *room, *odd; size_t oddn; int oddf; void *enc, *dec; } w_t;
-static int odd(w_t *w, const void *d, size_t n, int filter) {
+/* the filter's encoder stores a file it has no memory to recompress: a
+   longer stream than the usual one. Kept, and decoded once the limit is
+   off */
+typedef struct { int n[3]; uint8_t *room, *odd; size_t oddn; void *enc, *dec; } w_t;
+static int odd(w_t *w, const void *d, size_t n) {
   if (n > on + sn + 65536) return 2;
-  memcpy(w->odd, d, n); w->oddn = n; w->oddf = filter; return 0;
+  memcpy(w->odd, d, n); w->oddn = n; return 0;
 }
 
 static int wrong(const char *what, int r) { fprintf(stderr, "%s: error %d under the limit\n", what, r); return 2; }
@@ -112,7 +112,7 @@ static int one(w_t *w) {
   if (op == 2) {
     r = poa_compress(orig, on, &o, &n, 2);
     if (r) return r == POA_E_MEMORY || r == POA_E_NOT_TAKEN ? 1 : wrong(OPS[op], r);
-    bad = (n != pn || memcmp(o, packed, n)) && odd(w, o, n, 0); poa_free(o); return bad ? 2 : 0;
+    bad = n != pn || memcmp(o, packed, n);   /* the same bytes as ever, or an error */ poa_free(o); return bad ? 2 : 0;
   }
   uint8_t *room = w->room;
   int dec = op == 3 || op == 5;
@@ -122,14 +122,24 @@ static int one(w_t *w) {
       : z_code(dec ? w->dec : w->enc, &s, &d);
   if (r) return r == POA_E_MEMORY ? 1 : wrong(OPS[op], r);
   if (dec) return d.n != on || memcmp(d.d, orig, on) ? 2 : 0;
-  return d.n == sn && !memcmp(d.d, stream, sn) ? 0 : odd(w, d.d, d.n, 1);
+  return d.n == sn && !memcmp(d.d, stream, sn) ? 0 : odd(w, d.d, d.n);
 }
 
-static pthread_barrier_t gate;
+/* every thread there: macOS has no pthread_barrier */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t all = PTHREAD_COND_INITIALIZER;
+static int here, turn;
+static void meet(void) {
+  pthread_mutex_lock(&lock);
+  int t = turn;
+  if (++here == THREADS + 1) { here = 0; turn++; pthread_cond_broadcast(&all); }
+  else while (t == turn) pthread_cond_wait(&all, &lock);
+  pthread_mutex_unlock(&lock);
+}
 static void *work(void *a) {
   w_t *w = a;
-  pthread_barrier_wait(&gate);   /* every thread is there before the limit */
-  pthread_barrier_wait(&gate);
+  meet();   /* every thread is there before the limit */
+  meet();
   for (int i = 0; i < ROUNDS; i++) w->n[one(w)]++;
   return NULL;
 }
@@ -171,7 +181,11 @@ static void limit(size_t spare) {
   size_t p = 0; FILE *f = fopen("/proc/self/statm", "r"); struct rlimit l;
   if (f) { if (fscanf(f, "%zu", &p) != 1) p = 0; fclose(f); }
   getrlimit(RLIMIT_AS, &was); l = was; l.rlim_cur = p * (size_t)sysconf(_SC_PAGESIZE) + spare;
+#ifdef __APPLE__
+  setrlimit(RLIMIT_AS, &l);                       /* refused or not kept */
+#else
   if (setrlimit(RLIMIT_AS, &l)) exit(96);
+#endif
 }
 static void unlimit(void) { setrlimit(RLIMIT_AS, &was); }
 #endif
@@ -201,23 +215,21 @@ static int child(int what, size_t spare, const char *name) {
 #endif
   if (!load(name)) return 95;
   if (op == 1 && !pkc) return 94;                 /* not Vorbis alone */
-  pthread_barrier_init(&gate, NULL, THREADS + 1);
   for (int i = 0; i < THREADS; i++) {
     w[i].room = malloc(on + sn + 65536); w[i].odd = malloc(on + sn + 65536);
     w[i].enc = coder(1); w[i].dec = coder(0);
     if (!w[i].enc || !w[i].dec) return 92;
     if (pthread_create(&t[i], NULL, work, &w[i])) return 93;
   }
-  pthread_barrier_wait(&gate);
+  meet();
   limit(spare);
-  pthread_barrier_wait(&gate);
+  meet();
   for (int i = 0; i < THREADS; i++) { pthread_join(t[i], NULL); for (int k = 0; k < 3; k++) sum[k] += w[i].n[k]; }
   unlimit();
   for (int i = 0; i < THREADS; i++) if (w[i].oddn) {
-    void *o = NULL; size_t n = 0; src_t s = { w[i].odd, w[i].oddn, 0 }; dst_t d = { w[i].room, 0, on + sn + 65536 };
-    int r = w[i].oddf ? poa_filter_decode(rd, &s, wr, &d, 1) : poa_decompress(w[i].odd, w[i].oddn, &o, &n, 0, 1);
-    if (w[i].oddf) { o = d.d; n = d.n; }
-    if (r || n != on || memcmp(o, orig, on)) { sum[2]++; fprintf(stderr, "a result under the limit does not come back: %d\n", r); }
+    src_t s = { w[i].odd, w[i].oddn, 0 }; dst_t d = { w[i].room, 0, on + sn + 65536 };
+    int r = poa_filter_decode(rd, &s, wr, &d, 1);
+    if (r || d.n != on || memcmp(d.d, orig, on)) { sum[2]++; fprintf(stderr, "a result under the limit does not come back: %d\n", r); }
   }
   /* the memory is back: so is the library */
   for (op = 0; op < OPN; op++) if ((op != 1 || pkc) && one(&w[0]) != 0) { sum[2]++; fprintf(stderr, "%s does not work after\n", OPS[op]); }
@@ -267,5 +279,8 @@ int main(int argc, char **argv) {
   }
   printf("low memory: %d processes, %d calls right, %d refused, %d wrong, %d processes ended badly\n",
          runs, tot[0], tot[1], tot[2], bad);
-  return bad != 0 || !runs || !tot[0] || !tot[1];
+#ifndef __APPLE__
+  if (!tot[1]) bad++;                             /* the limits did nothing */
+#endif
+  return bad != 0 || !runs || !tot[0];
 }

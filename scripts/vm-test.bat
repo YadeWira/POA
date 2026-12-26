@@ -53,6 +53,13 @@ if errorlevel 1 (echo FAIL: -th 1 writes other bytes & set /a FAILS+=1) else (ec
 test_lib.exe %L% > test_lib.txt 2>&1
 if errorlevel 1 (type test_lib.txt & echo FAIL: test_lib & set /a FAILS+=1) else (echo PASS: test_lib & findstr /i "checks" test_lib.txt)
 
+rem with almost no memory: a 64-bit process needs a job of its own (Windows 8)
+test_lowmem.exe -2 s\vorbis_click.ogg > test_lowmem.txt 2>&1
+if errorlevel 1 (
+  findstr /c:"no job limit" test_lowmem.txt > nul
+  if errorlevel 1 (type test_lowmem.txt & echo FAIL: test_lowmem & set /a FAILS+=1) else (echo SKIP: test_lowmem, no job limit here)
+) else (echo PASS: test_lowmem & findstr /c:"low memory" test_lowmem.txt)
+
 if not exist 7z\Codecs mkdir 7z\Codecs
 copy /y poa.dll 7z\Codecs\poa.dll > nul
 7z\7z.exe i | findstr 37F50

@@ -10,14 +10,15 @@
   again after giving back what is only kept for speed (poasysmem's
   GiveBack: the Vorbis models), then, if small, served from PLACES places
   in the program's own data; else EOutOfMemory. The last RAISE_PLACES are
-  only for threads on their way out with that error. The idea and the places are
-  ytool's (common/MemLast.pas, MIT).
+  only for threads on their way out with an error. The idea and the places
+  are ytool's (common/MemLast.pas, MIT).
 
   Also a new thread's variables, which the run time takes without
   looking (poasysmem's RoomBegin).
 
-  In a program's or a library's uses, after cthreads, before every other unit of POA's and
-  after poaheap: the blocks taken before are the old manager's either way. }
+  In a program's or a library's uses, after cthreads and poaheap and before
+  every other unit of POA's: the blocks taken before are the old manager's
+  either way. }
 unit poalast;
 
 {$mode objfpc}{$H+}
@@ -37,9 +38,10 @@ uses
 
 const
   PLACE_SIZE = 512;
-  PLACES = 2048;
-  RAISE_PLACES = 1024;
+  PLACES = 3072;
+  RAISE_PLACES = 2048;
   CREDITS = 32;
+  RAISES = 16;
   ROOM_SIZE = PLACES * PLACE_SIZE;
 
 type
@@ -50,10 +52,10 @@ var
   OldIsRtl: Boolean;
   Room: array[0..PLACES] of TPlace;     { one more, to align the first }
   First, Past: PtrUInt;
-  Taken: array[0..PLACES - 1] of LongInt;
+  Taken: array[0..PLACES - 1] of LongInt;   { 0, or whose (Mine) }
 
 threadvar
-  { places from the end this thread may still take: set when it runs out of
+  { places of the last ones this thread may still take: set when it runs out of
     memory, for raising that error and for every step of its way out (on
     64-bit Windows each handler it passes asks again) }
   Credit: Integer;
@@ -63,34 +65,58 @@ begin
   Result := (PtrUInt(p) >= First) and (PtrUInt(p) < Past);
 end;
 
+{ a free place among from..upto, for the thread `whose` }
+function TakePlace(from, upto: Integer; whose: LongInt): Pointer;
+var
+  i: Integer;
+begin
+  for i := from to upto do
+    if (Taken[i] = 0) and (InterlockedCompareExchange(Taken[i], whose, 0) = 0) then
+      Exit(Pointer(First + PtrUInt(i) * PLACE_SIZE));
+  Result := nil;
+end;
+
+{ how many of the last places a thread holds }
+function Held(whose: LongInt): Integer;
+var
+  i: Integer;
+begin
+  Result := 0;
+  for i := PLACES - RAISE_PLACES to PLACES - 1 do
+    if Taken[i] = whose then Inc(Result);
+end;
+
 { the manager gave nothing }
 function LastGet(size: PtrUInt): Pointer;
 var
-  i: Integer;
+  whose: LongInt;
 begin
   while GiveBack do
   begin
     Result := Old.GetMem(size);
     if Result <> nil then Exit;
   end;
-  { any error raised, not only this one (a damaged stream, another thread
-    that stopped), takes a TExceptObject first, and a failure there ends the
-    process: by its size, it has a place too, and so do its frames }
-  if (size = SizeOf(TExceptObject)) and (Credit < 4) then Credit := 4;
   if size <= PLACE_SIZE then
+  begin
+    { this thread's number: where its variables are }
+    whose := LongInt((PtrUInt(@Credit) shr 2) and $7FFFFFFF) or 1;
+    Result := TakePlace(0, PLACES - RAISE_PLACES - 1, whose);
+    if Result <> nil then Exit;
+    { any error raised, not only this one (a damaged stream, another thread
+      that stopped), takes a TExceptObject first and then its frames, and a
+      failure there ends the process. By its size, it has a place too. Data
+      may be of that size (a packet of 24 bytes, by the thousand): so only
+      RAISES of them, and the next is refused as any other }
+    if (Credit = 0) and (size = SizeOf(TExceptObject)) and (Held(whose) < RAISES) then Credit := 4;
     if Credit > 0 then
     begin
       Dec(Credit);
-      for i := PLACES - 1 downto 0 do
-        if (Taken[i] = 0) and (InterlockedExchange(Taken[i], 1) = 0) then
-          Exit(Pointer(First + PtrUInt(i) * PLACE_SIZE));
-    end
-    else
-      for i := 0 to PLACES - RAISE_PLACES - 1 do
-        if (Taken[i] = 0) and (InterlockedExchange(Taken[i], 1) = 0) then
-          Exit(Pointer(First + PtrUInt(i) * PLACE_SIZE));
+      Result := TakePlace(PLACES - RAISE_PLACES, PLACES - 1, whose);
+      if Result <> nil then Exit;
+    end;
+  end;
   Result := nil;
-  InterlockedIncrement(Refusals);
+  Refused(size);
   Credit := CREDITS;
   OutOfMemoryError;
 end;

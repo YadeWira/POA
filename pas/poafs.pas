@@ -176,6 +176,8 @@ begin
   CloseHandle(h);
   { some network and FAT drivers have no number to give }
   if not got or ((fi.nFileIndexHigh = 0) and (fi.nFileIndexLow = 0)) then Exit;
+  { and -1 is "it does not fit in 64 bits" (ReFS), the same for every file }
+  if (fi.nFileIndexHigh = $FFFFFFFF) and (fi.nFileIndexLow = $FFFFFFFF) then Exit;
   Result := IntToHex(Int64(fi.dwVolumeSerialNumber), 8) + ':' + IntToHex(Int64(fi.nFileIndexHigh), 8) +
             IntToHex(Int64(fi.nFileIndexLow), 8);
 end;

@@ -13,6 +13,8 @@ gh run download "$RUN" -R YadeWira/POA -n bin-windows-x64 -D "$OUT/w64"
 gh run download "$RUN" -R YadeWira/POA -n bin-windows-x86 -D "$OUT/w32"
 x86_64-w64-mingw32-gcc -O2 -I"$HERE/pas/lib" "$HERE/pas/lib/test_lib.c" -o "$OUT/w64/test_lib.exe" "$OUT/w64/poa.dll"
 i686-w64-mingw32-gcc -O2 -I"$HERE/pas/lib" "$HERE/pas/lib/test_lib.c" -o "$OUT/w32/test_lib.exe" "$OUT/w32/poa.dll"
+x86_64-w64-mingw32-gcc -O1 -I"$HERE/pas/lib" "$HERE/pas/lib/test_lowmem.c" -o "$OUT/w64/test_lowmem.exe" "$OUT/w64/poa.dll" -static -lpthread -lpsapi
+i686-w64-mingw32-gcc -O1 -I"$HERE/pas/lib" "$HERE/pas/lib/test_lowmem.c" -o "$OUT/w32/test_lowmem.exe" "$OUT/w32/poa.dll" -static -lpthread -lpsapi
 cp -r "$Z64" "$OUT/w64/7z"; cp -r "$Z32" "$OUT/w32/7z"
 rm -rf "$OUT/w64/7z/Codecs" "$OUT/w32/7z/Codecs"
 for a in w64 w32; do

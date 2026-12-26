@@ -44,9 +44,28 @@ var
 
 function GiveBack: Boolean;
 
+const
+  { a request larger than this may be one no moment has room for: a picture
+    of hundreds of megapixels in a 32-bit process }
+  ALWAYS_THERE = 64 shl 20;
+
+threadvar
+  { this thread's requests of no more than ALWAYS_THERE that found nothing:
+    there is no memory now }
+  ShortOf: LongInt;
+
+{ a request for `size` bytes found nothing: counted }
+procedure Refused(size: SizeUInt);
+
 implementation
 
 uses SysUtils{$ifdef unix}, BaseUnix{$endif}{$ifdef windows}, Windows{$endif};
+
+procedure Refused(size: SizeUInt);
+begin
+  InterlockedIncrement(Refusals);
+  if size <= ALWAYS_THERE then Inc(ShortOf);
+end;
 
 function GiveBack: Boolean;
 begin
@@ -164,7 +183,7 @@ begin
   until (Result <> nil) or not GiveBack;
   if Result = nil then
   begin
-    InterlockedIncrement(Refusals);
+    Refused(size);
     OutOfMemoryError;
   end;
 end;
