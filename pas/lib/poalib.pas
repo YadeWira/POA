@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
+  poalast, Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -114,7 +114,7 @@ begin
 end;
 {$endif}
 
-function HostAlloc(size: SizeUInt): Pointer; cdecl;
+function DoAlloc(size: SizeUInt): Pointer;
 begin
   try
     Result := GetMem(size);
@@ -123,9 +123,19 @@ begin
   end;
 end;
 
+function HostAlloc(size: SizeUInt): Pointer; cdecl;
+begin
+  if ThreadReady then Result := DoAlloc(size) else Result := nil;
+end;
+
+{ on a thread that never was here and cannot be now, the block is lost: the
+  process is not }
+{ On Windows giving a block back needs none of the thread's variables, and
+  must not wait for a thread being started: a host may do it from a DLL's
+  way out, holding the lock the new thread needs }
 procedure HostRelease(p: Pointer); cdecl;
 begin
-  FreeMem(p);
+  if (p <> nil) {$ifdef unix} and ThreadReady {$endif} then FreeMem(p);
 end;
 
 { bytes -> a fresh buffer for the caller, nil when there is no memory; one
@@ -211,6 +221,8 @@ begin
     end else begin
       c := InBytes(j.input, j.size);
       if PoaIsPoa(c) and (c[4] > POA_FORMAT) then begin j.cause := 1; Exit; end;
+      { damaged, and known before taking the memory it asks for }
+      if PoaIsPoa(c) and (LEtoN(Unaligned(PQWord(@c[6])^)) <> QWord(j.expected)) then Exit;
       try
         b := PoaDecode(c);
       except
@@ -221,16 +233,11 @@ begin
     if Hand(b, j.output, j.outSize) then j.ok := 1
     else if not packing then j.cause := 2;
   except
-    on EOutOfMemory do begin
-      if j.output <> nil then FreeMem(j.output);
-      j.output := nil; j.ok := 0;
-      if not packing then j.cause := 2;
-    end;
-    on EPoaCpu do if not packing then j.cause := 2;
-    else begin
-      if j.output <> nil then FreeMem(j.output);
-      j.output := nil; j.ok := 0;
-    end;
+    { a damaged stream was said above; the rest is a system with no memory,
+      threads or SSE2 to give, as in poa_decompress }
+    if j.output <> nil then FreeMem(j.output);
+    j.output := nil; j.ok := 0;
+    if not packing then j.cause := 2;
   end;
 end;
 
@@ -283,6 +290,8 @@ function OpenPool(threads, packing: LongInt): Pointer; cdecl;
 var p: TPool; k: Integer;
 begin
   Result := nil;
+  { 7-Zip's way in comes straight here }
+  if not ThreadReady then Exit;
   p := nil;
   try
     threads := Threads1to64(threads);
@@ -291,7 +300,8 @@ begin
     p.work := RTLEventCreate;
     p.finished := RTLEventCreate;
     p.packing := packing <> 0;
-    SetLength(p.queue, 64);
+    { more than the filter keeps at once (8 a thread) }
+    SetLength(p.queue, 16 * threads + 64);
     SetLength(p.workers, threads);
     { a thread the system refuses (a host at its limit): the pool goes on
       with the ones it gave; with none, the failure below }
@@ -320,6 +330,10 @@ begin
           if not p.workers[k].Suspended then p.workers[k].Join;
           p.workers[k].Free;
         end;
+      if p.work <> nil then RTLEventDestroy(p.work);
+      if p.finished <> nil then RTLEventDestroy(p.finished);
+      DoneCriticalSection(p.lock);
+      p.Free;
     end;
     Result := nil;
   end;
@@ -330,7 +344,20 @@ var p: TPool;
 begin
   p := TPool(pool);
   EnterCriticalSection(p.lock);
-  if p.count = Length(p.queue) then SetLength(p.queue, 2 * Length(p.queue));
+  { room by moving down those that wait, never by asking for memory: an
+    error has no way out from here, under the lock and called from C }
+  if (p.count = Length(p.queue)) and (p.head > 0) then begin
+    Dec(p.count, p.head);
+    if p.count > 0 then Move(p.queue[p.head], p.queue[0], p.count * SizeOf(PJob));
+    p.head := 0;
+  end;
+  if p.count = Length(p.queue) then begin
+    { not with the filter's counts: done here, on this thread }
+    LeaveCriticalSection(p.lock);
+    RunJob(job^, p.packing, 1);
+    InterLockedExchange(job^.done, 1);
+    Exit;
+  end;
   p.queue[p.count] := job;
   Inc(p.count);
   LeaveCriticalSection(p.lock);
@@ -370,8 +397,8 @@ end;
   with threads > 1 poa_compress checks the result on a second one.
   out and outSize are pointers, not out parameters, so that a null one is
   an error and not a crash. }
-function poa_compress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
-                      threads: LongInt): LongInt; cdecl;
+function DoCompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+  threads: LongInt): LongInt;
 var c: TBytes;
 begin
   if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
@@ -392,8 +419,8 @@ begin
   end;
 end;
 
-function poa_decompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
-                        maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+function DoDecompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+  maxSize: SizeUInt; threads: LongInt): LongInt;
 var c, original: TBytes; cap, declared: QWord; i: Integer;
 begin
   if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
@@ -426,9 +453,9 @@ end;
 { Vorbis packets without Ogg (FMOD's FSB5): the packets go in an Ogg of
   poavpk's, and that Ogg through POA. The .poa is compared before it is
   given: decoded back, the same packets. }
-function poa_vorbis_compress(channels: LongInt; rate, setupCrc: LongWord; setup: PByte; setupSize: SizeUInt;
-                             block0, block1: LongInt; packets: PByte; sizes: PLongWord; count: SizeUInt;
-                             output: PPByte; outSize: PSizeUInt; threads: LongInt): LongInt; cdecl;
+function DoVorbisCompress(channels: LongInt; rate, setupCrc: LongWord; setup: PByte; setupSize: SizeUInt;
+  block0, block1: LongInt; packets: PByte; sizes: PLongWord; count: SizeUInt;
+  output: PPByte; outSize: PSizeUInt; threads: LongInt): LongInt;
 var su, ogg, c: TBytes; pk, pkBack: TPacketList; i: SizeUInt; pos, total: QWord;
 begin
   if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
@@ -482,8 +509,8 @@ begin
   end;
 end;
 
-function poa_vorbis_decompress(input: PByte; size: SizeUInt; packets: PPByte; packetsSize: PSizeUInt;
-                               sizes: Pointer; count: PSizeUInt; maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+function DoVorbisDecompress(input: PByte; size: SizeUInt; packets: PPByte; packetsSize: PSizeUInt;
+  sizes: Pointer; count: PSizeUInt; maxSize: SizeUInt; threads: LongInt): LongInt;
 var c, original, flat: TBytes; cap, declared: QWord; i: Integer; pk: TPacketList; j, pos: SizeUInt;
     sz: PLongWord;
 begin
@@ -540,11 +567,11 @@ end;
 
 procedure poa_free(p: Pointer); cdecl;
 begin
-  FreeMem(p);
+  HostRelease(p);
 end;
 
-function poa_filter_encode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
-                           threads: LongInt): LongInt; cdecl;
+function DoFilterEncode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
+  threads: LongInt): LongInt;
 begin
   try
     Result := poafilter_encode(read, readCtx, write, writeCtx, Threads1to64(threads));
@@ -553,14 +580,70 @@ begin
   end;
 end;
 
-function poa_filter_decode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
-                           threads: LongInt): LongInt; cdecl;
+function DoFilterDecode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
+  threads: LongInt): LongInt;
 begin
   try
     Result := poafilter_decode(read, readCtx, write, writeCtx, Threads1to64(threads));
   except
     Result := POA_E_MEMORY;
   end;
+end;
+
+{ the way in for each: ThreadReady (poalast) before anything that uses the
+  thread's variables - a try, a string, a dynamic array: hence these few
+  lines around the functions that do the work }
+function poa_compress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+                      threads: LongInt): LongInt; cdecl;
+begin
+  if output <> nil then output^ := nil;
+  if outSize <> nil then outSize^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoCompress(input, size, output, outSize, threads);
+end;
+
+function poa_decompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+                        maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+begin
+  if output <> nil then output^ := nil;
+  if outSize <> nil then outSize^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoDecompress(input, size, output, outSize, maxSize, threads);
+end;
+
+function poa_vorbis_compress(channels: LongInt; rate, setupCrc: LongWord; setup: PByte; setupSize: SizeUInt;
+                             block0, block1: LongInt; packets: PByte; sizes: PLongWord; count: SizeUInt;
+                             output: PPByte; outSize: PSizeUInt; threads: LongInt): LongInt; cdecl;
+begin
+  if output <> nil then output^ := nil;
+  if outSize <> nil then outSize^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoVorbisCompress(channels, rate, setupCrc, setup, setupSize, block0, block1, packets, sizes, count, output, outSize, threads);
+end;
+
+function poa_vorbis_decompress(input: PByte; size: SizeUInt; packets: PPByte; packetsSize: PSizeUInt;
+                               sizes: Pointer; count: PSizeUInt; maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+begin
+  if packets <> nil then packets^ := nil;
+  if packetsSize <> nil then packetsSize^ := 0;
+  if sizes <> nil then PPointer(sizes)^ := nil;
+  if count <> nil then count^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoVorbisDecompress(input, size, packets, packetsSize, sizes, count, maxSize, threads);
+end;
+
+function poa_filter_encode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
+                           threads: LongInt): LongInt; cdecl;
+begin
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoFilterEncode(read, readCtx, write, writeCtx, threads);
+end;
+
+function poa_filter_decode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
+                           threads: LongInt): LongInt; cdecl;
+begin
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoFilterDecode(read, readCtx, write, writeCtx, threads);
 end;
 
 { the 7-Zip plugin's exports: STDAPI, __stdcall on Windows x86 }

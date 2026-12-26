@@ -155,6 +155,24 @@ begin
   until False;
 end;
 
+{ the memory is gone: one of the models kept }
+function GiveOne: Boolean;
+var
+  x: TVb6Mem;
+begin
+  x := Default(TVb6Mem);
+  EnterCriticalSection(KeptLock);
+  if KeptN > 0 then
+  begin
+    Dec(KeptN);
+    x := Kept[KeptN];
+    Kept[KeptN] := Default(TVb6Mem);
+  end;
+  LeaveCriticalSection(KeptLock);
+  Result := x.Model <> nil;
+  if Result then Release(x);
+end;
+
 destructor TVb6.Destroy;
 begin
   if M.Model <> nil then
@@ -242,8 +260,10 @@ end;
 
 initialization
   InitCriticalSection(KeptLock);
+  OnGiveBack := @GiveOne;
 
 finalization
+  OnGiveBack := nil;
   Vb6Trim(0);
   DoneCriticalSection(KeptLock);
 end.

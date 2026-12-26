@@ -16,11 +16,17 @@ NAME=poa-${TAG:-$C}-zpaqstd
 W=$(mktemp -d)
 trap 'rm -rf "$W"' EXIT
 mkdir -p "$W/$NAME"
-# POA's units (not the command's or the tests'), the plugin and its ZPAQL
+# POA's units and their C (not the command's or the tests'), the plugin and its ZPAQL
 # sources, the ZPAQL tools, the vendored PJA and PPA, the BSD licences
 git archive "$C" LICENSE NOTICE pas/plugin tools/zpaql vendor/pja vendor/ppa \
   doc/opus-COPYING doc/speex-COPYING doc/theora-COPYING \
-  $(git ls-tree --name-only "$C" pas/ | grep -E '\.(pas|inc|c)$|build_c\.sh$') | tar -x -C "$W/$NAME"
+  $(git ls-tree --name-only "$C" pas/ | grep -E '\.(pas|inc|c|h)$|build_c\.sh$') | tar -x -C "$W/$NAME"
+# every file pas/ includes or links has to be there (0.7.0's and 0.7.1's
+# tarballs had no .h, and did not build)
+for f in $(cat "$W/$NAME"/pas/*.c "$W/$NAME"/pas/*.h "$W/$NAME"/pas/*.pas |
+  sed -n -e 's/^ *# *include "\([^"]*\)".*/\1/p' -e 's/.*{\$[iI]\(nclude\)\{0,1\} \([A-Za-z0-9_.]*\.inc\)}.*/\2/p' | sort -u); do
+  [ -n "$(find "$W/$NAME/pas" -name "$f")" ] || { echo "$f is not in the tarball" >&2; exit 1; }
+done
 PCOMP=$(git show "$C:pas/plugin/poa1zpaql.inc" | sed -n 's/.*POA1_PCOMP_BYTES = \([0-9]*\);.*/\1/p')
 sed -e "s/@COMMIT@/$C/" -e "s/@TAG@/${TAG:+ (tag \`$TAG\`)}/" -e "s/@PCOMP@/${PCOMP:-?}/" \
   "$W/$NAME/pas/plugin/VENDOR.md" > "$W/$NAME/VENDOR.md"

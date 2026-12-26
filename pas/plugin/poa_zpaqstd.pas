@@ -47,7 +47,7 @@ library poa_zpaqstd;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  SysUtils, poaformat, poasysinfo, poa1stream;
+  poalast, SysUtils, poaformat, poasysinfo, poa1stream;
 
 const
   ZS_CODEC_ABI = 1;

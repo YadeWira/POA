@@ -13,11 +13,140 @@ interface
 function SysZeros(size: SizeUInt): PByte;
 procedure SysRelease(p: PByte; size: SizeUInt);
 
+{ The run time takes a thread's variables from the system (some KB: a new
+  thread's, and a host's thread's the first time it comes in; a program for
+  Windows is the exception, there the system gives them) and what it does
+  with no memory for them is end the process, or call itself until the
+  stack is gone. RoomBegin asks for `size` bytes, gives them back and says
+  whether they were there; until RoomEnd the other threads' requests that
+  come through here and through poalast wait (QuietWait), so that they do
+  not take them first. A host's own requests can still: the failure is left
+  very rare, not impossible. Always both, whatever the answer. RoomBegin
+  touches no thread variable. }
+function RoomBegin(size: SizeUInt): Boolean;
+procedure RoomEnd;
+{ a moment, at most a few ms, while another thread is between the two }
+procedure QuietWait;
+
+type
+  TGiveBack = function: Boolean;
+
+var
+  { > 0: a thread is between RoomBegin and RoomEnd }
+  Quiet: LongInt = 0;
+  { how many requests found no memory at all, in the whole process: what
+    failed meanwhile, in a codec that says only "damaged", may be that }
+  Refusals: LongInt = 0;
+  { gives back some memory kept only for speed; False: there was none.
+    Called from inside any request for memory, on any thread: it must not
+    ask for any (poavb6 sets it) }
+  OnGiveBack: TGiveBack = nil;
+
+function GiveBack: Boolean;
+
 implementation
 
 uses SysUtils{$ifdef unix}, BaseUnix{$endif}{$ifdef windows}, Windows{$endif};
 
-function SysZeros(size: SizeUInt): PByte;
+function GiveBack: Boolean;
+begin
+  Result := (OnGiveBack <> nil) and OnGiveBack();
+end;
+
+{$ifdef unix}
+{ libc's: they keep errno where the thread always has it. FreePascal's is
+  one of the variables in question }
+function c_mmap(p: Pointer; size: SizeUInt; prot, flags, fd: LongInt; ofs: PtrInt): Pointer; cdecl;
+  external 'c' name 'mmap';
+function c_munmap(p: Pointer; size: SizeUInt): LongInt; cdecl; external 'c' name 'munmap';
+function c_self: PtrUInt; cdecl; external 'c' name 'pthread_self';
+function c_usleep(us: LongWord): LongInt; cdecl; external 'c' name 'usleep';
+
+function Probe(size: SizeUInt): Boolean;
+var
+  p: Pointer;
+begin
+  p := c_mmap(nil, size, PROT_READ or PROT_WRITE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
+  Result := p <> Pointer(-1);
+  if Result then c_munmap(p, size);
+end;
+
+procedure Nap;
+begin
+  c_usleep(20);
+end;
+
+procedure Settle;
+begin
+  c_usleep(200);
+end;
+{$else}
+function c_self: PtrUInt; inline;
+begin
+  Result := GetCurrentThreadId;
+end;
+
+function Probe(size: SizeUInt): Boolean;
+var
+  p: Pointer;
+begin
+  p := VirtualAlloc(nil, size, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
+  Result := p <> nil;
+  if Result then VirtualFree(p, 0, MEM_RELEASE);
+end;
+
+procedure Nap;
+begin
+  Windows.Sleep(0);
+end;
+
+procedure Settle;
+begin
+  Windows.Sleep(2);
+end;
+{$endif}
+
+const
+  PLENTY = 64 shl 20;
+
+var
+  gate: LongInt = 0;
+  owner: PtrUInt = 0;     { whose turn it is, while Quiet > 0 }
+
+function RoomBegin(size: SizeUInt): Boolean;
+begin
+  while InterlockedExchange(gate, 1) <> 0 do Nap;
+  owner := c_self;
+  InterlockedIncrement(Quiet);
+  { plenty: nobody can take it all meanwhile }
+  if Probe(size + PLENTY) then Exit(True);
+  { little left: the requests already on their way first, then what is there }
+  Settle;
+  repeat
+    Result := Probe(size);
+  until Result or not GiveBack;
+  if not Result then InterlockedIncrement(Refusals);
+end;
+
+procedure RoomEnd;
+begin
+  InterlockedDecrement(Quiet);
+  InterlockedExchange(gate, 0);
+end;
+
+procedure QuietWait;
+var
+  i: Integer;
+begin
+  if owner = c_self then Exit;
+  for i := 1 to 100 do
+  begin
+    if Quiet = 0 then Exit;
+    Nap;
+  end;
+end;
+
+function Ask(size: SizeUInt): PByte;
 begin
 {$ifdef windows}
   Result := VirtualAlloc(nil, size, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
@@ -25,7 +154,19 @@ begin
   Result := Fpmmap(nil, size, PROT_READ or PROT_WRITE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
   if Result = PByte(-1) then Result := nil;
 {$endif}
-  if Result = nil then raise EOutOfMemory.Create('the system gives no memory');
+end;
+
+function SysZeros(size: SizeUInt): PByte;
+begin
+  if Quiet <> 0 then QuietWait;
+  repeat
+    Result := Ask(size);
+  until (Result <> nil) or not GiveBack;
+  if Result = nil then
+  begin
+    InterlockedIncrement(Refusals);
+    OutOfMemoryError;
+  end;
 end;
 
 procedure SysRelease(p: PByte; size: SizeUInt);

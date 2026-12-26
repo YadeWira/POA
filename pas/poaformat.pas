@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poasysmem, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -340,6 +340,14 @@ begin
   end;
 end;
 
+{ a cover's codec did not give it back. PJA and PPA say only that, also
+  when there was no memory for it: `seen` is Refusals from before }
+procedure CoverFails(seen: LongInt; const what: string);
+begin
+  if Refusals <> seen then OutOfMemoryError;
+  raise EPoaFormat.Create('damaged stream (cover ' + what + ')');
+end;
+
 { The pictures of a comment header: how many; for each, where its base64
   starts (after the end of the one before), the PICTURE block's fields as
   bytes, and its image: a JPEG through PJA (version 7's model, verified),
@@ -356,6 +364,7 @@ var
   r: TCodecResult;
   why: string;
   pst: TCodecStats;
+  seen: LongInt;
 begin
   if Ac.Encoding then
     if flac then c := CoverFindFlac(pk) else c := CoverFind(pk);
@@ -410,8 +419,9 @@ begin
       Side.CodeBytes(Ac, st, il, 1201);
       if not Ac.Encoding then
       begin
+        seen := Refusals;
         r := pjacodec.Decompress(st, img, 1 shl 28, 1, 0);
-        if not r.Ok then raise EPoaFormat.Create('damaged stream (cover JPEG)');
+        if not r.Ok then CoverFails(seen, 'JPEG');
       end;
       Inc(Stats.Covers);
     end
@@ -421,8 +431,10 @@ begin
       if not Ac.Encoding and (QWord(il) > Budget) then raise EPoaFormat.Create('damaged stream (cover)');
       Side.CodeBytes(Ac, st, il, 1203);
       if not Ac.Encoding then
-        if not ppacodec.Decompress(st, Int64(Budget), img, why, 1) then
-          raise EPoaFormat.Create('damaged stream (cover PNG)');
+      begin
+        seen := Refusals;
+        if not ppacodec.Decompress(st, Int64(Budget), img, why, 1) then CoverFails(seen, 'PNG');
+      end;
       Inc(Stats.Covers);
     end
     else
@@ -1208,7 +1220,8 @@ begin
         try
           pk := CoverSplice(pk, covers);
         except
-          raise EPoaFormat.Create('damaged stream (cover position)');
+          on EOutOfMemory do raise;
+          else raise EPoaFormat.Create('damaged stream (cover position)');
         end;
     end;
     if Streams[k].Codec = ocVorbis then Inc(Stats.VorbisRaw) else Inc(Stats.OtherPackets);

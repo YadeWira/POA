@@ -178,6 +178,14 @@ for l in $L1 $L2 $L3 $L4; do
   tail -1 "$OUT/lib/test$n.txt"
 done
 [ -z "$bad" ] || { echo "FAIL: libpoa's test"; exit 1; }
+# with almost no memory: an error or a right result, never the process's
+# end (macOS does not keep to the limit it sets: only that it runs)
+LM=; case "$(uname -s)" in MINGW*|MSYS*) LM="-static -lpthread -lpsapi" ;; esac
+# shellcheck disable=SC2086
+${CC:-cc} -O1 -Ipas/lib pas/lib/test_lowmem.c -o "$OUT/lib/test_lowmem$EXE" "$LIBF" $RP $LM
+"$OUT/lib/test_lowmem$EXE" -2 tests/ogg/vorbis_click.ogg tests/ogg/opus_16k_mono.opus > "$OUT/lib/lowmem.txt" 2>&1 ||
+  { cat "$OUT/lib/lowmem.txt"; echo "FAIL: libpoa with almost no memory"; exit 1; }
+tail -1 "$OUT/lib/lowmem.txt"
 # 7-Zip 23 or later (not p7zip, whose IUnknown differs): a copy with the
 # plugin in its Codecs folder (the same word size as the library), an
 # archive written and extracted. Linux: 7-Zip's package; Windows: the

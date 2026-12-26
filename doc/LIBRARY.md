@@ -178,10 +178,22 @@ On Windows the library takes its memory from the process heap
 (`pas/poaheap.pas`, PPA's `ppaheap.pas`, from PJA's `pjaheap.pas`), not
 FreePascal's own: FreePascal 3.2.2's heap, in a DLL, deletes its lock when
 the thread that loaded the DLL ends, and 7-Zip's file manager loads its
-codecs from such a short-lived thread. With the memory gone it returns
-nil, never a runtime error. Each block has 16 bytes to spare after it, for
+codecs from such a short-lived thread. Each block has 16 bytes to spare after it, for
 FreePascal's reads a few bytes past the end of an array (PPA found a
 32-bit 7-Zip on Windows XP failing with "Data Error" without them).
+
+Out of memory, a call returns `POA_E_MEMORY`, the process goes on and the
+library works again once there is memory. FreePascal alone does not give
+that: raising an error takes memory, a new thread's variables take memory,
+and without it the run time ended the host (up to 0.7.1; ytool found it).
+`pas/poalast.pas` keeps a few places in static data for the errors on their
+way out and starts each thread only with room for its variables and, on
+Windows, its stack. `pas/lib/test_lowmem.c` runs every call under limits
+from nothing to enough. What stays possible, and rare: the host's own
+threads taking the last memory in the instant between that check and its
+use. On Windows do not call the library for the first time from a `DllMain`
+(`poa_free` can be): it may be starting a thread, which needs the loader's
+lock.
 
 How it is made: 7-Zip's interfaces are C++ classes with only virtual
 methods, which is a table of function pointers at the start of the object,

@@ -25,7 +25,7 @@ program poa;
 uses
   {$ifdef UNIX} cthreads, BaseUnix, {$endif}
   {$ifdef MSWINDOWS} Windows, {$endif}
-  SysUtils, Classes, poablake3, poacm, poaformat, poaside, poapack, poafs, poathread, poalimits, poaconsole,
+  poalast, SysUtils, Classes, poablake3, poacm, poaformat, poaside, poapack, poafs, poathread, poalimits, poaconsole,
   { the commands for reporting and checking (doc/CLI.md); each format's
     info provider registers itself, the .poa's first (a stored .poa holds
     Ogg pages) }
