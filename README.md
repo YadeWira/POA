@@ -79,7 +79,7 @@ file ([details][wHandles]).
 
 From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34
 or later), Windows (x64 on 7 and later, x86 on XP and later, checked in
-VMs) or macOS (Apple silicon: built and tested in CI only, not tried on a
+VMs; 32-bit x86 needs a processor with SSE2) or macOS (Apple silicon: built and tested in CI only, not tried on a
 real Mac); a `.poa` made on one opens on any other ([installing][wInstall], [platforms][wPlat], [the
 manual](doc/CLI.md)).
 
