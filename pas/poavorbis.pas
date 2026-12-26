@@ -24,9 +24,6 @@ uses SysUtils, poabits;
 const
   VB_MAX_CH = 255;
 
-const
-  MASS_SETUP_CELLS = 1 shl 21;
-
 type
   TIntArray = array of Integer;
   TQWordGrid = array of array of QWord;
@@ -117,7 +114,7 @@ type
     Modes: array of TMode;
     ModeBits: Integer;
     HaveIdent, HaveSetup: Boolean;
-    MassLeft: Int64;              { cells the codebook tables of this setup may still take, of MASS_SETUP_CELLS }
+    MassLeft: Int64;              { cells the codebook tables of this setup may still take }
   end;
 
   { The syntax element an event belongs to. }
@@ -192,6 +189,7 @@ const
     are far below both (6561 entries at most). Without a table, a book is
     coded by its Huffman tree: exact all the same, only larger. }
   MASS_BOOK_MAX = 1 shl 16;
+  MASS_SETUP_CELLS = 1 shl 21;
 
 
 { ---- codebooks ---- }

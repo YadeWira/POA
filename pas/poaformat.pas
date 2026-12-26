@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poasysmem, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -297,55 +297,103 @@ begin
   inherited Destroy;
 end;
 
-{ The last setups read, by their two headers: many short files, or sounds
-  (libpoa), have the same ones. What is given out shares the tables, which
-  nothing writes to, but not the list of books: the older model notes in it
-  what it works out of each. }
+{ The last setups that format 6's Vorbis model took, by their two headers:
+  many short files, or sounds (libpoa), have the same ones. For such a
+  stream only the modes are used of what poavorbis reads (NoteVorbisPacket),
+  so only they are kept, after the headers, in the system's memory. What is
+  given out has no books: it is never for the older model. }
 const
   SETUPS_KEPT = 4;
-  SETUP_LEFT = MASS_SETUP_CELLS - 1 shl 18;     { nor is one with tables of over 2 MB }
+  SETUP_HEADS = 1 shl 16;       { longer headers are read again each time }
+
+type
+  TKeptSetup = record
+    Channels, Block0, Block1, ModeBits, ModeN: Integer;
+    Rate: LongWord;
+    Modes: array[0..63] of TMode;
+    IdLen, SuLen: SizeInt;
+    Heads: array[0..SETUP_HEADS - 1] of Byte;     { the identification header, then the setup }
+  end;
+  PKeptSetup = ^TKeptSetup;
 
 var
-  Setups: array[0..SETUPS_KEPT - 1] of record
-    Id, Su: TBytes;
-    Vs: TVorbisSetup;
-  end;
+  Setups: array[0..SETUPS_KEPT - 1] of PKeptSetup;
   SetupNext: Integer = 0;
   SetupLock: TRTLCriticalSection;
 
-function SamePacket(const a, b: TBytes): Boolean;
+procedure DropSetups;
+var
+  i: Integer;
 begin
-  Result := (Length(a) = Length(b)) and (Length(a) > 0) and (CompareByte(a[0], b[0], Length(a)) = 0);
+  for i := 0 to SETUPS_KEPT - 1 do
+  begin
+    SysRelease(PByte(Setups[i]), SizeOf(TKeptSetup));
+    Setups[i] := nil;
+  end;
+end;
+
+{ the lock is held }
+function FindSetup(const id, su: TBytes): PKeptSetup;
+var
+  i: Integer;
+begin
+  for i := 0 to SETUPS_KEPT - 1 do
+  begin
+    Result := Setups[i];
+    if (Result <> nil) and (Result^.IdLen = Length(id)) and (Result^.SuLen = Length(su)) and
+       (CompareByte(Result^.Heads[0], id[0], Length(id)) = 0) and
+       (CompareByte(Result^.Heads[Length(id)], su[0], Length(su)) = 0) then Exit;
+  end;
+  Result := nil;
 end;
 
 function KnownSetup(const id, su: TBytes; var vs: TVorbisSetup): Boolean;
 var
-  i: Integer;
+  p: PKeptSetup;
 begin
-  Result := False;
+  if (id = nil) or (su = nil) then Exit(False);
   EnterCriticalSection(SetupLock);
   try
-    for i := 0 to SETUPS_KEPT - 1 do
-      if SamePacket(Setups[i].Su, su) and SamePacket(Setups[i].Id, id) then
-      begin
-        vs := Setups[i].Vs;
-        SetLength(vs.Books, Length(vs.Books));     { its own copy }
-        Exit(True);
-      end;
+    p := FindSetup(id, su);
+    Result := p <> nil;
+    if not Result then Exit;
+    vs := Default(TVorbisSetup);
+    vs.Channels := p^.Channels;
+    vs.Rate := p^.Rate;
+    vs.Block0 := p^.Block0;
+    vs.Block1 := p^.Block1;
+    vs.ModeBits := p^.ModeBits;
+    SetLength(vs.Modes, p^.ModeN);
+    Move(p^.Modes[0], vs.Modes[0], p^.ModeN * SizeOf(TMode));
+    vs.HaveIdent := True;
+    vs.HaveSetup := True;
   finally
     LeaveCriticalSection(SetupLock);
   end;
 end;
 
 procedure KeepSetup(const id, su: TBytes; const vs: TVorbisSetup);
+var
+  p: PKeptSetup;
 begin
-  if not vs.HaveSetup or (vs.MassLeft < SETUP_LEFT) then Exit;
+  if (vs.Books = nil) or (id = nil) or (su = nil) or (Length(id) + Length(su) > SETUP_HEADS) or
+     (vs.Modes = nil) or (Length(vs.Modes) > 64) then Exit;
   EnterCriticalSection(SetupLock);
   try
-    Setups[SetupNext].Id := id;
-    Setups[SetupNext].Su := su;
-    Setups[SetupNext].Vs := vs;
-    SetLength(Setups[SetupNext].Vs.Books, Length(vs.Books));
+    if FindSetup(id, su) <> nil then Exit;
+    if Setups[SetupNext] = nil then Setups[SetupNext] := PKeptSetup(SysZeros(SizeOf(TKeptSetup)));
+    p := Setups[SetupNext];
+    p^.Channels := vs.Channels;
+    p^.Rate := vs.Rate;
+    p^.Block0 := vs.Block0;
+    p^.Block1 := vs.Block1;
+    p^.ModeBits := vs.ModeBits;
+    p^.ModeN := Length(vs.Modes);
+    Move(vs.Modes[0], p^.Modes[0], p^.ModeN * SizeOf(TMode));
+    p^.IdLen := Length(id);
+    p^.SuLen := Length(su);
+    Move(id[0], p^.Heads[0], Length(id));
+    Move(su[0], p^.Heads[Length(id)], Length(su));
     SetupNext := (SetupNext + 1) mod SETUPS_KEPT;
   finally
     LeaveCriticalSection(SetupLock);
@@ -357,7 +405,6 @@ procedure TCoder.NoteVorbisPacket(k: Integer; const pk: TPacket; idx: SizeInt);
 var
   br: TBitReader;
   mode, bs: Integer;
-  known: Boolean;
 begin
   with States[k] do
   begin
@@ -376,12 +423,8 @@ begin
              VbId := pk;
            end;
         5: begin
-             if (Vs.Books <> nil) or not KnownSetup(VbId, pk, Vs) then
-             begin
-               known := Vs.Books = nil;
+             if (Format < 6) or Plugin or not KnownSetup(VbId, pk, Vs) then
                VorbisReadSetup(pk, 0, Length(pk), Vs);
-               if known then KeepSetup(VbId, pk, Vs);
-             end;
              VbSu := pk;
            end;
       end;
@@ -783,6 +826,7 @@ begin
   begin
     if V6 = nil then V6 := TVb6.Create;
     V6.SetHeaders(States[k].VbId, States[k].VbSu);
+    if V6.Ready then KeepSetup(States[k].VbId, States[k].VbSu, States[k].Vs);
     V6k := k;
   end;
   Result := V6;
@@ -2139,5 +2183,6 @@ initialization
   InitCriticalSection(SetupLock);
 
 finalization
+  DropSetups;
   DoneCriticalSection(SetupLock);
 end.

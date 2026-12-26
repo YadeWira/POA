@@ -602,6 +602,9 @@ exports
 
 begin
   IsMultiThread := True;
+  { a call takes and leaves some 3 MB of small blocks: not given back to
+    the system and asked for again each time, while the thread lives }
+  MaxKeptOSChunks := 16;
   host.alloc := @HostAlloc;
   host.release := @HostRelease;
   host.poolOpen := @OpenPool;

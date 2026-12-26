@@ -18,7 +18,7 @@ unit poavb6;
 
 interface
 
-uses SysUtils, poacm{$ifdef unix}, BaseUnix{$endif}{$ifdef windows}, Windows{$endif};
+uses SysUtils, poacm, poasysmem;
 
 const
   VB6_KEPT = {$ifdef CPU64}16{$else}2{$endif};
@@ -28,8 +28,9 @@ type
   TVb6Mem = record
     Model, Setup: PByte;
     SetupSize: SizeUInt;
-    Id, Su: TBytes;               { the headers Setup was made from }
-    First: Int64;                 { the memory a setup is tried with }
+    Heads: PByte;                 { the headers the setup was read from, one after the other }
+    IdLen, SuLen: SizeInt;
+    First: Int64;                 { the setup's memory to begin with }
     Good: Boolean;                { the headers were read }
   end;
 
@@ -57,6 +58,7 @@ implementation
 
 const
   SETUP_FIRST = 1 shl 20;         { a setup's memory: tried with this or what the last one took, then 4 times as much }
+  SETUP_KEPT = 1 shl 22;
   SETUP_MAX = 1 shl 27;
 
 function poa_v6_size: Int64; cdecl; external;
@@ -68,32 +70,12 @@ function poa_v6_check(mem, p: PByte; n: LongInt): LongInt; cdecl; external;
 function poa_v6_encode(m, mem: PByte; var a: TArCore; p: PByte; n: LongInt): LongInt; cdecl; external;
 function poa_v6_decode(m, mem: PByte; var a: TArCore; out o: PByte): LongInt; cdecl; external;
 
-{ zeros from the system, aligned to a page: what is never touched takes no
-  memory (a short sound leaves a third of the model so) }
-function SysZeros(size: SizeUInt): PByte;
+{ x's setup is of these headers }
+function SameHeads(const x: TVb6Mem; const aId, aSu: TBytes): Boolean;
 begin
-{$ifdef windows}
-  Result := VirtualAlloc(nil, size, MEM_COMMIT or MEM_RESERVE, PAGE_READWRITE);
-{$else}
-  Result := Fpmmap(nil, size, PROT_READ or PROT_WRITE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
-  if Result = PByte(-1) then Result := nil;
-{$endif}
-  if Result = nil then raise EOutOfMemory.Create('no memory for the Vorbis model');
-end;
-
-procedure SysRelease(p: PByte; size: SizeUInt);
-begin
-  if p = nil then Exit;
-{$ifdef windows}
-  if size > 0 then VirtualFree(p, 0, MEM_RELEASE);
-{$else}
-  Fpmunmap(p, size);
-{$endif}
-end;
-
-function SameBytes(const a, b: TBytes): Boolean;
-begin
-  Result := (Length(a) = Length(b)) and ((Length(a) = 0) or (CompareByte(a[0], b[0], Length(a)) = 0));
+  Result := (x.Heads <> nil) and (x.IdLen = Length(aId)) and (x.SuLen = Length(aSu)) and
+            (CompareByte(x.Heads[0], aId[0], x.IdLen) = 0) and
+            (CompareByte(x.Heads[x.IdLen], aSu[0], x.SuLen) = 0);
 end;
 
 var
@@ -101,9 +83,19 @@ var
   KeptN: Integer = 0;
   KeptLock: TRTLCriticalSection;
 
-procedure Release(var x: TVb6Mem);
+procedure DropSetup(var x: TVb6Mem);
 begin
   SysRelease(x.Setup, x.SetupSize);
+  SysRelease(x.Heads, x.IdLen + x.SuLen);
+  x.Setup := nil;
+  x.SetupSize := 0;
+  x.Heads := nil;
+  x.Good := False;
+end;
+
+procedure Release(var x: TVb6Mem);
+begin
+  DropSetup(x);
   SysRelease(x.Model, poa_v6_size);
   x := Default(TVb6Mem);
 end;
@@ -121,7 +113,7 @@ begin
     begin
       k := KeptN - 1;
       for i := KeptN - 1 downto 0 do
-        if SameBytes(Kept[i].Su, aSu) and SameBytes(Kept[i].Id, aId) then
+        if SameHeads(Kept[i], aId, aSu) then
         begin
           k := i;
           Break;
@@ -167,6 +159,12 @@ destructor TVb6.Destroy;
 begin
   if M.Model <> nil then
   begin
+    { a setup out of the ordinary is not kept (libvorbis's take under 1 MB) }
+    if not M.Good or (M.SetupSize > SETUP_KEPT) then
+    begin
+      DropSetup(M);
+      M.First := SETUP_FIRST;
+    end;
     EnterCriticalSection(KeptLock);
     if KeptN < VB6_KEPT then
     begin
@@ -186,21 +184,18 @@ var
   r: LongInt;
 begin
   if M.Model = nil then M := Take(aId, aSu);
-  if (M.Id <> nil) and SameBytes(M.Id, aId) and SameBytes(M.Su, aSu) then
+  if SameHeads(M, aId, aSu) then
   begin
     Ready := M.Good;
     Exit;
   end;
   Ready := False;
-  M.Good := False;
-  M.Id := nil;
-  M.Su := nil;
+  DropSetup(M);
   if (Length(aId) = 0) or (Length(aSu) = 0) then Exit;
   cap := M.First;
   repeat
     if cap > SETUP_MAX then cap := SETUP_MAX;
-    SysRelease(M.Setup, M.SetupSize);
-    M.Setup := nil;
+    DropSetup(M);
     M.Setup := SysZeros(cap);
     M.SetupSize := cap;
     r := poa_v6_setup(M.Model, M.Setup, cap, @aId[0], Length(aId), @aSu[0], Length(aSu));
@@ -209,8 +204,11 @@ begin
   until False;
   M.First := poa_v6_used(M.Setup);
   if M.First < SETUP_FIRST then M.First := SETUP_FIRST;
-  M.Id := aId;
-  M.Su := aSu;
+  M.Heads := SysZeros(Length(aId) + Length(aSu));
+  M.IdLen := Length(aId);
+  M.SuLen := Length(aSu);
+  Move(aId[0], M.Heads[0], M.IdLen);
+  Move(aSu[0], M.Heads[M.IdLen], M.SuLen);
   M.Good := r = 1;
   Ready := M.Good;
 end;

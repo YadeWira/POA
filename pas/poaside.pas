@@ -29,7 +29,7 @@ type
       place where the last bytes were last seen in it }
     Dict: PByte;
     DictLen: SizeInt;
-    DictHash: array of LongInt;     { hash of 4 bytes -> position after them + 1 }
+    DictHash: PLongInt;             { hash of 4 bytes -> position after them + 1 }
     MPtr: SizeInt;                  { predicted byte is Dict[MPtr]; -1 = none }
     MLen: Integer;
     H4: LongWord;                   { the last 4 bytes of this packet }
@@ -172,12 +172,12 @@ begin
   Result := Hash3(v, 0, 98) shr (32 - HIST_HASH_BITS);
 end;
 
-{ the last dictionary's hash: it is always the same one, made once }
+{ the dictionary's hash, made once: there is only one (VORBIS_DICT) }
 var
   DictLock: TRTLCriticalSection;
   LastDict: PByte = nil;
   LastLen: SizeInt = 0;
-  LastHash: array of LongInt;
+  LastHash: array[0..65535] of LongInt;
 
 procedure TSideModels.SetDict(p: PByte; n: SizeInt);
 var
@@ -187,26 +187,20 @@ begin
   Dict := p;
   DictLen := n;
   EnterCriticalSection(DictLock);
-  try
-    if (LastDict <> p) or (LastLen <> n) then
+  if LastDict = nil then
+  begin
+    v := 0;
+    for i := 0 to n - 1 do
     begin
-      LastDict := nil;
-      LastHash := nil;
-      SetLength(LastHash, 65536);
-      FillChar(LastHash[0], Length(LastHash) * SizeOf(LongInt), 0);
-      v := 0;
-      for i := 0 to n - 1 do
-      begin
-        v := (v shl 8) or p[i];
-        if i >= 3 then LastHash[Hash4(v)] := i + 2;     { position after the 4 bytes, + 1 }
-      end;
-      LastDict := p;
-      LastLen := n;
+      v := (v shl 8) or p[i];
+      if i >= 3 then LastHash[Hash4(v)] := i + 2;     { position after the 4 bytes, + 1 }
     end;
-    DictHash := LastHash;
-  finally
-    LeaveCriticalSection(DictLock);
+    LastDict := p;
+    LastLen := n;
   end;
+  LeaveCriticalSection(DictLock);
+  if (LastDict <> p) or (LastLen <> n) then raise Exception.Create('SetDict: another dictionary');
+  DictHash := @LastHash[0];
 end;
 
 type

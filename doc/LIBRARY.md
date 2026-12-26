@@ -74,8 +74,8 @@ sounds gain less than one long one. Measured on five banks of a game
 data, 88.4 % in all (0.7.0).
 
 Between calls the library keeps the models of the sounds just coded, up to
-16 of them (2 on 32 bits) of at most 17 MB each, and what it read of their
-setups: making them again took longer than a short sound. Any call to
+16 of them (2 on 32 bits) of at most 21 MB each: making them again took
+longer than a short sound. Any call to
 `poa_compress` or `poa_decompress` leaves 2 of them; unloading the library,
 none.
 
