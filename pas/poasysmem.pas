@@ -142,6 +142,12 @@ const
 var
   gate: LongInt = 0;
   owner: PtrUInt = 0;     { whose turn it is, while Quiet > 0 }
+{$ifdef linux}
+  held: Pointer = nil;    { HOLD bytes, from RoomBegin to RoomEnd }
+
+const
+  HOLD = PLENTY div 2;
+{$endif}
 
 function RoomBegin(size: SizeUInt): Boolean;
 begin
@@ -156,10 +162,25 @@ begin
     Result := Probe(size);
   until Result or not GiveBack;
   if not Result then InterlockedIncrement(Refusals);
+{$ifdef linux}
+  { glibc keeps 64 MB of addresses for a thread's malloc the first time it
+    asks, before its variables are there, and does without when it cannot:
+    with a little more than that left, those took what was asked for here.
+    So that they do not fit }
+  if Result and Probe(PLENTY) then
+  begin
+    held := c_mmap(nil, HOLD, PROT_READ or PROT_WRITE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
+    if held = Pointer(-1) then held := nil;
+  end;
+{$endif}
 end;
 
 procedure RoomEnd;
 begin
+{$ifdef linux}
+  if held <> nil then c_munmap(held, HOLD);
+  held := nil;
+{$endif}
   InterlockedDecrement(Quiet);
   InterlockedExchange(gate, 0);
 end;
