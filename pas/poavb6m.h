@@ -52,7 +52,7 @@ typedef struct V6M {
   int32_t rec[1024], cfn[1024];
   uint32_t t[V6_NC][16 << V6_TB] V6_AL; /* residues: counters, in lines of 16 */
   int16_t m[V6_NM][8192 * V6_NI] V6_AL; /* their mixers' weights */
-  int32_t mf[4][V6_NM + 1];
+  int32_t mf[4][V6_NM + 1] V6_AL;
   uint16_t ap[3][16384 * 33];
   uint32_t sg[5][1 << 14]; /* signs */
   int16_t ms[128 * 16] V6_AL;
@@ -67,7 +67,7 @@ typedef struct V6M {
   int8_t q8[V6_MAXC][V6_LW];
   int16_t cu[V6_MAXC][V6_LW] V6_AL, sc[V6_MAXC][V6_LW] V6_AL, rm[V6_MAXC][V6_LW] V6_AL;
   int16_t pq[2][V6_MAXC][V6_LW] V6_AL, fa[2][V6_MAXC][V6_LW] V6_AL, fx[2][V6_MAXC][V6_LW] V6_AL;
-  uint8_t curve[V6_MAXC][V6_HN + V6_PAD];
+  uint8_t curve[V6_MAXC][V6_LW];
   V6Fl fl[V6_MAXC];
   int16_t pfin[2][V6_MAXC][65];
   int pfn[2][V6_MAXC];
@@ -78,7 +78,7 @@ typedef struct V6M {
   uint64_t head;
   V6Kept hp[V6_HMAX];
   uint8_t sig[V6_HMAX][V6_SGN / 2] V6_AL, sic[V6_HMAX][V6_SGN / 2] V6_AL, hk[V6_HMAX];
-  uint16_t hd[V6_HMAX];
+  uint16_t hd[V6_HMAX] V6_AL;
   int nh, hlo, rlast, fstop;
   int32_t credit; /* comparisons the search may still do */
   int kn, kcur, kref[V6_KR], kh[V6_KR], hr, fhit, fkn, chit[V6_MAXC];
@@ -94,6 +94,9 @@ typedef struct V6M {
 } V6M;
 typedef struct {
   int32_t nch, chs[V6_MAXC], bf, book, pass, psz, posp, nzp, mxp, ncl;
+  const int8_t *kb; /* the earlier packet's values, kn a channel */
+  int32_t kn;
+  uint32_t rc; /* 2^32 / nch, rounded up: a division */
 } V6Part;
 
 #define SQZ(s) M->sq16[(s) + 2048]
@@ -167,6 +170,32 @@ V6_INL int32_t v6_sad(const uint8_t *a, const uint8_t *b, int n)
         s, _mm_sad_epu8(_mm_load_si128((const __m128i *)(a + i)), _mm_load_si128((const __m128i *)(b + i))));
   return _mm_cvtsi128_si32(s) + _mm_cvtsi128_si32(_mm_srli_si128(s, 8));
 }
+/* a against eight of 64 bytes, one after the other: 16 bits each */
+V6_INL void v6_sad8(uint16_t *d, const uint8_t *a, const uint8_t *b)
+{
+  const __m128i *p = (const __m128i *)a, *q = (const __m128i *)b;
+  int k;
+  for (k = 0; k < 2; k++, q += 16) {
+#define V6_S4(q)                                                                                             \
+  _mm_add_epi64(                                                                                             \
+      _mm_add_epi64(_mm_sad_epu8(_mm_load_si128(p), (q)[0]), _mm_sad_epu8(_mm_load_si128(p + 1), (q)[1])),   \
+      _mm_add_epi64(_mm_sad_epu8(_mm_load_si128(p + 2), (q)[2]), _mm_sad_epu8(_mm_load_si128(p + 3), (q)[3])))
+    __m128i s = V6_S4(q);
+    s = _mm_or_si128(s, _mm_slli_epi64(V6_S4(q + 4), 16));
+    s = _mm_or_si128(s, _mm_slli_epi64(V6_S4(q + 8), 32));
+    s = _mm_or_si128(s, _mm_slli_epi64(V6_S4(q + 12), 48));
+    _mm_storel_epi64((__m128i *)(d + 4 * k), _mm_add_epi16(s, _mm_srli_si128(s, 8)));
+  }
+}
+/* which of eight are of this kind and no more than lim; *n: how many of the kind */
+V6_INL int v6_which(const uint8_t *hk, int kind, const uint16_t *d, int lim, int *n)
+{
+  const __m128i e = _mm_cmpeq_epi8(_mm_loadl_epi64((const __m128i *)hk), _mm_set1_epi8((char)kind)),
+                g = _mm_cmpgt_epi16(LDU(d), _mm_set1_epi16((int16_t)lim));
+  const __m128i z = _mm_setzero_si128();
+  *n = _mm_cvtsi128_si32(_mm_sad_epu8(_mm_sub_epi8(z, _mm_unpacklo_epi64(e, z)), z));
+  return _mm_movemask_epi8(_mm_andnot_si128(_mm_packs_epi16(g, g), e)) & 255;
+}
 #else
 V6_INL int32_t v6_dot(const int16_t *a, const int16_t *b, int n)
 {
@@ -211,18 +240,22 @@ V6_INL int32_t v6_sad(const uint8_t *a, const uint8_t *b, int n)
   for (i = 0; i < n; i++) s += v6_iab(a[i] - b[i]);
   return s;
 }
+V6_INL void v6_sad8(uint16_t *d, const uint8_t *a, const uint8_t *b)
+{
+  int k;
+  for (k = 0; k < 8; k++) d[k] = (uint16_t)v6_sad(a, b + 64 * k, 64);
+}
+V6_INL int v6_which(const uint8_t *hk, int kind, const uint16_t *d, int lim, int *n)
+{
+  int k, m = 0, e = 0;
+  for (k = 0; k < 8; k++) {
+    e += hk[k] == kind;
+    m |= (hk[k] == kind && d[k] <= lim) << k;
+  }
+  *n = e;
+  return m;
+}
 #endif
-/* three sets of weights: their sums, each as a probability's stretch; and what they learn */
-V6_INL void v6_dot3(int32_t *s, const int16_t *st, int16_t *const *w, int n)
-{
-  int i;
-  for (i = 0; i < 3; i++) s[i] = v6_clp(v6_dot(st, w[i], n) >> 14, -2047, 2047);
-}
-V6_INL void v6_train3(int16_t *const *w, const int16_t *st, const int32_t *e, int n)
-{
-  int i;
-  for (i = 0; i < 3; i++) v6_train(w[i], st, e[i], n);
-}
 V6_INL int32_t v6_apm(const uint16_t *t, int32_t s, int32_t ctx, int32_t *idx)
 {
   int32_t x = s + 2048, lo = x >> 7, w = x & 127, i = ctx * 33 + lo;
@@ -238,72 +271,4 @@ V6_INL uint32_t v6_upc(const V6M *M, uint32_t v, int32_t tgt, uint32_t p0, uint3
   const uint32_t n = v & 65535;
   if (!n) v = p0 << 16;
   return v + (((uint32_t)tgt - (v >> 16)) * (uint32_t)M->rec[n] & 0xFFFF0000u) + (n < lim);
-}
-/* one decision of a residue value */
-V6_INL int v6_bit(V6M *M, ArCore *a, int bit, uint32_t *const *l, int16_t *st, int node, int32_t prior, int fl,
-                  const int32_t *cs, int cf)
-{
-  int32_t s[3], er[3], fs, pr, q, i1, i2, i3, tgt, e, i;
-  int16_t *const w[3] = {M->m[0] + cs[0] * V6_NI, M->m[1] + cs[1] * V6_NI, M->m[2] + cs[2] * V6_NI};
-  int32_t *wf = M->mf[cf];
-  const uint32_t pp = SQZ(prior);
-  uint32_t *c0 = l[0] + node, *c1 = l[1] + node, *c2 = l[2] + node, *c3 = l[3] + node, *c4 = l[4] + node;
-  const uint32_t v0 = *c0, v1 = *c1, v2 = *c2, v3 = *c3, v4 = *c4;
-  /* where the prior alone would read them: mostly the lines that are read */
-  __builtin_prefetch(M->ap[1] + ((cs[1] & 1023) * 16 + node) * 33 + ((prior + 2048) >> 7), 1);
-  __builtin_prefetch(M->ap[2] + ((cs[2] & 1023) * 16 + node) * 33 + ((prior + 2048) >> 7), 1);
-#define V6_IN(v) (prior + ((M->st16[v >> 20] - prior) * M->cfn[v & 1023] >> 16))
-  v6_set8(st, V6_IN(v0), V6_IN(v1), V6_IN(v2), V6_IN(v3), V6_IN(v4), prior, 256, fl);
-  v6_dot3(s, st, w, V6_NI);
-  fs = v6_clp((int32_t)(((int64_t)s[0] * wf[0] + (int64_t)s[1] * wf[1] + (int64_t)s[2] * wf[2] +
-                         (int64_t)256 * wf[3]) >>
-                        16),
-              -2047, 2047);
-  pr = SQZ(fs);
-  q = pr + v6_apm(M->ap[0], fs, cs[0] & 1023, &i1) + v6_apm(M->ap[1], fs, (cs[1] & 1023) * 16 + node, &i2) +
-      v6_apm(M->ap[2], fs, (cs[2] & 1023) * 16 + node, &i3);
-  bit = ar_codew(a, bit, (uint32_t)v6_clp(q >> 2, 32, 65504));
-  q = bit << 16;
-  tgt = q - bit;
-  for (i = 0; i < 3; i++) {
-    e = q - SQZ(s[i]);
-    er[i] = ((e >> 1) * 18 >> 8) & -((uint32_t)(e + 3999) > 7998);
-  }
-  if (er[0] | er[1] | er[2]) v6_train3(w, st, er, V6_NI);
-  e = ((q - pr) >> 4) * 2;
-  wf[0] += (s[0] * e) >> 14;
-  wf[1] += (s[1] * e) >> 14;
-  wf[2] += (s[2] * e) >> 14;
-  wf[3] += (256 * e) >> 14;
-  v6_apu(M->ap[0], i1, tgt);
-  v6_apu(M->ap[1], i2, tgt);
-  v6_apu(M->ap[2], i3, tgt);
-  *c0 = v6_upc(M, v0, tgt, pp, 250);
-  *c1 = v6_upc(M, v1, tgt, pp, 250);
-  *c2 = v6_upc(M, v2, tgt, pp, 250);
-  *c3 = v6_upc(M, v3, tgt, pp, 250);
-  *c4 = v6_upc(M, v4, tgt, pp, 250);
-  return bit;
-}
-V6_INL int v6_sign(V6M *M, ArCore *a, int bit, int32_t prior, const uint32_t *cx, int sel, const int16_t *sc,
-                   const int16_t *so)
-{
-  int16_t st[16] V6_AL;
-  int i, s, p, tgt, x[5];
-  int16_t *w = M->ms + sel * 16;
-  uint32_t *sp[5], p0 = SQZ(prior);
-  for (i = 0; i < 5; i++) {
-    sp[i] = M->sg[i] + (cx[i] >> 18);
-    x[i] = M->st16[*sp[i] >> 20];
-    if (!*sp[i]) x[i] = prior; /* never seen */
-  }
-  v6_set8(st, x[0], x[1], x[2], x[3], x[4], prior, so ? so[0] : 0, so ? so[-1] : 0);
-  put8(st + 8, sc - 6, 0);
-  s = v6_clp(v6_dot(st, w, 16) >> 14, -2047, 2047);
-  p = SQZ(s);
-  bit = ar_codew(a, bit, (uint32_t)p);
-  v6_train(w, st, (((bit << 16) - p) * 40) >> 12, 16);
-  tgt = bit ? 65535 : 0;
-  for (i = 0; i < 5; i++) *sp[i] = v6_upc(M, *sp[i], tgt, p0, 255);
-  return bit;
 }

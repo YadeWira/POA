@@ -511,8 +511,7 @@ static int32_t fl6_lms(int16_t *restrict w, const int16_t *restrict x, int32_t n
 #endif
 }
 
-#if defined(__x86_64__) && !defined(POA_SCALAR)
-#define FL6_AVX 1
+#ifdef POA_AVX2
 /* the same with 16 at a time; the same numbers */
 static __attribute__((noinline, target("avx2"))) int32_t fl6_lms_avx2(int16_t *restrict w,
                                                                       const int16_t *restrict x, int32_t n,
@@ -539,19 +538,6 @@ static __attribute__((noinline, target("avx2"))) int32_t fl6_lms_avx2(int16_t *r
   r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0xB1));
   return _mm_cvtsi128_si32(r);
 }
-#include <cpuid.h>
-static int32_t fl6_avx2;
-static void fl6_cpu(void)
-{
-  uint32_t a, b, c, d, x = 0, y = 0;
-  fl6_avx2 = 0;
-  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 27 & 1) || !(c >> 28 & 1)) return;
-  __asm__ volatile("xgetbv" : "=a"(x), "=d"(y) : "c"(0));
-  if ((x & 6) != 6 || !__get_cpuid_count(7, 0, &a, &b, &c, &d)) return;
-  fl6_avx2 = b >> 5 & 1;
-}
-#else
-static void fl6_cpu(void) {}
 #endif
 
 /* the stages' rates: 2^(17 + qw) mu / sqrt(n * power) */
@@ -989,8 +975,8 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t *D)
   }
 }
 
-#ifdef FL6_AVX
-#define FL6_LMS(w, x, n, g) ((n) >= 64 && fl6_avx2 ? fl6_lms_avx2(w, x, n, g) : fl6_lms(w, x, n, g))
+#ifdef POA_AVX2
+#define FL6_LMS(w, x, n, g) ((n) >= 64 && poa_avx2 ? fl6_lms_avx2(w, x, n, g) : fl6_lms(w, x, n, g))
 #else
 #define FL6_LMS fl6_lms
 #endif
@@ -1685,7 +1671,7 @@ FL6_IN void poa_fl6_once(void)
 {
   int32_t i;
   fl6_tab();
-  fl6_cpu();
+  poa_cpu();
   fl6_crctab();
   for (i = 0; i < 256; i++) fl6_rt[i] = (uint16_t)(655360 / (10 * i + 16));
 }

@@ -1574,6 +1574,23 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
 #else
 #define POA_SSE2 0
 #endif
+/* AVX2 for the few loops that gain with it, where the CPU and the system have it */
+#if defined(__x86_64__) && !defined(POA_SCALAR)
+#define POA_AVX2 1
+#include <cpuid.h>
+#include <immintrin.h>
+static int32_t poa_avx2;
+static void poa_cpu(void)
+{
+  uint32_t a, b, c, d, x = 0, y = 0;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 27 & 1) || !(c >> 28 & 1)) return;
+  __asm__ volatile("xgetbv" : "=a"(x), "=d"(y) : "c"(0));
+  if ((x & 6) != 6 || !__get_cpuid_count(7, 0, &a, &b, &c, &d)) return;
+  poa_avx2 = b >> 5 & 1;
+}
+#else
+static void poa_cpu(void) {}
+#endif
 
 /* Theora */
 #include "poath6.h"
