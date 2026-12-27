@@ -152,6 +152,11 @@ LIBF=$(tail -1 "$OUT/lib.log")
 # its C objects call no library either (the DLL has no C runtime)
 # (the objects' own symbols aside: poa7z.o calls poafilter.o)
 # (the 32-bit PIC objects name the GOT, which the linker makes: not a library)
+# poacore.c for 32-bit x86, where a 64-bit division would ask for a library that is not linked
+if [ "$(uname -s)" = Linux ] && CC="gcc -m32" sh pas/build_c.sh "$OUT/c32" > /dev/null 2>&1; then
+  U=$(nm -u "$OUT/c32/poacore.o")
+  [ -z "$U" ] || { echo "FAIL: poacore.c on 32 bits asks for $U"; exit 1; }
+fi
 if [ "$(uname -s)" = Linux ] && command -v nm > /dev/null; then
   nm "$OUT"/lib/c/*.o | awk '$2 ~ /^[TDBR]$/ {print $3}' | sort -u > "$OUT/lib/defined.txt"
   nm -u "$OUT"/lib/c/*.o | awk 'NF {print $NF}' | grep -v ':$' | grep -vx '_GLOBAL_OFFSET_TABLE_' | sort -u | comm -23 - "$OUT/lib/defined.txt" > "$OUT/lib/undefined.txt"

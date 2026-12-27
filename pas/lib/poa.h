@@ -107,6 +107,29 @@ int POA_CALL poa_vorbis_compress(int channels, uint32_t rate, uint32_t setup_crc
 int POA_CALL poa_vorbis_decompress(const void *in, size_t in_size, void **packets, size_t *packets_size,
                                    uint32_t **sizes, size_t *count, size_t max_size, int threads);
 
+/* IMA ADPCM without a container (since 0.8.0): the audio of FMOD's FSB5
+   banks in mode 7, one sound as it is in the bank. Blocks of 36 bytes a
+   channel: the channels' headers (4 bytes each: the first sample, the
+   step's index, 0), then their nibbles, 4 bytes of each in turn.
+
+   poa_ima_compress: that sound -> a stream of POA's, decoded back and
+   compared before it is given. channels: 1 or 2. POA_E_NOT_TAKEN: more
+   channels, not such blocks, or not made smaller (keep it as it is). Bytes
+   after the last whole block are kept too. It is not a .poa: only
+   poa_ima_decompress reads it.
+
+   poa_ima_decompress: that stream -> the sound, checked against its size
+   and hash. max_size caps the sound's size (0: the library's own cap;
+   above it: POA_E_MEMORY, before decoding). POA_E_DATA: damaged, or not
+   such a stream; POA_E_VERSION: a newer POA wrote it.
+
+   Each call takes some 16 MB and the sound twice, on the caller's thread;
+   threads is there for later and changes nothing yet. */
+int POA_CALL poa_ima_compress(int channels, const void *data, size_t size, void **out, size_t *out_size,
+                              int threads);
+int POA_CALL poa_ima_decompress(const void *in, size_t in_size, void **data, size_t *size,
+                                size_t max_size, int threads);
+
 /* The filter's callbacks. read: up to size bytes into buf; returns how
    many (0 at the end), or -1 on an error. write: all size bytes; returns 0,
    or -1 on an error. */

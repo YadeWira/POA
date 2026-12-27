@@ -35,6 +35,8 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 | `poa_filter_decode(...)` | its stream back |
 | `poa_vorbis_compress(channels, rate, setup_crc32, setup, setup_size, block0, block1, packets, sizes, count, &out, &out_size, threads)` | Vorbis packets without Ogg (FMOD's FSB5, below) -> a `.poa` |
 | `poa_vorbis_decompress(in, size, &packets, &packets_size, &sizes, &count, max_size, threads)` | that `.poa` -> the packets and their sizes |
+| `poa_ima_compress(channels, data, size, &out, &out_size, threads)` | one sound of IMA ADPCM without a container (FMOD's FSB5, mode 7, below) -> a stream of POA's (since 0.8.0) |
+| `poa_ima_decompress(in, in_size, &data, &size, max_size, threads)` | that stream -> the sound |
 | `poa_free(p)` | frees what the library returned (never `free()`) |
 
 Errors: `POA_E_DATA` (damaged, or not POA's), `POA_E_MEMORY` (out of memory,
@@ -79,6 +81,27 @@ them again took longer than a short sound. Any call to `poa_compress` or
 `poa_decompress` leaves 2 of them; unloading the library, none. Load it
 once: each thread that called it and is still alive when it is unloaded
 loses up to some 2 MB of small blocks.
+
+## IMA ADPCM without a container (FMOD's FSB5, mode 7)
+
+Since 0.8.0. `poa_ima_compress` takes one sound as it is in the bank:
+blocks of 36 bytes a channel, the channels' headers first (4 bytes each:
+the first sample, the step's index, 0), then their nibbles, 4 bytes of
+each channel in turn. `channels` is 1 or 2; with more, with bytes that are
+not such blocks, or if nothing is gained, `POA_E_NOT_TAKEN`: the caller
+keeps the sound as it is. Bytes after the last whole block come back too.
+
+The result is not a `.poa` but a stream of its own (`pas/poaima.pas`),
+with its version, the sound's size and a hash; only `poa_ima_decompress`
+reads it, and a later version's is `POA_E_VERSION`. It is decoded and
+compared before it is given, so compressing takes twice what decoding
+does. A call takes some 16 MB and the sound twice, on the caller's thread:
+for more speed, call it from several threads, a sound each (`threads`
+changes nothing yet).
+
+Measured on the 229 banks of a game (212 of one channel, 17 of two;
+24.6 MB): 59.6 % of the data, every sound back; `xz -9e` leaves 75 %. On
+one thread, about 0.28 MB/s to compress and 0.56 MB/s to decompress.
 
 ## The filter
 

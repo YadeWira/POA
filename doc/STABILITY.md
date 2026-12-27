@@ -91,6 +91,12 @@ gives back the audio packets of the one stream it holds, after its three
 header packets: that rule, and the meaning of the function's arguments,
 do not change.
 
+## `poa_ima_*`
+
+The stream of `poa_ima_compress` has a version byte (1 in 0.8.0): what a
+release writes is read by every later one; a later version is refused as
+`POA_E_VERSION`.
+
 ## zpaq-std's poa1
 
 The zpaq-std plugin's codec `poa1` (`doc/ZPAQSTD.md`) is **frozen from

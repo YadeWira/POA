@@ -1482,3 +1482,6 @@ void poa_m8_token(M8Core *c, ArCore *a, M8Sym *g)
 
 /* format 6's Speex packets (poasx6.pas) */
 #include "poasx6.h"
+
+/* IMA ADPCM, FMOD's (poaima.pas) */
+#include "poaima.h"

@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  poalast, Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6;
+  poalast, Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6, poaima;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -565,6 +565,48 @@ begin
   end;
 end;
 
+{ IMA ADPCM without a container (FMOD's FSB5, mode 7): a stream of
+  poaima's, decoded and compared before it is given }
+function DoImaCompress(channels: LongInt; input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt): LongInt;
+var a, c, back: TBytes;
+begin
+  if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
+  output^ := nil; outSize^ := 0;
+  if (input = nil) and (size > 0) then Exit(POA_E_ARG);
+  if channels < 1 then Exit(POA_E_ARG);
+  if size > MAX_ORIGINAL then Exit(POA_E_MEMORY);
+  try
+    a := InBytes(input, size);
+    if not ImaEncode(a, channels, c) then Exit(POA_E_NOT_TAKEN);
+    back := ImaDecode(c);
+    if (Length(back) <> Length(a)) or not CompareMem(@back[0], @a[0], Length(a)) then Exit(POA_E_NOT_TAKEN);
+    if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
+  except
+    on EPoaFormat do Result := POA_E_NOT_TAKEN;
+    else Result := POA_E_MEMORY;
+  end;
+end;
+
+function DoImaDecompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt; maxSize: SizeUInt): LongInt;
+var c, a: TBytes; cap: QWord;
+begin
+  if (output = nil) or (outSize = nil) then Exit(POA_E_ARG);
+  output^ := nil; outSize^ := 0;
+  if (input = nil) and (size > 0) then Exit(POA_E_ARG);
+  cap := MAX_ORIGINAL;
+  if (maxSize > 0) and (maxSize < cap) then cap := maxSize;
+  try
+    c := InBytes(input, size);
+    if QWord(ImaSize(c)) > cap then Exit(POA_E_MEMORY);
+    a := ImaDecode(c);
+    if Hand(a, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
+  except
+    on EPoaFormat do Result := POA_E_DATA;
+    on EImaVersion do Result := POA_E_VERSION;
+    else Result := POA_E_MEMORY;
+  end;
+end;
+
 procedure poa_free(p: Pointer); cdecl;
 begin
   HostRelease(p);
@@ -632,6 +674,24 @@ begin
   Result := DoVorbisDecompress(input, size, packets, packetsSize, sizes, count, maxSize, threads);
 end;
 
+function poa_ima_compress(channels: LongInt; input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+                          threads: LongInt): LongInt; cdecl;
+begin
+  if output <> nil then output^ := nil;
+  if outSize <> nil then outSize^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoImaCompress(channels, input, size, output, outSize);
+end;
+
+function poa_ima_decompress(input: PByte; size: SizeUInt; output: PPByte; outSize: PSizeUInt;
+                            maxSize: SizeUInt; threads: LongInt): LongInt; cdecl;
+begin
+  if output <> nil then output^ := nil;
+  if outSize <> nil then outSize^ := 0;
+  if not ThreadReady then Exit(POA_E_MEMORY);
+  Result := DoImaDecompress(input, size, output, outSize, maxSize);
+end;
+
 function poa_filter_encode(read: TReadFn; readCtx: Pointer; write: TWriteFn; writeCtx: Pointer;
                            threads: LongInt): LongInt; cdecl;
 begin
@@ -681,7 +741,7 @@ var host: THost; host7z: THost7z;
 
 exports
   poa_version, poa_compress, poa_decompress, poa_free, poa_filter_encode, poa_filter_decode,
-  poa_vorbis_compress, poa_vorbis_decompress,
+  poa_vorbis_compress, poa_vorbis_decompress, poa_ima_compress, poa_ima_decompress,
   GetNumberOfMethods, GetMethodProperty, CreateDecoder, CreateEncoder, CreateObject, GetModuleProp;
 
 begin

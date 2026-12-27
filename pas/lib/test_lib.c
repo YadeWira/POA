@@ -284,7 +284,104 @@ static void vorbis_packets(const char *name) {
 static unsigned char *twice;   /* a file POA takes, room for two */
 static size_t twice_n;
 
+/* IMA ADPCM as FMOD's: a sound made here (integers only: the same one
+   everywhere), so that its stream's bytes can be told too */
+static uint32_t ima_rnd;
+static int ima_noise(int n) { ima_rnd = ima_rnd * 1664525u + 1013904223u; return (int)((ima_rnd >> 16) % (unsigned)(2 * n + 1)) - n; }
+static size_t ima_sound(unsigned char *b, int ch, int blocks, int loud) {
+  static const int st[89] = {7,8,9,10,11,12,13,14,16,17,19,21,23,25,28,31,34,37,41,45,50,55,60,66,73,80,88,97,107,118,
+    130,143,157,173,190,209,230,253,279,307,337,371,408,449,494,544,598,658,724,796,876,963,1060,1166,1282,1411,1552,
+    1707,1878,2066,2272,2499,2749,3024,3327,3660,4026,4428,4871,5358,5894,6484,7132,7845,8630,9493,10442,11487,12635,
+    13899,15289,16818,18500,20350,22385,24623,27086,29794,32767};
+  static const int ix[8] = {-1, -1, -1, -1, 2, 4, 6, 8};
+  int x[2] = {0, 0}, v[2] = {900, -700}, idx[2] = {0, 0}, k, c, s;
+  ima_rnd = 1;
+  memset(b, 0, (size_t)blocks * 36 * ch);
+  for (k = 0; k < blocks; k++, b += 36 * ch) {
+    int p[2] = {0, 0};
+    for (s = 0; s < 64; s++)
+      for (c = 0; c < ch; c++) {
+        /* two slow turns (a wave each), and noise */
+        int y, d, q = 0, t = st[idx[c]], e;
+        v[c] -= x[c] / (c ? 90 : 60);
+        x[c] += v[c];
+        y = loud ? (x[c] > 0 ? 32767 : -32768) : x[c] + ima_noise(200);
+        y = y > 32767 ? 32767 : y < -32768 ? -32768 : y;
+        if (!s) {
+          p[c] = y;
+          b[4 * c] = (unsigned char)y; b[4 * c + 1] = (unsigned char)(y >> 8); b[4 * c + 2] = (unsigned char)idx[c];
+          continue;
+        }
+        d = y - p[c];
+        if (d < 0) { q = 8; d = -d; }
+        e = t >> 3;
+        if (d >= t) { q |= 4; d -= t; e += t; }
+        if (d >= t >> 1) { q |= 2; d -= t >> 1; e += t >> 1; }
+        if (d >= t >> 2) { q |= 1; e += t >> 2; }
+        p[c] += q & 8 ? -e : e;
+        p[c] = p[c] > 32767 ? 32767 : p[c] < -32768 ? -32768 : p[c];
+        idx[c] += ix[q & 7];
+        idx[c] = idx[c] < 0 ? 0 : idx[c] > 88 ? 88 : idx[c];
+        b[4 * ch + (s - 1) / 8 * 4 * ch + 4 * c + ((s - 1) >> 1 & 3)] |= (unsigned char)((s - 1) & 1 ? q << 4 : q);
+      }
+  }
+  return (size_t)blocks * 36 * ch;
+}
+static void ima(void) {
+  /* what 0.8.0 writes for each: the streams' CRC32 */
+  static const uint32_t want[4] = {0x2DDDB351u, 0xDC2562E0u, 0xEAA81EE4u, 0xAC0042F5u};
+  unsigned char *b = malloc(80000), *h;
+  void *c = 0, *o = 0;
+  size_t n, cn, on, i;
+  int t, r;
+  for (t = 0; t < 4; t++) {
+    char name[24];
+    sprintf(name, "ima sound %d", t);
+    n = ima_sound(b, 1 + (t & 1), 500, t > 1);
+    if (t & 1) for (i = 0; i < 7; i++) b[n++] = (unsigned char)(i * 37);
+    r = poa_ima_compress(1 + (t & 1), b, n, &c, &cn, 1);
+    check(r == POA_OK && cn < n, "poa_ima_compress", name);
+    if (r) continue;
+    if (crc32z(c, cn) != want[t]) printf("  %s: %u bytes, CRC32 0x%08X\n", name, (unsigned)cn, (unsigned)crc32z(c, cn));
+    check(crc32z(c, cn) == want[t], "poa_ima_compress: the bytes 0.8.0 writes", name);
+    r = poa_ima_decompress(c, cn, &o, &on, 0, 2);
+    check(r == POA_OK && on == n && !memcmp(o, b, n), "poa_ima_decompress", name);
+    poa_free(o);
+    check(poa_ima_decompress(c, cn, &o, &on, n - 1, 1) == POA_E_MEMORY && !o, "poa_ima_decompress, max_size", name);
+    h = malloc(cn);
+    for (i = 0; i < cn; i += i < 20 ? 1 : cn / 9) {
+      memcpy(h, c, cn);
+      h[i] ^= 0x40;
+      r = poa_ima_decompress(h, cn, &o, &on, 1 << 20, 1);
+      check(i == 4 ? r == POA_E_VERSION : r == POA_E_DATA || r == POA_E_MEMORY, "poa_ima_decompress, a changed byte", name);
+      if (!r) poa_free(o);
+    }
+    for (i = 0; i < cn; i += i < 20 ? 1 : cn / 5) {
+      r = poa_ima_decompress(c, i, &o, &on, 1 << 20, 1);
+      check(r == POA_E_DATA, "poa_ima_decompress, cut short", name);
+      if (!r) poa_free(o);
+    }
+    free(h);
+    poa_free(c);
+  }
+  n = ima_sound(b, 1, 500, 0);
+  check(poa_ima_compress(3, b, n, &c, &cn, 1) == POA_E_NOT_TAKEN, "poa_ima_compress, 3 channels", "");
+  check(poa_ima_compress(0, b, n, &c, &cn, 1) == POA_E_ARG, "poa_ima_compress, 0 channels", "");
+  check(poa_ima_compress(1, 0, n, &c, &cn, 1) == POA_E_ARG, "poa_ima_compress, null data", "");
+  check(poa_ima_compress(1, b, 0, &c, &cn, 1) == POA_E_NOT_TAKEN, "poa_ima_compress, nothing", "");
+  for (i = 0; i < n; i++) b[i] = (unsigned char)ima_noise(127);
+  check(poa_ima_compress(1, b, n, &c, &cn, 1) == POA_E_NOT_TAKEN, "poa_ima_compress, noise", "");
+  for (i = 0; i < n; i += 36) b[i + 2] = b[i + 3] = 0;
+  r = poa_ima_compress(1, b, n, &c, &cn, 1); /* the headers' bytes are saved, the noise is not */
+  check(r == POA_OK && cn < n && poa_ima_decompress(c, cn, &o, &on, 0, 1) == POA_OK && on == n && !memcmp(o, b, n),
+        "poa_ima_compress, noise with headers", "");
+  poa_free(o);
+  poa_free(c);
+  free(b);
+}
+
 int main(int argc, char **argv) {
+  ima();
   setvbuf(stdout, NULL, _IONBF, 0);   /* every line out at once, even if a check hangs */
   printf("%s\n", poa_version());
   unsigned char *all = 0;

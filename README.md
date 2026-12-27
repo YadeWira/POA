@@ -170,7 +170,8 @@ chain as a filter: it recompresses the Ogg files of the solid block and
 passes every other byte on. Extracting needs the plugin too ([details][wLib]).
 The same library is a C API (`poa.h`) for any program, also for Vorbis
 packets without Ogg, as games keep them in FMOD's FSB5 banks
-(`poa_vorbis_*`: 452 sounds of a game, 88.4% of their data).
+(`poa_vorbis_*`: 452 sounds of a game, 88.4% of their data), and for
+their IMA ADPCM (`poa_ima_*`: 229 sounds of another, 59.6%).
 
 **[zpaq-std](https://github.com/YadeWira/zpaq-std)** (since 0.4.0): put
 the `poa.so` (`poa.dll`; `poa32.dll` for a 32-bit zpaq-std) of
