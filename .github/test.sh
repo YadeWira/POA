@@ -164,7 +164,8 @@ if [ "$(uname -s)" = Linux ] && command -v nm > /dev/null; then
   if [ -s "$OUT/lib/undefined.txt" ]; then cat "$OUT/lib/undefined.txt"; echo "FAIL: libpoa's C objects need a library"; exit 1; fi
 fi
 # shifts that clang makes out of floating point, and FreePascal ends on (build_c.sh)
-if command -v objdump > /dev/null && objdump -d "$OUT"/lib/c/poacore.o | grep 'cvttps2dq.*%xmm'; then
+# (vcvttps2dq is Vorbis's own, for AVX2, which has shifts side by side)
+if command -v objdump > /dev/null && objdump -d "$OUT"/lib/c/poacore.o | grep '[^v]cvttps2dq'; then
   echo "FAIL: poacore.c converts floats where it has none"; exit 1
 fi
 # the test finds the library by its rpath alone (no DYLD_LIBRARY_PATH: on

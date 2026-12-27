@@ -205,6 +205,19 @@ begin
   Result := q;
 end;
 
+{$ifdef windows}
+{ The stack of the program's own threads, as its header says: what a thread
+  gets when its size is what to commit and not what to reserve }
+function ProgramStack: PtrUInt;
+var
+  h: PByte;
+begin
+  h := PByte(GetModuleHandle(nil));
+  { SizeOfStackReserve: in both kinds of header, 72 bytes into the optional one }
+  Result := PPtrUInt(h + PLongInt(h + 60)^ + 24 + 72)^;
+end;
+{$endif}
+
 { A new thread, with room for its stack and its variables, and the others'
   requests held until it has them (poasysmem's RoomBegin). Every thread of
   the program or library comes through here, the vendored codecs' too. No
@@ -326,6 +339,8 @@ function MBegin(sa: Pointer; stackSize: PtrUInt; f: TThreadFunc; p: Pointer; fla
 {$ifdef windows}
 const
   CREATE_SUSPENDED = 4;
+  STACK_SIZE_PARAM_IS_A_RESERVATION = $10000;
+  STACK_COMMIT = 256 * 1024;
 {$endif}
 var
   s: PStart;
@@ -340,6 +355,17 @@ begin
   s^.go := 0;
   start := flags;
   {$ifdef windows} start := flags and not DWord(CREATE_SUSPENDED); {$endif}
+  {$ifdef windows}
+  { its first pages with the thread, or no thread: the run time's start uses
+    more than the one page Windows gives, before StackAhead (PJA's way). The
+    host's own calls run in as much. Not where the program's threads have
+    16 MB (FreePascal's) and 32 bits of addresses }
+  if {$ifdef cpu64} True {$else} ProgramStack <= 4 shl 20 {$endif} then
+  begin
+    stackSize := STACK_COMMIT;
+    start := start and not DWord(STACK_SIZE_PARAM_IS_A_RESERVATION);
+  end;
+  {$endif}
   { what the run time asks for meanwhile is small: from the places, if need be }
   if Credit < 8 then Credit := 8;
   try
