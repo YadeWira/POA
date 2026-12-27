@@ -38,7 +38,7 @@ end;
 
 procedure DescribeOgg(const d: TBytes; n: TInfoNode);
 var sc: TOggScan; ss: TOggStreams; k, bad, bos: SizeInt; gapBytes, pageBytes: Int64; l, o, pr: TInfoNode;
-    line: string;
+    line: string; pg: TOggPage;
 begin
   OggScan(d, sc);
   ss := OggStreams(d, sc);
@@ -46,9 +46,10 @@ begin
   n.Num('size', Length(d));
   bad := 0; bos := 0; pageBytes := 0;
   for k := 0 to High(sc.Pages) do begin
-    if not sc.Pages[k].CrcOk then Inc(bad);
-    if sc.Pages[k].HType and OGG_FLAG_BOS <> 0 then Inc(bos);
-    Inc(pageBytes, sc.Pages[k].Size);
+    OggPage(d, sc.Pages[k], pg);
+    if not pg.CrcOk then Inc(bad);
+    if pg.HType and OGG_FLAG_BOS <> 0 then Inc(bos);
+    Inc(pageBytes, pg.Size);
   end;
   gapBytes := 0;
   for k := 0 to High(sc.Gaps) do Inc(gapBytes, sc.Gaps[k].Len);

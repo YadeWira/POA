@@ -9,9 +9,19 @@ unit poasysmem;
 
 interface
 
+uses SysUtils;
+
 { zeros, aligned to a page: what is never touched takes no memory }
 function SysZeros(size: SizeUInt): PByte;
 procedure SysRelease(p: PByte; size: SizeUInt);
+{ the same for a model used all over: on Linux in huge pages, where the system
+  has them, for far fewer misses of the TLB (one used here and there would
+  only take more memory). size: what SysRelease is to be given }
+function SysHuge(var size: SizeUInt): PByte;
+
+{ an array of n bytes, of any value: SetLength writes zeros all over it, and
+  a long one then takes its memory before it is used }
+function RawBytes(n: SizeInt): TBytes;
 
 { The run time takes a thread's variables from the system (some KB: a new
   thread's, and a host's thread's the first time it comes in; a program for
@@ -59,7 +69,8 @@ procedure Refused(size: SizeUInt);
 
 implementation
 
-uses SysUtils{$ifdef unix}, BaseUnix{$endif}{$ifdef windows}, Windows{$endif};
+{$ifdef unix}uses BaseUnix;{$endif}
+{$ifdef windows}uses Windows;{$endif}
 
 procedure Refused(size: SizeUInt);
 begin
@@ -188,6 +199,33 @@ begin
   end;
 end;
 
+function SysHuge(var size: SizeUInt): PByte;
+{$ifdef linux}
+const
+  HUGE = 2 shl 20;
+var
+  over: SizeUInt;
+{$endif}
+begin
+{$ifdef linux}
+  { from a multiple of 2 MB to another: 2 MB more, and what is over at both
+    ends given back. Never all of it, to ask again: a RoomBegin of another
+    thread would find room that is then taken }
+  if Quiet <> 0 then QuietWait;
+  size := (size + HUGE - 1) and not SizeUInt(HUGE - 1);
+  Result := Ask(size + HUGE);
+  if Result <> nil then
+  begin
+    over := SizeUInt(-PtrInt(Result)) and (HUGE - 1);
+    if over > 0 then Fpmunmap(Result, over);
+    Inc(Result, over);
+    Fpmunmap(Result + size, HUGE - over);
+    Exit;
+  end;
+{$endif}
+  Result := SysZeros(size);
+end;
+
 procedure SysRelease(p: PByte; size: SizeUInt);
 begin
   if p = nil then Exit;
@@ -198,4 +236,45 @@ begin
 {$endif}
 end;
 
+type
+  { what the run time keeps before an array's first element }
+  PArrayHead = ^TArrayHead;
+  TArrayHead = record
+    refs: PtrInt;
+    high: SizeInt;
+  end;
+
+var
+  HeadKnown: Boolean = False;   { it is so in this compiler's }
+
+function RawBytes(n: SizeInt): TBytes;
+var
+  p: PArrayHead;
+begin
+  Result := nil;
+  if (n < 1 shl 16) or not HeadKnown then
+  begin
+    SetLength(Result, n);
+    Exit;
+  end;
+  p := GetMem(SizeOf(TArrayHead) + n);
+  p^.refs := 1;
+  p^.high := n - 1;
+  Pointer(Result) := p + 1;
+end;
+
+procedure LookAtHead;
+var
+  a, b: TBytes;
+  p: PArrayHead;
+begin
+  a := nil;
+  SetLength(a, 5);
+  b := a;
+  p := PArrayHead(Pointer(a)) - 1;
+  HeadKnown := (p^.refs = 2) and (p^.high = 4) and (Length(b) = 5);
+end;
+
+initialization
+  LookAtHead;
 end.

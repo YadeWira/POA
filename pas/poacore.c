@@ -308,13 +308,41 @@ static inline int32_t ar_codew(ArCore *a, int32_t bit, uint32_t p16)
 /* a byte of poaside.pas's models: four hashed contexts and the match's guess (e, or -1), mixed. The same
    arithmetic as poacm's TCtxTable and TMixer */
 typedef struct {
+  uint32_t key, v; /* key: the table (0..3) and the place in it, + 1; 0, free */
+} SideSlot;
+typedef struct {
   const int16_t *stretch, *squash; /* squash: of 0, in the table's middle */
   const int32_t *rate;
   uint32_t *t[4], *mt;
   int32_t *w;
+  /* a file with few such bytes: only the counters in use, of the four tables, hashed; 1 << (32 - shift) slots,
+     n taken, never so many that a byte's 32 have no room. 0: the tables, whole */
+  SideSlot *map;
   uint32_t h[4];
-  int32_t bits, e, ml;
+  int32_t bits, e, ml, shift, n;
 } SideCore;
+static inline SideSlot *side_find(SideSlot *m, int32_t shift, uint32_t key)
+{
+  const uint32_t mask = 0xFFFFFFFFu >> shift;
+  uint32_t i = key * 0x9E3779B1u >> shift;
+  while (m[i].key && m[i].key != key) i = (i + 1) & mask;
+  return m + i;
+}
+#define SIDE_AT(c, k, node) (h3((c)->h[k], node, 14) >> (32 - (c)->bits))
+#define SIDE_KEY(c, k, at) (((uint32_t)(k) << (c)->bits | (at)) + 1)
+/* n slots of one map into another, zeros; or to the tables, which are as new */
+void poa_side_move(const SideSlot *from, int32_t n, SideSlot *to, int32_t shift)
+{
+  int32_t i;
+  for (i = 0; i < n; i++)
+    if (from[i].key) *side_find(to, shift, from[i].key) = from[i];
+}
+void poa_side_flat(const SideSlot *from, int32_t n, uint32_t *const *t, int32_t bits)
+{
+  int32_t i;
+  for (i = 0; i < n; i++)
+    if (from[i].key) t[(from[i].key - 1) >> bits][(from[i].key - 1) & ((1u << bits) - 1)] = from[i].v;
+}
 static inline void side_upd(const SideCore *c, uint32_t *s, int32_t bit)
 {
   const uint32_t v = *s, n = v >> 16;
@@ -324,7 +352,7 @@ static inline void side_upd(const SideCore *c, uint32_t *s, int32_t bit)
   if (p > 65503) p = 65503;
   *s = (uint32_t)p | (n + (n < 127)) << 16;
 }
-int32_t poa_side_byte(const SideCore *c, ArCore *a, int32_t b)
+static inline __attribute__((always_inline)) int32_t side_byte(SideCore *c, ArCore *a, int32_t b, int map)
 {
   uint32_t node = 1;
   int32_t i, k;
@@ -333,7 +361,16 @@ int32_t poa_side_byte(const SideCore *c, ArCore *a, int32_t b)
     int32_t x[6], bit = b >> i & 1, eb = 0, pr, err, *w = c->w + node * 6;
     int64_t dot = 0;
     for (k = 0; k < 4; k++) {
-      s[k] = c->t[k] + (h3(c->h[k], node, 14) >> (32 - c->bits));
+      const uint32_t at = SIDE_AT(c, k, node);
+      if (map) {
+        SideSlot *q = side_find(c->map, c->shift, SIDE_KEY(c, k, at));
+        if (!q->key) {
+          q->key = SIDE_KEY(c, k, at);
+          q->v = 32768;
+          c->n++;
+        }
+        s[k] = &q->v;
+      } else s[k] = c->t[k] + at;
       x[k] = c->stretch[(*s[k] & 0xFFFF) >> 4];
     }
     x[4] = 0;
@@ -357,6 +394,8 @@ int32_t poa_side_byte(const SideCore *c, ArCore *a, int32_t b)
   }
   return (int32_t)(node - 256);
 }
+int32_t poa_side_byte(SideCore *c, ArCore *a, int32_t b)
+{ return c->map ? side_byte(c, a, b, 1) : side_byte(c, a, b, 0); }
 /* up to n more bytes b, in a run of them that the match goes on guessing (c as poa_side_byte would have it for
    each: the same contexts, e = b): the same bits and the same models as that many calls of poa_side_byte, once
    these have nothing left to learn from another b. Every counter stays as it is; the weights only go on in a
@@ -373,10 +412,16 @@ int32_t poa_side_run(const SideCore *c, ArCore *a, int32_t b, int32_t n)
     uint32_t v;
     int64_t dot = 0;
     for (k = 0; k < 4; k++) {
-      const uint32_t *s = c->t[k] + (h3(c->h[k], node, 14) >> (32 - c->bits));
-      v = *s;
+      const uint32_t at = SIDE_AT(c, k, node);
+      uint32_t was;
+      if (c->map) {
+        const SideSlot *q = side_find(c->map, c->shift, SIDE_KEY(c, k, at));
+        if (!q->key) return 0;
+        was = q->v;
+      } else was = c->t[k][at];
+      v = was;
       side_upd(c, &v, bit);
-      if (v != *s) return 0;
+      if (v != was) return 0;
       x[k] = c->stretch[(v & 0xFFFF) >> 4];
     }
     v = *ms;

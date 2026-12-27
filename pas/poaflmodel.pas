@@ -26,7 +26,7 @@ unit poaflmodel;
 
 interface
 
-uses SysUtils, poacm, poaflac, poaflpred;
+uses SysUtils, poacm, poasysmem, poaflac, poaflpred;
 
 const
   FM_INPUTS = 8;
@@ -76,6 +76,7 @@ type
       stream's own, set before each frame); nil (format 3): as they are }
     Pred: TFlPred;
     constructor Create(TabBits: Integer; ANew: Boolean = False);
+    destructor Destroy; override;
     procedure Sym(C: TFlCoder; El: TFlElem; Ctx, Bits: Integer; var V: Int64); override;
     procedure Res(C: TFlCoder; var V: Int64); override;
   private
@@ -111,8 +112,9 @@ type
     SignP: array[0..2, 0..15, 0..1] of Word;
     { the match model: every residual coded, where the last FM_MATCH_MIN
       were seen before, and the match being followed }
-    Hist: array of LongInt;
-    HashPos: array of LongWord;
+    { of the system: 20 MB, of which a short file touches little }
+    Hist: PLongInt;               { [1 shl FM_HIST_BITS] }
+    HashPos: PLongWord;           { [1 shl FM_HASH_BITS] }
     HPos: LongWord;
     MatchPtr: LongWord;
     MatchLen: Integer;
@@ -166,8 +168,8 @@ begin
   FillChar(Other, SizeOf(Other), 0);
   for i := 0 to 47 do for j := 0 to 1 do for k := 0 to 3 do MantP[i][j][k] := 32768;
   for i := 0 to 2 do for j := 0 to 15 do for k := 0 to 1 do SignP[i][j][k] := 32768;
-  SetLength(Hist, 1 shl FM_HIST_BITS);
-  SetLength(HashPos, 1 shl FM_HASH_BITS);
+  Hist := PLongInt(SysZeros(4 shl FM_HIST_BITS));
+  HashPos := PLongWord(SysZeros(4 shl FM_HASH_BITS));
   HPos := 0; MatchPtr := 0; MatchLen := 0;
   for i := 0 to 15 do for j := 0 to 1 do
   begin
@@ -179,7 +181,7 @@ begin
   Fl.Other := @Other[0];
   Fl.MantP := @MantP[0][0][0]; Fl.SignP := @SignP[0][0][0];
   Fl.MBitP := @MatchBitP[0][0][0]; Fl.MSignP := @MatchSignP[0][0];
-  Fl.Hist := @Hist[0]; Fl.HashPos := @HashPos[0];
+  Fl.Hist := Hist; Fl.HashPos := HashPos;
   Fl.Shift := 32 - TabBits;
   if New then
   begin
@@ -194,6 +196,13 @@ begin
     for i := 0 to FM5_IN - 1 do F5.T[i] := @T5[i * FM5_TAB];
     F5.W := @W5[0]; F5.Mant := @M5[0];
   end;
+end;
+
+destructor TFlModel.Destroy;
+begin
+  SysRelease(PByte(Hist), 4 shl FM_HIST_BITS);
+  SysRelease(PByte(HashPos), 4 shl FM_HASH_BITS);
+  inherited Destroy;
 end;
 
 procedure TFlModel.SetSlots;
@@ -396,12 +405,7 @@ begin
     Fl.PredOrder := C.PredOrder; Fl.RiceK := C.RiceK; Fl.EscBits := C.EscBits; Fl.Pos := C.ResIdx;
     if Pred <> nil then Pred.Hand(Fl.Ps, Fl.R0, Fl.PCh, Fl.PNChan, Fl.PBs) else Fl.Ps := nil;
     { what one residual can take: at most 100 decisions, 16 bits the dearest }
-    if Ac^.Encoding and (Ac^.BufPos + 256 > Length(Ac^.Buf)) then
-      SetLength(Ac^.Buf, 2 * Length(Ac^.Buf) + 256);
-    ar.X1 := Ac^.X1; ar.X2 := Ac^.X2; ar.X := Ac^.X;
-    ar.Enc := Ord(Ac^.Encoding);
-    ar.Buf := PByte(Ac^.Buf); ar.Pos := Ac^.BufPos; ar.Len := Length(Ac^.Buf);
-    ar.Bad := 0;
+    Ac^.ToC(ar, 256);
     if New then poa_fl5_res(F5, ar, Fl, Pred.LongFilter^, V)
     else poa_fl_res(Core, ar, Fl, V);
     if ar.Bad <> 0 then raise EPoaFormat.Create('damaged stream (read past its end)');

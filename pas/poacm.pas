@@ -25,7 +25,7 @@ unit poacm;
 
 interface
 
-uses SysUtils;
+uses SysUtils, poasysmem;
 
 const
   CM_MAX_INPUTS = 16;
@@ -50,14 +50,20 @@ type
     X1, X2, X: LongWord;
     Buf: TBytes;                { encoding: output; decoding: input }
     BufPos: SizeInt;
-    procedure InitEncode;
+    Fin: SizeInt;               { decoding: how many bytes of Buf there are }
+    Want, Spare: SizeInt;       { encoding: the length expected, and what Buf has over it }
+    { room: the bytes expected, taken at once (what is not written takes no
+      memory); first: where in Buf they start }
+    procedure InitEncode(room: SizeInt = 4096; first: SizeInt = 0);
+    procedure Grow(room: SizeInt);
     procedure InitDecode(const a: TBytes; first: SizeInt);
     { this coder handed to poacore.c, with room for that many bytes, and
       taken back }
     procedure ToC(out ar: TArCore; room: SizeInt);
     procedure FromC(const ar: TArCore);
     function Code(bit: Integer; p16: Integer): Integer;   { p16 = P(bit = 1) * 65536 }
-    function Finish: TBytes;    { encoding: flushes and returns the output }
+    procedure Flush;            { encoding: the last bytes; then Buf up to BufPos is the output }
+    function Finish: TBytes;    { the same, and returns a copy of it }
   end;
 
   TCtxTable = record
@@ -315,15 +321,18 @@ begin
   if not HaveCpu then raise EPoaCpu.Create('this processor has no SSE2, which POA needs');
 end;
 
-procedure TArith.InitEncode;
+procedure TArith.InitEncode(room, first: SizeInt);
 begin
   NeedCpu;
   Encoding := True;
   X1 := 0;
   X2 := $FFFFFFFF;
-  Buf := nil;
-  SetLength(Buf, 4096);
-  BufPos := 0;
+  if room < 4096 then room := 4096;
+  Want := first + room;
+  Spare := 0;
+  if room >= 1 shl 16 then Spare := 1 shl 18;
+  Buf := RawBytes(Want + Spare);
+  BufPos := first;
 end;
 
 procedure TArith.InitDecode(const a: TBytes; first: SizeInt);
@@ -335,22 +344,39 @@ begin
   X1 := 0;
   X2 := $FFFFFFFF;
   Buf := a;
+  Fin := Length(a);
   BufPos := first;
   X := 0;
   for i := 1 to 4 do
   begin
     X := (X shl 8);
-    if BufPos < Length(Buf) then X := X or Buf[BufPos];
+    if BufPos < Fin then X := X or Buf[BufPos];
     Inc(BufPos);
   end;
 end;
 
+{ Longer: the models ask for the most a step may take, often far more than it
+  does. That goes on top of the length expected, and as soon as it is known,
+  when there is little to copy. }
+procedure TArith.Grow(room: SizeInt);
+var
+  b: TBytes;
+begin
+  if room > Spare then Spare := 2 * room;
+  if BufPos + room > Want + Spare then Want := 2 * Want;
+  if BufPos > Want then Want := BufPos;
+  b := RawBytes(Want + Spare);
+  Move(Buf[0], b[0], BufPos);
+  Buf := b;
+end;
+
 procedure TArith.ToC(out ar: TArCore; room: SizeInt);
 begin
-  if Encoding and (BufPos + room > Length(Buf)) then SetLength(Buf, 2 * Length(Buf) + room);
+  if Encoding and ((room > Spare) or (BufPos + room > Length(Buf))) then Grow(room);
   ar.X1 := X1; ar.X2 := X2; ar.X := X;
   ar.Enc := Ord(Encoding);
-  ar.Buf := PByte(Buf); ar.Pos := BufPos; ar.Len := Length(Buf);
+  ar.Buf := PByte(Buf); ar.Pos := BufPos;
+  if Encoding then ar.Len := Length(Buf) else ar.Len := Fin;
   ar.Bad := 0;
 end;
 
@@ -383,19 +409,19 @@ begin
   begin
     if Encoding then
     begin
-      if BufPos >= Length(Buf) then SetLength(Buf, Length(Buf) * 2);
+      if BufPos >= Length(Buf) then Grow(16);
       Buf[BufPos] := X2 shr 24;
       Inc(BufPos);
     end
     else
     begin
       X := (X shl 8);
-      if BufPos < Length(Buf) then X := X or Buf[BufPos];
+      if BufPos < Fin then X := X or Buf[BufPos];
       Inc(BufPos);
       { a coded stream is read at most 4 bytes past its end (the decoder
         reads 4 ahead of the encoder): past that, damage, which would
         otherwise go on decoding from zeros up to the output's cap }
-      if BufPos > Length(Buf) + 8 then
+      if BufPos > Fin + 8 then
         raise EPoaFormat.Create('damaged stream (read past its end)');
     end;
     X1 := X1 shl 8;
@@ -403,17 +429,22 @@ begin
   end;
 end;
 
-function TArith.Finish: TBytes;
+procedure TArith.Flush;
 var
   i: Integer;
 begin
   { four bytes of X1 pin the final interval }
   for i := 0 to 3 do
   begin
-    if BufPos >= Length(Buf) then SetLength(Buf, Length(Buf) * 2);
+    if BufPos >= Length(Buf) then Grow(16);
     Buf[BufPos] := (X1 shr (24 - 8 * i)) and $FF;
     Inc(BufPos);
   end;
+end;
+
+function TArith.Finish: TBytes;
+begin
+  Flush;
   Result := Copy(Buf, 0, BufPos);
 end;
 

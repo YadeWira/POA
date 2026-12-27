@@ -6,7 +6,7 @@ unit poafl6;
 
 interface
 
-uses SysUtils, poacm;
+uses SysUtils, poacm, poasysmem;
 
 type
   TFl6 = class
@@ -28,8 +28,8 @@ type
     procedure Last(out Num: Int64; out Block: LongInt);
     procedure SetLast(Num: Int64; Block: LongInt);
   private
-    Mem, HistMem: Pointer;
-    S: Pointer;
+    HistMem, S: Pointer;
+    Size, HistSize: SizeInt;
     procedure Room;
   end;
 
@@ -44,7 +44,8 @@ procedure poa_fl6_samples(s: Pointer; var a: TArCore); cdecl; external;
 function poa_fl6_zeros(s: Pointer): LongInt; cdecl; external;
 function poa_fl6_few(s: Pointer; h: PWord): LongInt; cdecl; external;
 function poa_fl6_hist(s: Pointer): Int64; cdecl; external;
-procedure poa_fl6_sethist(s: Pointer; p: Pointer; bytes: Int64); cdecl; external;
+function poa_fl6_histmost(s: Pointer): Int64; cdecl; external;
+procedure poa_fl6_sethist(s: Pointer; p: Pointer; bytes, apart: Int64); cdecl; external;
 procedure poa_fl6_last(s: Pointer; out num: Int64; out bs: LongInt); cdecl; external;
 procedure poa_fl6_setlast(s: Pointer; num: Int64; bs: LongInt); cdecl; external;
 function poa_fl6_most(s: Pointer): Int64; cdecl; external;
@@ -56,15 +57,16 @@ begin
   inherited Create;
   Channels := AChannels;
   Bps := ABps;
-  Mem := AllocMem(poa_fl6_size(AChannels) + 64);
-  S := Align(Mem, 64);
+  { of the system: most of it is room for blocks of 65535 samples }
+  Size := poa_fl6_size(AChannels);
+  S := SysZeros(Size);
   poa_fl6_init(S, AChannels, ABps);
 end;
 
 destructor TFl6.Destroy;
 begin
-  FreeMem(HistMem);
-  FreeMem(Mem);
+  SysRelease(HistMem, HistSize);
+  SysRelease(S, Size);
   inherited Destroy;
 end;
 
@@ -80,14 +82,25 @@ begin
 end;
 
 procedure TFl6.Room;
-var n: Int64; p: Pointer;
+var n: Int64; {$ifndef CPU64}p: Pointer;{$endif}
 begin
   n := poa_fl6_hist(S);
   if n = 0 then Exit;
-  p := AllocMem(n);
-  poa_fl6_sethist(S, p, n);
-  FreeMem(HistMem);
+{$ifdef CPU64}
+  { there is address space: the most it may have, and no copies }
+  if HistMem = nil then
+  begin
+    HistSize := poa_fl6_histmost(S);
+    HistMem := SysZeros(HistSize);
+  end;
+  poa_fl6_sethist(S, HistMem, n, HistSize);
+{$else}
+  p := SysZeros(n);
+  poa_fl6_sethist(S, p, n, 0);
+  SysRelease(HistMem, HistSize);
   HistMem := p;
+  HistSize := n;
+{$endif}
 end;
 
 procedure TFl6.Encode(var Ac: TArith);

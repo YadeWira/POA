@@ -12,14 +12,14 @@ unit poath6;
 
 interface
 
-uses SysUtils, poacm;
+uses SysUtils, poacm, poasysmem;
 
 type
   { one stream's reader, model and pictures }
   TTh6 = class
   private
-    HeadBuf, MemBuf: Pointer;
     Head, Mem: PByte;
+    MemSize: SizeInt;
     Room: LongInt;                { the most bytes the frame checked takes coded }
   public
     Out: array of Byte;           { the frame Decode wrote }
@@ -49,11 +49,6 @@ procedure poa_t6_start(head, mem: PByte; bits: LongInt); cdecl; external;
 function poa_t6_check(head, p: PByte; len: LongInt; o: PByte; cap: LongInt): LongInt; cdecl; external;
 function poa_t6_code(head: PByte; var a: TArCore; o: PByte; cap: LongInt): LongInt; cdecl; external;
 
-function Align64(p: Pointer): PByte;
-begin
-  Result := PByte((PtrUInt(p) + 63) and not PtrUInt(63));
-end;
-
 constructor TTh6.Create(const id, su: TBytes; bits: Integer);
 var
   n: Int64;
@@ -62,20 +57,19 @@ begin
   if (Length(id) = 0) or (Length(su) = 0) then Exit;
   if bits < 12 then bits := 12;
   if bits > 16 then bits := 16;
-  HeadBuf := AllocMem(poa_t6_head + 64);
-  Head := Align64(HeadBuf);
+  Head := SysZeros(poa_t6_head);
   n := poa_t6_setup(Head, @id[0], Length(id), @su[0], Length(su), bits);
   if n <= 0 then Exit;
-  MemBuf := AllocMem(n + 64);
-  Mem := Align64(MemBuf);
+  Mem := SysZeros(n);
+  MemSize := n;
   poa_t6_start(Head, Mem, bits);
   Ready := True;
 end;
 
 destructor TTh6.Destroy;
 begin
-  if MemBuf <> nil then FreeMem(MemBuf);
-  if HeadBuf <> nil then FreeMem(HeadBuf);
+  SysRelease(Mem, MemSize);
+  SysRelease(Head, poa_t6_head);
   inherited Destroy;
 end;
 

@@ -919,13 +919,21 @@ static void fl6_stack(Fl6Work *wk, Fl6Stack *t)
 
 /* the repeats' buffer: the bytes it should have for the frame at hand, or 0
    when it is large enough; then the new one, of zeros, the old one's words
-   kept */
+   kept. Its parts are `apart` bytes in all, or `bytes` if 0: with the most from
+   the start (memory not touched is not taken), they grow where they are */
+FL6_IN int64_t poa_fl6_histmost(const Fl6 *s) /* the bytes it may come to have */
+{
+  const int64_t w = 4 * (s->narrow ? s->ngroup : s->nchan);
+  int64_t most = 1 << FL6_HB;
+  while (most * w > FL6_HMAX) most >>= 1;
+  return most * w;
+}
 FL6_IN int64_t poa_fl6_hist(const Fl6 *s)
 {
   const int64_t w = 4 * (s->narrow ? s->ngroup : s->nchan);
-  int64_t n = s->g[0].hm ? (int64_t)s->g[0].hm + 1 : 0, m = n ? n : 65536, at = 0, most = 1 << FL6_HB;
+  int64_t n = s->g[0].hm ? (int64_t)s->g[0].hm + 1 : 0, m = n ? n : 65536, at = 0,
+          most = fl6_sdiv(poa_fl6_histmost(s), (int32_t)w);
   int32_t j;
-  while (most * w > FL6_HMAX) most >>= 1;
   for (j = 0; j < s->ngroup; j++)
     if (s->g[j].hp > at) at = s->g[j].hp;
   at += s->fr.bs;
@@ -934,14 +942,16 @@ FL6_IN int64_t poa_fl6_hist(const Fl6 *s)
   if (m > most) m = most;
   return m * w;
 }
-FL6_IN void poa_fl6_sethist(Fl6 *s, int32_t *p, int64_t bytes)
+FL6_IN void poa_fl6_sethist(Fl6 *s, int32_t *p, int64_t bytes, int64_t apart)
 {
-  int64_t n = fl6_sdiv(bytes >> 2, s->narrow ? s->ngroup : s->nchan), i;
+  const int32_t w = s->narrow ? s->ngroup : s->nchan;
+  const int64_t n = fl6_sdiv(bytes >> 2, w), d = apart ? fl6_sdiv(apart >> 2, w) : n;
+  int64_t i;
   int32_t j, c;
   for (j = 0; j < s->ngroup; j++) {
     Fl6Group *g = &s->g[j];
-    for (c = 0; c < (s->narrow ? 1 : g->nc); c++, p += n) {
-      if (g->hm)
+    for (c = 0; c < (s->narrow ? 1 : g->nc); c++, p += d) {
+      if (g->hm && g->hist[c] != p)
         for (i = 0; i <= g->hm; i++) p[i] = g->hist[c][i];
       g->hist[c] = p;
     }

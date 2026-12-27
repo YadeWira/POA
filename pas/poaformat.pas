@@ -101,6 +101,11 @@ function PoaEncodeVerified(const a: TBytes; out st: TPoaStats; out verified: Boo
   checks the size and the BLAKE3 stored in the header. }
 function PoaDecode(const c: TBytes): TBytes;
 
+{ Decodes the .poa c and compares what comes, as it comes, with the file a:
+  what PoaDecode and a comparison would say, without a second copy of the
+  file. Raises EPoaFormat when it is not a. }
+procedure PoaCheck(const c, a: TBytes);
+
 function PoaIsPoa(const c: TBytes): Boolean;
 
 { What the stream decodes to, without checking the size or the BLAKE3 the
@@ -146,14 +151,49 @@ const
 type
   TPacket = TBytes;
 
+  { where a packet is (TPackets) }
+  TPacketAt = record
+    Pos: SizeInt;
+    Len: LongWord;
+    Page: LongInt;              { in the file: the page it starts in; -1, no pages }
+  end;
+
+  { reading one, from its start on }
+  TPacketRead = record
+    Pos, Left: SizeInt;         { bytes that follow each other from Pos on }
+    Page: LongInt;
+  end;
+
+  { The packets' bytes. Encoding, or checking against the file: where they
+    are in it, no copy. Decoding: one after the other in blocks from the
+    system, each given back once the pages have taken all of it. }
+  TPackets = class
+  private
+    A: TBytes;
+    Pages: array of TOggMark;
+    Next: array of LongInt;     { of each page, the next one of its stream; -1 none }
+    Blocks: array of PByte;
+    Unread: array of LongInt;
+    Used: SizeInt;
+  public
+    Giving: Boolean;            { what is read is not needed again }
+    destructor Destroy; override;
+    procedure Start(const p: TPacketAt; out r: TPacketRead);
+    procedure Read(var r: TPacketRead; dst: PByte; n: SizeInt);
+    function Get(const p: TPacketAt): TPacket;
+    function Same(const p: TPacketAt; const pk: TPacket): Boolean;
+    procedure Add(const pk: TPacket; out p: TPacketAt);
+  end;
+
   TStreamInfo = record
     Serial: LongWord;
     Codec: TOggCodec;
-    Pk: array of TPacket;
+    Pk: array of TPacketAt;
     NPk: SizeInt;
     Open: Boolean;
-    Dur: array of Int64;        { samples each packet adds (Vorbis), 0 if unknown }
+    Dur: array of Word;         { Vorbis: samples each packet adds, 0 if unknown }
   end;
+  TStreamArray = array of TStreamInfo;
 
   { Per-stream state shared by encoder and decoder. }
   TCodecState = record
@@ -193,7 +233,14 @@ type
     Fl6Stream: Integer;         { ...and the stream it is at }
     FlC: TFlCoder;              { the FLAC reader, set to each stream's STREAMINFO }
     FlStream: Integer;          { the stream FlC predicts frame numbers for }
-    Streams: array of TStreamInfo;
+    Streams: TStreamArray;
+    Packets: TPackets;
+    Shared: Boolean;              { they are not the coder's to free }
+    { checking: the file, and its streams as Split has them. What is decoded is
+      compared with them and not kept }
+    Check: Boolean;
+    Orig: TBytes;
+    OrigStreams: TStreamArray;
     States: array of TCodecState;
     Stats: TPoaStats;
     TabBits: Integer;
@@ -220,6 +267,7 @@ type
     constructor Create(size: QWord; aPlugin: Boolean = False);
     destructor Destroy; override;
     procedure CodeStreams;
+    procedure DropModels;
     procedure Step;
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
@@ -244,6 +292,123 @@ type
     function Num(v: QWord; ctx: Integer; hi: QWord): QWord;
     function FlacCoder(k: Integer): TFlCoder;
   end;
+
+{ ---- the packets ---- }
+
+const
+  BLOCK_BITS = 18;
+  BLOCK = 1 shl BLOCK_BITS;
+
+destructor TPackets.Destroy;
+var i: SizeInt;
+begin
+  for i := 0 to High(Blocks) do SysRelease(Blocks[i], BLOCK);
+  inherited Destroy;
+end;
+
+procedure TPackets.Start(const p: TPacketAt; out r: TPacketRead);
+begin
+  r.Pos := p.Pos;
+  r.Page := p.Page;
+  r.Left := p.Len;
+  if (r.Page < 0) or (r.Left = 0) then Exit;
+  r.Left := Pages[r.Page].Pos + Pages[r.Page].Size - r.Pos;
+end;
+
+{ the next n bytes, no more than the packet has; dst nil: past them }
+procedure TPackets.Read(var r: TPacketRead; dst: PByte; n: SizeInt);
+var m, b: SizeInt; src: PByte;
+begin
+  while n > 0 do
+  begin
+    if A = nil then
+    begin
+      b := r.Pos shr BLOCK_BITS;
+      m := BLOCK - (r.Pos and (BLOCK - 1));
+      src := Blocks[b] + (r.Pos and (BLOCK - 1));
+    end
+    else
+    begin
+      while r.Left = 0 do
+      begin
+        r.Page := Next[r.Page];
+        { past its header and its lacing }
+        r.Pos := Pages[r.Page].Pos + OGG_HDR + A[Pages[r.Page].Pos + OGG_HDR - 1];
+        r.Left := Pages[r.Page].Pos + Pages[r.Page].Size - r.Pos;
+      end;
+      m := r.Left;
+      src := @A[r.Pos];
+    end;
+    if m > n then m := n;
+    if dst <> nil then
+    begin
+      Move(src^, dst^, m);
+      Inc(dst, m);
+    end;
+    if A <> nil then Dec(r.Left, m)
+    else if Giving then
+    begin
+      Dec(Unread[b], m);
+      if Unread[b] = 0 then
+      begin
+        SysRelease(Blocks[b], BLOCK);
+        Blocks[b] := nil;
+      end;
+    end;
+    Inc(r.Pos, m);
+    Dec(n, m);
+  end;
+end;
+
+function TPackets.Get(const p: TPacketAt): TPacket;
+var r: TPacketRead;
+begin
+  Result := nil;
+  SetLength(Result, p.Len);
+  if p.Len = 0 then Exit;
+  Start(p, r);
+  Read(r, @Result[0], p.Len);
+end;
+
+function TPackets.Same(const p: TPacketAt; const pk: TPacket): Boolean;
+var r: TPacketRead; b: TPacket;
+begin
+  if p.Len <> Length(pk) then Exit(False);
+  if p.Len = 0 then Exit(True);
+  { most are in one piece }
+  if A <> nil then
+  begin
+    Start(p, r);
+    if r.Left >= p.Len then Exit(CompareByte(A[p.Pos], pk[0], p.Len) = 0);
+  end;
+  b := Get(p);
+  Result := CompareByte(b[0], pk[0], p.Len) = 0;
+end;
+
+procedure TPackets.Add(const pk: TPacket; out p: TPacketAt);
+var i, m, b: SizeInt;
+begin
+  p.Pos := Used;
+  p.Len := Length(pk);
+  p.Page := -1;
+  i := 0;
+  while i < Length(pk) do
+  begin
+    b := Used shr BLOCK_BITS;
+    if b > High(Blocks) then
+    begin
+      if b >= Length(Unread) then SetLength(Unread, 2 * b + 8);
+      SetLength(Blocks, b + 1);
+      Blocks[b] := SysZeros(BLOCK);
+    end;
+    m := BLOCK - (Used and (BLOCK - 1));
+    if m > Length(pk) - i then m := Length(pk) - i;
+    Move(pk[i], Blocks[b][Used and (BLOCK - 1)], m);
+    Inc(Unread[b], m);
+    Inc(Used, m);
+    Inc(i, m);
+  end;
+end;
 
 { ---- the coder ---- }
 
@@ -270,30 +435,39 @@ begin
   Budget := High(QWord);
 end;
 
-destructor TCoder.Destroy;
+{ what only the packets need: before the pages, which take the output's
+  memory }
+procedure TCoder.DropModels;
 var k: SizeInt;
 begin
-  Tc.Free;
-  T6.Free;
-  V6.Free;
-  SpxC.Free;
-  SpxM.Free;
-  Sx6.Free;
-  FlC.Free;
-  FlM.Free;
-  Fl6.Free;
-  Fl6Was.Free;
+  FreeAndNil(Tc);
+  FreeAndNil(T6);
+  FreeAndNil(V6);
+  FreeAndNil(SpxC);
+  FreeAndNil(SpxM);
+  FreeAndNil(Sx6);
+  FreeAndNil(FlC);
+  FreeAndNil(FlM);
+  FreeAndNil(Fl6);
+  FreeAndNil(Fl6Was);
   for k := 0 to High(States) do
   begin
     States[k].Th.Free;
     States[k].FlPred.Free;
   end;
-  Tm.Free;
+  States := nil;
+  FreeAndNil(Tm);
+  FreeAndNil(Vm);
+  FreeAndNil(VmSrc);
+  FreeAndNil(Om);
+  FreeAndNil(Oc);
+end;
+
+destructor TCoder.Destroy;
+begin
+  DropModels;
   Side.Free;
-  Vm.Free;
-  VmSrc.Free;
-  Om.Free;
-  Oc.Free;
+  if not Shared then Packets.Free;
   inherited Destroy;
 end;
 
@@ -997,8 +1171,7 @@ begin
   if Ac.Encoding and (Length(pk) > 0) then
   begin
     j := States[k].Seen[PacketHash(pk) and (OPUS_SEEN - 1)];
-    if (j >= 0) and (Length(Streams[k].Pk[j]) = Length(pk)) and
-       CompareMem(@Streams[k].Pk[j][0], @pk[0], Length(pk)) then back := idx - j;
+    if (j >= 0) and Packets.Same(Streams[k].Pk[j], pk) then back := idx - j;
   end;
   if Side.CodeFlag(Ac, Ord(back > 0), 204) <> 0 then
   begin
@@ -1006,7 +1179,7 @@ begin
     if not Ac.Encoding then
     begin
       if (back < 1) or (back > idx - 2) then raise EPoaFormat.Create('damaged stream (Opus repeat)');
-      pk := Copy(Streams[k].Pk[idx - back]);
+      pk := Packets.Get(Streams[k].Pk[idx - back]);
       if QWord(Length(pk)) > Budget then raise EPoaFormat.Create('damaged stream (Opus repeat)');
       Dec(Budget, Length(pk));
     end;
@@ -1020,6 +1193,7 @@ procedure TCoder.CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
 var
   kind, salt: Integer;
   covers: TCovers;
+  whole: TPacket;
   withCovers, flacCovers: Boolean;
   vp: TVbPacket;
   i, n, tailBits, used: SizeInt;
@@ -1130,6 +1304,14 @@ begin
   if (Streams[k].Codec = ocVorbis) and s^.HaveSetup and (Format >= 6) and not Plugin and Vorbis6(k).Ready then
   begin
     NeedFormat := 6;
+    { V6 has its own: of the older reader's setup only the modes are used }
+    if (s^.Books <> nil) and (Vm = nil) then
+    begin
+      s^.Books := nil;
+      s^.Floors := nil;
+      s^.Residues := nil;
+      s^.Mappings := nil;
+    end;
     if Ac.Encoding and (Length(pk) > 0) and V6.Check(pk) then kind := KIND_VORBIS;
     if Side.CodeFlag(Ac, kind, 1) <> 0 then
     begin
@@ -1212,6 +1394,7 @@ begin
     begin
       if flacCovers then NeedFormat := Max(NeedFormat, 5);
       CodeCovers(pk, covers, flacCovers);
+      whole := pk;
       if Ac.Encoding and (Length(covers) > 0) then pk := CoverStrip(pk, covers);
     end;
     n := Num(Length(pk), 3 + Ord(Streams[k].Codec) * 4, QWord(High(n)));
@@ -1226,7 +1409,7 @@ begin
     if Length(covers) > 0 then
     begin
       if Ac.Encoding then
-        pk := Streams[k].Pk[idx]       { the packet as it was }
+        pk := whole                    { the packet as it was }
       else
         try
           pk := CoverSplice(pk, covers);
@@ -1253,8 +1436,11 @@ end;
 procedure TCoder.Step;
 begin
   if Pipe = nil then Exit;
-  if Ac.Encoding then Pipe.Wrote(Ac.Buf, Ac.BufPos) else Pipe.Need(Ac.Buf);
+  if Ac.Encoding then Pipe.Wrote(Ac.Buf, Ac.BufPos) else Pipe.Need(Ac.Buf, Ac.Fin);
 end;
+
+const
+  OTHER = 'it decodes to other bytes';
 
 procedure TCoder.CodeStreams;
 var
@@ -1262,6 +1448,7 @@ var
   pk: TPacket;
   total: SizeInt;
   cv, pkSum: QWord;
+  last: array[TOggCodec] of SizeInt;    { each codec's last stream }
 begin
   pkSum := 0;
   Step;
@@ -1269,6 +1456,7 @@ begin
   if not Ac.Encoding then
   begin
     if (total > 1 shl 20) or (QWord(total) > OutCap) then raise EPoaFormat.Create('damaged stream (streams)');
+    if Check and (total <> Length(OrigStreams)) then raise EPoaFormat.Create(OTHER);
     SetLength(Streams, total);
   end;
   SetLength(States, Length(Streams));
@@ -1285,24 +1473,41 @@ begin
         { a packet takes a lacing byte of the output at least }
         Inc(pkSum, QWord(NPk));
         if (NPk > 1 shl 28) or (pkSum > OutCap) then raise EPoaFormat.Create('damaged stream (packets)');
-        SetLength(Pk, NPk);
+        if not Check then SetLength(Pk, NPk)
+        else if NPk = OrigStreams[k].NPk then Pk := OrigStreams[k].Pk
+        else raise EPoaFormat.Create(OTHER);
       end;
       Open := Side.CodeFlag(Ac, Ord(Open), 8) <> 0;
-      SetLength(Dur, NPk);
+      if Codec = ocVorbis then SetLength(Dur, NPk);
       States[k] := Default(TCodecState);
     end;
+  for k := 0 to High(Streams) do last[Streams[k].Codec] := k;
   for k := 0 to High(Streams) do
   begin
     for i := 0 to Streams[k].NPk - 1 do
     begin
       Step;
-      pk := Streams[k].Pk[i];
+      if Ac.Encoding then pk := Packets.Get(Streams[k].Pk[i]) else pk := nil;
       CodePacket(k, pk, i);
-      Streams[k].Pk[i] := pk;
+      if Check then
+      begin
+        if not Packets.Same(Streams[k].Pk[i], pk) then raise EPoaFormat.Create(OTHER);
+      end
+      else if not Ac.Encoding then Packets.Add(pk, Streams[k].Pk[i]);
     end;
     { a long chain: its setups are not kept (the older model may still look
       at the last one it had) }
     if Vm = nil then States[k].Vs := Default(TVorbisSetup);
+    { nor a model no later stream goes on with (Vorbis's is kept for the next
+      file: poavb6) }
+    FreeAndNil(T6);
+    if last[Streams[k].Codec] = k then
+      case Streams[k].Codec of
+        ocTheora: begin FreeAndNil(Tc); FreeAndNil(Tm); end;
+        ocOpus: begin FreeAndNil(Oc); FreeAndNil(Om); end;
+        ocSpeex: begin FreeAndNil(Sx6); FreeAndNil(SpxC); FreeAndNil(SpxM); end;
+        ocFlac: begin FreeAndNil(Fl6); FreeAndNil(Fl6Was); FreeAndNil(FlC); FreeAndNil(FlM); end;
+      end;
     States[k].VbId := nil;
     States[k].VbSu := nil;
   end;
@@ -1310,22 +1515,29 @@ end;
 
 { ---- splitting a file into streams ---- }
 
-type
-  TStreamArray = array of TStreamInfo;
-
-function Split(const a: TBytes; const sc: TOggScan; out pageStream: TIntArray): TStreamArray;
+{ st's packets: where they are in a, for pks }
+function Split(const a: TBytes; const sc: TOggScan; out pageStream: TIntArray; pks: TPackets): TStreamArray;
 var
-  i, j, k, seg, pos, n: SizeInt;
-  cur: array of TBytes;
+  i, j, k, seg, at, n: SizeInt;
+  cur: array of TPacketAt;
+  last: array of LongInt;       { each stream's last page so far }
   open: array of Boolean;
+  pg: TOggPage;
 begin
+  pks.A := a;
+  pks.Pages := sc.Pages;
+  SetLength(pks.Next, Length(sc.Pages));
+  last := nil;
   Result := nil;
   cur := nil;
   open := nil;
   pageStream := nil;
   SetLength(pageStream, Length(sc.Pages));
   for i := 0 to High(sc.Pages) do
-    with sc.Pages[i] do
+  begin
+    OggPage(a, sc.Pages[i], pg);
+    pks.Next[i] := -1;
+    with pg do
     begin
       k := -1;
       for j := High(Result) downto 0 do
@@ -1336,35 +1548,38 @@ begin
         SetLength(Result, k + 1);
         SetLength(cur, k + 1);
         SetLength(open, k + 1);
+        SetLength(last, k + 1);
         Result[k] := Default(TStreamInfo);
         Result[k].Serial := Serial;
-        cur[k] := nil;
         open[k] := False;
-      end;
+      end
+      else pks.Next[last[k]] := i;
+      last[k] := i;
       pageStream[i] := k;
-      pos := DataPos;
+      at := DataPos;
       for seg := 0 to NSeg - 1 do
       begin
-        if Lacing[seg] > 0 then
+        if not open[k] then
         begin
-          j := Length(cur[k]);
-          SetLength(cur[k], j + Lacing[seg]);
-          Move(a[pos], cur[k][j], Lacing[seg]);
-          Inc(pos, Lacing[seg]);
+          cur[k].Pos := at;
+          cur[k].Len := 0;
+          cur[k].Page := i;
         end;
+        Inc(cur[k].Len, Lacing[seg]);
+        Inc(at, Lacing[seg]);
         if Lacing[seg] < 255 then
         begin
           n := Result[k].NPk;
           if n >= Length(Result[k].Pk) then SetLength(Result[k].Pk, 2 * n + 16);
           Result[k].Pk[n] := cur[k];
           Inc(Result[k].NPk);
-          cur[k] := nil;
           open[k] := False;
         end
         else
           open[k] := True;
       end;
     end;
+  end;
   for k := 0 to High(Result) do
   begin
     if open[k] then
@@ -1377,7 +1592,7 @@ begin
     end;
     SetLength(Result[k].Pk, Result[k].NPk);
     if Result[k].NPk > 0 then
-      Result[k].Codec := OggIdentify(Result[k].Pk[0]);
+      Result[k].Codec := OggIdentify(pks.Get(Result[k].Pk[0]));
   end;
 end;
 
@@ -1387,6 +1602,7 @@ type
   TCursor = record
     Pk: SizeInt;                { current packet }
     Off: SizeInt;               { bytes of it already in pages }
+    From: TPacketRead;
     Seq: LongWord;
     Pages: SizeInt;
     LastGran: QWord;
@@ -1404,9 +1620,9 @@ function UnZigZag(z: QWord): QWord; begin Result := (z shr 1) xor QWord(-Int64(z
 {$pop}
 
 { Lacing of the next page with nseg segments, from the stream's packets;
-  advances the cursor. Returns the data length and how many packets end
+  advances the cursor; data, unless pks is nil. Returns the data length and how many packets end
   on the page; False if the packets run out. }
-function NextLacing(const s: TStreamInfo; var c: TCursor; nseg: Integer;
+function NextLacing(pks: TPackets; const s: TStreamInfo; var c: TCursor; nseg: Integer;
   var lac: array of Byte; var data: TBytes; out dataLen: SizeInt; out ended: SizeInt;
   out durSum: Int64): Boolean;
 var
@@ -1419,10 +1635,14 @@ begin
   for i := 0 to nseg - 1 do
   begin
     if c.Pk >= s.NPk then Exit(False);
-    rem := Length(s.Pk[c.Pk]) - c.Off;
+    rem := SizeInt(s.Pk[c.Pk].Len) - c.Off;
     if rem >= 255 then n := 255 else n := rem;
-    if dataLen + n > Length(data) then SetLength(data, 2 * Length(data) + 256 * 255);
-    if n > 0 then Move(s.Pk[c.Pk][c.Off], data[dataLen], n);
+    if (pks <> nil) and (n > 0) then
+    begin
+      if c.Off = 0 then pks.Start(s.Pk[c.Pk], c.From);
+      if dataLen + n > Length(data) then SetLength(data, 2 * Length(data) + 256 * 255);
+      pks.Read(c.From, @data[dataLen], n);
+    end;
     Inc(dataLen, n);
     if rem >= 255 then
     begin
@@ -1432,7 +1652,7 @@ begin
     else
     begin
       lac[i] := rem;
-      Inc(durSum, s.Dur[c.Pk]);
+      if s.Dur <> nil then Inc(durSum, s.Dur[c.Pk]);
       Inc(ended);
       Inc(c.Pk);
       c.Off := 0;
@@ -1458,12 +1678,20 @@ var
   lac: array[0..254] of Byte;
   enc: Boolean;
   page, data: TBytes;
+  pks: TPackets;
 
   procedure Emit(const b: TBytes; first, n: SizeInt);
   begin
     if n = 0 then Exit;
     if not enc and (QWord(outLen) + QWord(n) > cd.OutCap) then
       raise EPoaFormat.Create('damaged: longer than its declared size');
+    if cd.Check then
+    begin
+      if (n > Length(cd.Orig) - outLen) or (CompareByte(b[first], cd.Orig[outLen], n) <> 0) then
+        raise EPoaFormat.Create(OTHER);
+      Inc(outLen, n);
+      Exit;
+    end;
     while outLen + n > Length(outb) do SetLength(outb, 2 * Length(outb) + n);
     Move(b[first], outb[outLen], n);
     Inc(outLen, n);
@@ -1472,6 +1700,8 @@ var
 begin
   enc := cd.Ac.Encoding;
   data := nil;
+  pks := nil;
+  if not enc then pks := cd.Packets;
   with cd do
   begin
     SetLength(cur, Length(Streams));
@@ -1510,7 +1740,7 @@ begin
       Inc(Stats.Pages);
       if enc then
       begin
-        pg := sc.Pages[sc.Items[it].Index];
+        OggPage(a, sc.Pages[sc.Items[it].Index], pg);
         k := pageStream[sc.Items[it].Index];
       end
       else
@@ -1534,7 +1764,7 @@ begin
       if v > 255 then raise EPoaFormat.Create('damaged stream (flags)');
       pg.HType := v xor predH;
       { lacing from the packets }
-      if not NextLacing(Streams[k], cur[k], nseg, lac, data, dataLen, ended, dur) then
+      if not NextLacing(pks, Streams[k], cur[k], nseg, lac, data, dataLen, ended, dur) then
         raise EPoaFormat.Create('damaged stream (lacing)');
       if enc then
         for j := 0 to nseg - 1 do
@@ -1658,7 +1888,7 @@ begin
 end;
 
 { A native FLAC file as one stream of packets; False when a is not one. }
-function SplitNative(const a: TBytes; out st: TStreamArray): Boolean;
+function SplitNative(const a: TBytes; out st: TStreamArray; pks: TPackets): Boolean;
 var
   cuts: TFlnCuts;
   metaEnd, frames, i, p: SizeInt;
@@ -1667,6 +1897,7 @@ begin
   cuts := FlacNativeSplit(a, metaEnd, frames);
   Result := Length(cuts) > 0;
   if not Result then Exit;
+  pks.A := a;
   SetLength(st, 1);
   st[0] := Default(TStreamInfo);
   st[0].Codec := ocFlac;
@@ -1675,15 +1906,28 @@ begin
   p := 0;
   for i := 0 to High(cuts) do
   begin
-    st[0].Pk[i] := Copy(a, p, cuts[i] - p);
+    st[0].Pk[i].Pos := p;
+    st[0].Pk[i].Len := cuts[i] - p;
+    st[0].Pk[i].Page := -1;
     p := cuts[i];
   end;
 end;
 
+type
+  { a file, for a check: with its packets }
+  TOriginal = record
+    A: TBytes;
+    Streams: TStreamArray;
+    Packets: TPackets;
+  end;
+  POriginal = ^TOriginal;
+
 { The coded stream of a file, back: what follows the header, from src's
-  byte `first` on, or from the pipe. }
+  byte `first` on, or from the pipe. Or, with orig, compared with it as it
+  comes: nil, and EPoaFormat when it is another. body, fin: the buffer it was
+  read from in the end, and the bytes there were. }
 function DecodeStream(const src: TBytes; first: SizeInt; pipe: TCodedPipe; format, flags: Byte;
-  size, cap: QWord; out body: TBytes): TBytes;
+  size, cap: QWord; orig: POriginal; out body: TBytes; out fin: SizeInt): TBytes;
 var
   cd: TCoder;
   sc: TOggScan;
@@ -1691,18 +1935,28 @@ var
   pre: QWord;
   outLen, i, n: SizeInt;
   k: Integer;
+  r: TPacketRead;
 begin
   Result := nil;
   body := nil;
+  fin := 0;
   { the tables are sized by the declared size, as the encoder's were }
   pre := size;
   if pre > cap then pre := cap;
-  SetLength(Result, pre);
   outLen := 0;
   sc.Clear;
   ps := nil;
   cd := TCoder.Create(size);
   try
+    if orig <> nil then
+    begin
+      cd.Check := True;
+      cd.Shared := True;
+      cd.Orig := orig^.A;
+      cd.OrigStreams := orig^.Streams;
+      cd.Packets := orig^.Packets;
+    end
+    else cd.Packets := TPackets.Create;
     cd.Format := format;
     cd.OutCap := cap;
     cd.Budget := cap;
@@ -1710,25 +1964,40 @@ begin
     if pipe <> nil then
     begin
       { InitDecode reads the first bytes }
-      pipe.Need(body);
-      cd.Ac.InitDecode(body, 0);
+      pipe.Need(body, fin);
+      cd.Ac.InitDecode(body, first);
+      cd.Ac.Fin := fin;
       body := nil;
       cd.Pipe := pipe;
     end
     else cd.Ac.InitDecode(src, first);
     cd.Native := flags = FLAG_NATIVE;
     cd.CodeStreams;
+    cd.DropModels;
+    if orig = nil then
+    begin
+      Result := RawBytes(pre);
+      cd.Packets.Giving := True;
+    end;
     if cd.Native then
     begin
       { the packets, one after the other }
       for k := 0 to High(cd.Streams) do
         for i := 0 to cd.Streams[k].NPk - 1 do
         begin
-          n := Length(cd.Streams[k].Pk[i]);
-          if n > Length(Result) - outLen then raise EPoaFormat.Create('damaged: longer than its declared size');
-          if n > 0 then Move(cd.Streams[k].Pk[i][0], Result[outLen], n);
+          n := cd.Streams[k].Pk[i].Len;
+          if orig <> nil then
+          begin
+            { each is what the file has there: here, that they are all of it }
+            if cd.Streams[k].Pk[i].Pos <> outLen then raise EPoaFormat.Create(OTHER);
+          end
+          else if n > Length(Result) - outLen then raise EPoaFormat.Create('damaged: longer than its declared size')
+          else if n > 0 then
+          begin
+            cd.Packets.Start(cd.Streams[k].Pk[i], r);
+            cd.Packets.Read(r, @Result[outLen], n);
+          end;
           Inc(outLen, n);
-          cd.Streams[k].Pk[i] := nil;
         end;
     end
     else
@@ -1736,13 +2005,15 @@ begin
     if pipe <> nil then
     begin
       { what is left of the stream (its last bytes) too }
-      pipe.Rest(cd.Ac.Buf);
+      pipe.Rest(cd.Ac.Buf, cd.Ac.Fin);
       body := cd.Ac.Buf;
+      fin := cd.Ac.Fin;
     end;
   finally
     cd.Free;
   end;
-  SetLength(Result, outLen);
+  if orig = nil then SetLength(Result, outLen)
+  else if outLen <> Length(orig^.A) then raise EPoaFormat.Create(OTHER);
 end;
 
 type
@@ -1751,17 +2022,17 @@ type
     Pipe: TCodedPipe;
     Fmt, Flags: Byte;
     Size: QWord;
-    Back, Body: TBytes;         { the file, and the stream it was read from }
-    Hash: THash16;
-    Good: Boolean;              { it decoded to the end }
+    Orig: TOriginal;
+    Body: TBytes;               { what it was read from, }
+    Fin: SizeInt;               { ...up to here }
+    Good: Boolean;              { it decoded to the end, and to the file }
     procedure Execute; override;
   end;
 
 procedure TCheckThread.Execute;
 begin
   try
-    Back := DecodeStream(nil, 0, Pipe, Fmt, Flags, Size, Size, Body);
-    Hash := Blake3_128(Back);
+    DecodeStream(nil, POA_HEADER, Pipe, Fmt, Flags, Size, Size, @Orig, Body, Fin);
     Good := True;
   except
     { the caller checks again on its own, and says what is wrong }
@@ -1782,6 +2053,7 @@ var
   inf: TFlInfo;
   sx: TSxSetup;
   ready: Boolean;
+  p: TPacket;
 begin
   Result := 1;
   inf := Default(TFlInfo);
@@ -1805,14 +2077,19 @@ begin
           ready := False;
           if cd.Streams[k].NPk > 1 then
             with cd.Streams[k] do
-              if cd.Native then ready := FlacNativeInfo(@Pk[0][0], Length(Pk[0]), inf)
-              else ready := FlacReadInfo(@Pk[0][0], Length(Pk[0]), inf);
+            begin
+              p := cd.Packets.Get(Pk[0]);
+              if cd.Native then ready := FlacNativeInfo(PByte(p), Length(p), inf)
+              else ready := FlacReadInfo(PByte(p), Length(p), inf);
+            end;
           if ready and (inf.Bps <= 24) then Exit(6);
         end;
       ocSpeex:
-        if (cd.Streams[k].NPk > 0) and (Length(cd.Streams[k].Pk[0]) > 0) and
-           SpeexReadHeader(@cd.Streams[k].Pk[0][0], Length(cd.Streams[k].Pk[0]), sx) and
-           (cd.Streams[k].NPk > 2 + sx.Extra) then Exit(6);
+        if (cd.Streams[k].NPk > 0) and (cd.Streams[k].Pk[0].Len > 0) then
+        begin
+          p := cd.Packets.Get(cd.Streams[k].Pk[0]);
+          if SpeexReadHeader(@p[0], Length(p), sx) and (cd.Streams[k].NPk > 2 + sx.Extra) then Exit(6);
+        end;
       ocOpus: if cd.Streams[k].NPk > 2 then Exit(6);
     end;
 end;
@@ -1823,10 +2100,11 @@ var
   cd: TCoder;
   sc: TOggScan;
   ps: TIntArray;
-  body, dummy: TBytes;
-  dl: SizeInt;
+  dummy: TBytes;
+  dl, used: SizeInt;
   h: THash16;
   fmt: Byte;
+  pks: TPackets;
   pipe: TCodedPipe;
   check: TCheckThread;
   joined: Boolean;
@@ -1835,25 +2113,33 @@ begin
   joined := False;
   pipe := nil;
   check := nil;
-  cd := TCoder.Create(Length(a));
+  { the coder does not own them: the check may outlive it }
+  pks := TPackets.Create;
+  cd := nil;
   try
+    cd := TCoder.Create(Length(a));
+    cd.Shared := True;
+    cd.Packets := pks;
     cd.Format := most;
-    cd.Native := SplitNative(a, cd.Streams);
+    cd.Native := SplitNative(a, cd.Streams, pks);
     if cd.Native then cd.NeedFormat := 5
     else
     begin
       OggScan(a, sc);
-      cd.Streams := Split(a, sc, ps);
+      cd.Streams := Split(a, sc, ps, pks);
     end;
     if beside and (Length(cd.Streams) > 0) then
     begin
-      pipe := TCodedPipe.Create;
+      pipe := TCodedPipe.Create(POA_HEADER);
       try
         check := TCheckThread.Create(True);
         check.Pipe := pipe;
         check.Fmt := Min(LikelyFormat(cd, most), most);
         if cd.Native then check.Flags := FLAG_NATIVE;
         check.Size := Length(a);
+        check.Orig.A := a;
+        check.Orig.Streams := Copy(cd.Streams);     { the encoder writes in its own }
+        check.Orig.Packets := pks;
         check.Start;
         cd.Pipe := pipe;
       except
@@ -1861,36 +2147,40 @@ begin
         on EThread do begin FreeAndNil(check); FreeAndNil(pipe); end;
       end;
     end;
-    cd.Ac.InitEncode;
+    { the header in front, so that this is the .poa }
+    cd.Ac.InitEncode(Length(a), POA_HEADER);
     cd.CodeStreams;
+    cd.DropModels;
     dummy := nil;
     dl := 0;
     if not cd.Native then CodePages(cd, a, sc, ps, dummy, dl);
-    body := cd.Ac.Finish;
-    if pipe <> nil then pipe.Close(body);
+    cd.Ac.Flush;
+    Result := cd.Ac.Buf;
+    used := cd.Ac.BufPos;
+    if pipe <> nil then pipe.Close(Result, used);
     st := cd.Stats;
     st.Native := cd.Native;
     fmt := cd.NeedFormat;
     st.Streams := Length(cd.Streams);
     FreeAndNil(cd);
-    Result := nil;
-    SetLength(Result, POA_HEADER + Length(body));
-    FillChar(Result[0], POA_HEADER, 0);
+    if used - POA_HEADER >= Length(a) then
+    begin
+      fmt := 1;         { stored: what format 1 reads as well }
+      Result := RawBytes(POA_HEADER + Length(a));
+      if Length(a) > 0 then Move(a[0], Result[POA_HEADER], Length(a));
+    end;
     Move(MAGIC[0], Result[0], 4);
     Result[4] := fmt;
     Result[5] := 0;
     if st.Native then Result[5] := FLAG_NATIVE;
-    if Length(body) >= Length(a) then
+    if used - POA_HEADER >= Length(a) then
     begin
-      body := a;
-      SetLength(Result, POA_HEADER + Length(body));
-      Result[4] := 1;   { stored: what format 1 reads as well }
+      used := Length(Result);
       Result[5] := FLAG_STORED;
     end;
     Wr64(Result, 6, Length(a));
     h := Blake3_128(a);
     Move(h[0], Result[14], 16);
-    if Length(body) > 0 then Move(body[0], Result[POA_HEADER], Length(body));
     if check <> nil then
     begin
       check.Join;
@@ -1898,12 +2188,8 @@ begin
       { the .poa handed out says what the check assumed, and holds the
         very bytes it read }
       verified := check.Good and (Result[4] = check.Fmt) and (Result[5] = check.Flags) and
-        (Rd64(Result, 6) = QWord(Length(check.Back))) and
-        (Length(check.Back) = Length(a)) and (Length(a) > 0) and
-        (CompareByte(check.Back[0], a[0], Length(a)) = 0) and
-        (CompareByte(check.Hash[0], Result[14], 16) = 0) and
-        (Length(check.Body) = Length(Result) - POA_HEADER) and (Length(check.Body) > 0) and
-        (CompareByte(check.Body[0], Result[POA_HEADER], Length(check.Body)) = 0);
+        (Length(a) > 0) and (check.Fin = used) and ((Pointer(check.Body) = Pointer(Result)) or
+        (CompareByte(check.Body[POA_HEADER], Result[POA_HEADER], used - POA_HEADER) = 0));
     end;
   finally
     cd.Free;
@@ -1918,7 +2204,10 @@ begin
       check.Free;
     end;
     pipe.Free;
+    pks.Free;
   end;
+  { nobody else has it now: cut where it is }
+  SetLength(Result, used);
 end;
 
 { Of a small file with FLAC or Speex the older models are tried as well:
@@ -1968,6 +2257,7 @@ function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
 var
   size: QWord;
   body: TBytes;
+  fin: SizeInt;
 begin
   if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
   if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) then
@@ -1981,7 +2271,7 @@ begin
     if QWord(Length(c) - POA_HEADER) > cap then raise EPoaFormat.Create('damaged: longer than its declared size');
     Exit(Copy(c, POA_HEADER, Length(c) - POA_HEADER));
   end;
-  Result := DecodeStream(c, POA_HEADER, nil, c[4], c[5], size, cap, body);
+  Result := DecodeStream(c, POA_HEADER, nil, c[4], c[5], size, cap, nil, body, fin);
 end;
 
 function PoaPluginTakes(const a: TBytes): Integer;
@@ -1991,11 +2281,17 @@ var
   st: TStreamArray;
   i: SizeInt;
   vorbis: Boolean;
+  pks: TPackets;
 begin
   OggScan(a, sc);
   if Length(sc.Pages) = 0 then Exit(0);
   Result := 2;
-  st := Split(a, sc, ps);
+  pks := TPackets.Create;
+  try
+    st := Split(a, sc, ps, pks);
+  finally
+    pks.Free;
+  end;
   vorbis := False;
   for i := 0 to High(st) do
     case st[i].Codec of
@@ -2010,17 +2306,24 @@ var
   sc: TOggScan;
   ps: TIntArray;
   st: TStreamArray;
-  k: SizeInt;
+  i, k: SizeInt;
+  pks: TPackets;
 begin
   OggScan(a, sc);
-  st := Split(a, sc, ps);
+  pks := TPackets.Create;
+  try
+  st := Split(a, sc, ps, pks);
   Result := nil;
   SetLength(Result, Length(st));
   for k := 0 to High(st) do
   begin
     Result[k].Codec := st[k].Codec;
     Result[k].NPk := st[k].NPk;
-    Result[k].Pk := st[k].Pk;
+    SetLength(Result[k].Pk, st[k].NPk);
+    for i := 0 to st[k].NPk - 1 do Result[k].Pk[i] := pks.Get(st[k].Pk[i]);
+  end;
+  finally
+    pks.Free;
   end;
 end;
 
@@ -2038,7 +2341,8 @@ begin
   cd := TCoder.Create(Length(a), True);
   try
     cd.RawAudio := rawAudio;
-    cd.Streams := Split(a, sc, ps);
+    cd.Packets := TPackets.Create;
+    cd.Streams := Split(a, sc, ps, cd.Packets);
     cd.Ac.InitEncode;
     cd.CodeStreams;
     dummy := nil;
@@ -2060,7 +2364,6 @@ var
   outLen: SizeInt;
 begin
   Result := nil;
-  SetLength(Result, size);
   outLen := 0;
   sc.Clear;
   ps := nil;
@@ -2069,8 +2372,12 @@ begin
     cd.OutCap := size;
     cd.Budget := size;
     cd.Side.MaxBytes := size;
+    cd.Packets := TPackets.Create;
     cd.Ac.InitDecode(body, 0);
     cd.CodeStreams;
+    cd.DropModels;
+    Result := RawBytes(size);
+    cd.Packets.Giving := True;
     CodePages(cd, nil, sc, ps, Result, outLen);
   finally
     cd.Free;
@@ -2091,6 +2398,49 @@ begin
   h := Blake3_128(Result);
   for i := 0 to 15 do
     if h[i] <> c[14 + i] then raise EPoaFormat.Create('damaged: BLAKE3 differs');
+end;
+
+procedure PoaCheck(const c, a: TBytes);
+var
+  h: THash16;
+  o: TOriginal;
+  sc: TOggScan;
+  ps: TIntArray;
+  body: TBytes;
+  fin: SizeInt;
+begin
+  if not PoaIsPoa(c) then raise EPoaFormat.Create('not a .poa file');
+  if Rd64(c, 6) <> QWord(Length(a)) then raise EPoaFormat.Create('damaged: size differs');
+  h := Blake3_128(a);
+  if CompareByte(h[0], c[14], 16) <> 0 then raise EPoaFormat.Create('damaged: BLAKE3 differs');
+  { stored, or a header to be refused }
+  if (c[4] < POA_FORMAT_MIN) or (c[4] > POA_FORMAT) or not (c[5] in [0, FLAG_NATIVE]) or
+     ((c[5] = FLAG_NATIVE) and (c[4] < 5)) then
+  begin
+    body := PoaDecodeData(c, Length(a));
+    if (Length(body) <> Length(a)) or ((Length(a) > 0) and (CompareByte(body[0], a[0], Length(a)) <> 0)) then
+      raise EPoaFormat.Create(OTHER);
+    Exit;
+  end;
+  o := Default(TOriginal);
+  o.A := a;
+  o.Packets := TPackets.Create;
+  try
+    if c[5] = FLAG_NATIVE then
+    begin
+      if not SplitNative(a, o.Streams, o.Packets) then raise EPoaFormat.Create(OTHER);
+    end
+    else
+    begin
+      OggScan(a, sc);
+      o.Streams := Split(a, sc, ps, o.Packets);
+      sc.Clear;
+      ps := nil;
+    end;
+    DecodeStream(c, POA_HEADER, nil, c[4], c[5], Length(a), Length(a), @o, body, fin);
+  finally
+    o.Packets.Free;
+  end;
 end;
 
 initialization
