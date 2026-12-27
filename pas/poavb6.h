@@ -1,5 +1,5 @@
 /* Format 6's Vorbis, 1 of 3: the setup header and the packets, read to their symbols (included by poacore.c;
-   poavb6m.h is the model, poavb6c.h what it codes a packet with).
+   poavb6m.h is the model, poavb6c.h what it codes a packet with, poavb6v.h its busiest part).
 
    A stream's setup, with what is worked out of it and room for the symbols of its longest packet, is one
    block of memory that the caller gives (poa_v6_setup says when it is too small). The checks are those of
@@ -39,6 +39,7 @@ typedef struct {
   uint8_t near[1024];
   int16_t *pri;
   int32_t *prioff;
+  uint32_t rc; /* 2^32 / lv, rounded up: a division of what is under 65536 */
   int32_t room; /* the most bytes a symbol takes, coded */
 } V6Book;
 typedef struct {
@@ -181,9 +182,9 @@ static inline int v6_bk_dec(const V6Book *b, V6Bits *r)
   int node = 0;
   if (r->pos + 10 <= r->end) {
     int64_t by = r->pos >> 3;
-    uint32_t v = r->d[by] | r->d[by + 1] << 8;
+    /* the third byte, or the second again when there is no need of it */
+    const uint32_t v = r->d[by] | r->d[by + 1] << 8 | (uint32_t)r->d[by + 1 + (((r->pos & 7) + 9) >> 4)] << 16;
     int f;
-    if (((r->pos & 7) + 10) > 16) v |= r->d[by + 2] << 16;
     f = b->fast[(v >> (r->pos & 7)) & 1023];
     if (f) {
       f--;
@@ -279,6 +280,7 @@ static int v6_book(V6Setup *s, V6Bits *r, V6Book *b, int64_t *left)
   }
   if (p != b->entries) return 1;
   b->grid = 1;
+  b->rc = 0xFFFFFFFFu / (uint32_t)b->lv + 1;
   V6_NEW(b->valq, 4 * (int64_t)b->lv);
   V6_NEW(b->byrank, 4 * (int64_t)b->lv);
   V6_NEW(b->rankof, 4 * (int64_t)b->lv);

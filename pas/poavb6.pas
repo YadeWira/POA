@@ -1,4 +1,4 @@
-{ Format 6's Vorbis packets: poavb6.h, poavb6m.h and poavb6c.h (in
+{ Format 6's Vorbis packets: poavb6.h, poavb6m.h, poavb6v.h and poavb6c.h (in
   poacore.c) read, model and write them whole; here, their memory and
   their calls.
 
