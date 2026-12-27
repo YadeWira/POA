@@ -100,9 +100,10 @@ begin
   ac.InitEncode;
   m := TImaModel.Create;
   try
-    { no more room than the sound takes: past it, nothing is gained }
-    ac.ToC(ar, Length(a) + 64);
-    if ar.Len > ar.Pos + Length(a) + 64 then ar.Len := ar.Pos + Length(a) + 64;
+    { no more room than the sound takes, and what poaima.h wants free before
+      each block: past it, nothing is gained }
+    ac.ToC(ar, Length(a) + 320);
+    if ar.Len > ar.Pos + Length(a) + 320 then ar.Len := ar.Pos + Length(a) + 320;
     whole := poa_im_code(m.M, ar, @a[0], Length(a), channels) <> 0;
   finally
     m.Free;
@@ -110,6 +111,7 @@ begin
   if not whole then Exit(False);
   ac.FromC(ar);
   body := ac.Finish;
+  ac.Buf := nil;
   if Length(body) + IMA_HEADER >= Length(a) then Exit(False);
   SetLength(c, IMA_HEADER + Length(body));
   c[0] := Ord('P'); c[1] := Ord('O'); c[2] := Ord('I'); c[3] := $1A;

@@ -28,7 +28,7 @@ CC=x86_64-w64-mingw32-gcc FPC="fpc -Twin64 -Px86_64" pas/lib/build.sh build/w64 
 
 | function | what it does |
 |---|---|
-| `poa_version()` | `"poa 0.7.2"` |
+| `poa_version()` | `"poa 0.8.0"` |
 | `poa_compress(in, size, &out, &out_size, threads)` | an Ogg file, or a native FLAC one (since 0.6.0) -> a `.poa` (the same format as the `poa` command), verified by decoding it back. `POA_E_NOT_TAKEN` when it is not Ogg or would not get smaller: the caller stores it its own way |
 | `poa_decompress(in, size, &out, &out_size, max_size, threads)` | a `.poa` -> the original, checked against its size and BLAKE3-128. `max_size` caps the original (0: the library's own cap, 2 GiB) |
 | `poa_filter_encode(read, ctx, write, ctx, threads)` | the filter (below) over a stream given by callbacks |
@@ -95,9 +95,11 @@ The result is not a `.poa` but a stream of its own (`pas/poaima.pas`),
 with its version, the sound's size and a hash; only `poa_ima_decompress`
 reads it, and a later version's is `POA_E_VERSION`. It is decoded and
 compared before it is given, so compressing takes twice what decoding
-does. A call takes some 16 MB and the sound twice, on the caller's thread:
-for more speed, call it from several threads, a sound each (`threads`
-changes nothing yet).
+does. A call takes some 16 MB, the sound twice and its stream, on the
+caller's thread: for more speed, call it from several threads, a sound each
+(`threads` changes nothing yet). Give `max_size` for a stream you do not
+trust: that it is damaged is known at its end, after the work of the size
+it claims, up to 2048 times its own.
 
 Measured on the 229 banks of a game (212 of one channel, 17 of two;
 24.6 MB): 59.6 % of the data, every sound back; `xz -9e` leaves 75 %. On

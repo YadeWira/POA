@@ -102,12 +102,16 @@ static void im_solve(ImM *M, ImCh *c, const ImCh *o, int32_t late)
   int32_t i, j, z, m = 1 + (c->er[IM_LS] >> 7); /* in 32 bits: no 64-bit division there without a library */
   int64_t mx = 1, g;
   m = (1 << 20) / (m > 1000 ? 1000000 : m * m); /* a block counts by how well it was guessed */
-  m += !m;
+  m = v6_clp(m, 1, 4096); /* not much more than others: a flat stretch would rule for a hundred blocks */
   for (i = 0; i <= n; i++) v[i] = c->y + IM_K - i;
   for (; i <= IM_K; i++) v[i] = o->y + IM_K - (i - n - 1) - late;
   for (i = 0; i <= IM_K; i++)
     for (j = 0; j <= i; j++) c->cv[i][j] += fl6_dot16(v[i], v[j], 64) * m - (c->cv[i][j] >> 3);
   for (i = 0; i <= IM_K; i++) mx = c->cv[i][i] > mx ? c->cv[i][i] : mx;
+  if (mx < 1024) { /* silence: what the decay leaves is no matrix to solve */
+    for (i = 0; i < IM_K; i++) c->lw[i] = 0;
+    return;
+  }
   z = __builtin_clzll((uint64_t)mx) - 4; /* mx 2^z under 2^60 */
   for (i = 0; i < IM_K; i++) {
     for (j = 0; j <= i; j++) M->a[i][j] = shs(c->cv[i + 1][j + 1], z);

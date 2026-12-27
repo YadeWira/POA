@@ -21,7 +21,7 @@ type
   TCpuPath = (cpPlain);
 
 const
-  POA_VERSION = '0.7.2';
+  POA_VERSION = '0.8.0';
   CPU_PATH_NAMES: array[TCpuPath] of string = ('plain');
   ISSUES_URL = 'https://github.com/YadeWira/POA/issues';
 

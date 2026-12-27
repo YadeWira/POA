@@ -305,7 +305,8 @@ static size_t ima_sound(unsigned char *b, int ch, int blocks, int loud) {
         int y, d, q = 0, t = st[idx[c]], e;
         v[c] -= x[c] / (c ? 90 : 60);
         x[c] += v[c];
-        y = loud ? (x[c] > 0 ? 32767 : -32768) : x[c] + ima_noise(200);
+        y = loud == 1 ? (x[c] > 0 ? 32767 : -32768) : x[c] + ima_noise(200);
+        if (loud == 2 && k % 200 >= 100) y = k % 200 < 170 ? 0 : 20000; /* silence, and a flat stretch */
         y = y > 32767 ? 32767 : y < -32768 ? -32768 : y;
         if (!s) {
           p[c] = y;
@@ -329,15 +330,15 @@ static size_t ima_sound(unsigned char *b, int ch, int blocks, int loud) {
 }
 static void ima(void) {
   /* what 0.8.0 writes for each: the streams' CRC32 */
-  static const uint32_t want[4] = {0x2DDDB351u, 0xDC2562E0u, 0xEAA81EE4u, 0xAC0042F5u};
+  static const uint32_t want[6] = {0x2DDDB351u, 0xDC2562E0u, 0xEAA81EE4u, 0xAC0042F5u, 0x5FD12B9Fu, 0x78CD8CEAu};
   unsigned char *b = malloc(80000), *h;
   void *c = 0, *o = 0;
   size_t n, cn, on, i;
   int t, r;
-  for (t = 0; t < 4; t++) {
+  for (t = 0; t < 6; t++) {
     char name[24];
     sprintf(name, "ima sound %d", t);
-    n = ima_sound(b, 1 + (t & 1), 500, t > 1);
+    n = ima_sound(b, 1 + (t & 1), 500, t >> 1);
     if (t & 1) for (i = 0; i < 7; i++) b[n++] = (unsigned char)(i * 37);
     r = poa_ima_compress(1 + (t & 1), b, n, &c, &cn, 1);
     check(r == POA_OK && cn < n, "poa_ima_compress", name);
@@ -372,6 +373,14 @@ static void ima(void) {
   for (i = 0; i < n; i++) b[i] = (unsigned char)ima_noise(127);
   check(poa_ima_compress(1, b, n, &c, &cn, 1) == POA_E_NOT_TAKEN, "poa_ima_compress, noise", "");
   for (i = 0; i < n; i += 36) b[i + 2] = b[i + 3] = 0;
+  for (i = 0; i < 400; i += i < 80 ? 1 : 13) { /* short ones of silence: smaller, or not taken; none lost */
+    unsigned char z[400] = {0};
+    r = poa_ima_compress(1 + (i & 1), z, i, &c, &cn, 1);
+    check(i >= 72 ? r == POA_OK && cn < i && poa_ima_decompress(c, cn, &o, &on, 0, 1) == POA_OK && on == i && !memcmp(o, z, i)
+                  : r == POA_OK || r == POA_E_NOT_TAKEN, "poa_ima_compress, a short one", "");
+    if (i >= 72) poa_free(o);
+    poa_free(c);
+  }
   r = poa_ima_compress(1, b, n, &c, &cn, 1); /* the headers' bytes are saved, the noise is not */
   check(r == POA_OK && cn < n && poa_ima_decompress(c, cn, &o, &on, 0, 1) == POA_OK && on == n && !memcmp(o, b, n),
         "poa_ima_compress, noise with headers", "");
@@ -381,8 +390,8 @@ static void ima(void) {
 }
 
 int main(int argc, char **argv) {
-  ima();
   setvbuf(stdout, NULL, _IONBF, 0);   /* every line out at once, even if a check hangs */
+  ima();
   printf("%s\n", poa_version());
   unsigned char *all = 0;
   size_t alln = 0, taken = 0, insum = 0, outsum = 0;

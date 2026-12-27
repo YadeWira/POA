@@ -62,7 +62,7 @@ enum {
 /* Error codes may be added; a caller treats one it does not know as an
    error, as it treats POA_E_DATA. */
 
-/* "poa 0.7.2" */
+/* "poa 0.8.0" */
 const char *POA_CALL poa_version(void);
 
 /* An Ogg file, or a native FLAC one (since 0.6.0) -> a .poa, verified by decoding it back. threads:
@@ -123,8 +123,10 @@ int POA_CALL poa_vorbis_decompress(const void *in, size_t in_size, void **packet
    above it: POA_E_MEMORY, before decoding). POA_E_DATA: damaged, or not
    such a stream; POA_E_VERSION: a newer POA wrote it.
 
-   Each call takes some 16 MB and the sound twice, on the caller's thread;
-   threads is there for later and changes nothing yet. */
+   Each call takes some 16 MB, the sound twice and its stream, on the
+   caller's thread; threads is there for later and changes nothing yet. Give
+   max_size for a stream you do not trust: a damaged one is known at its
+   end, after the work of the size it claims (up to 2048 times its own). */
 int POA_CALL poa_ima_compress(int channels, const void *data, size_t size, void **out, size_t *out_size,
                               int threads);
 int POA_CALL poa_ima_decompress(const void *in, size_t in_size, void **data, size_t *size,

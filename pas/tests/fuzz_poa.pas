@@ -3,6 +3,9 @@
     fuzz_poa d <file>   decode it as a .poa (64 MiB of output at most)
     fuzz_poa e <file>   encode it as an Ogg file, decode that, compare
     fuzz_poa p <file>   the same through the zpaq-std plugin's stream
+    fuzz_poa i <file>   decode it as an IMA ADPCM stream (poaima)
+    fuzz_poa j <file>   encode it as IMA ADPCM (one channel or two, by its
+                        first byte), decode that, compare
 
   What a damaged input may do: be refused (EPoaFormat; EOutOfMemory, past
   the memory the fuzzer allows). Anything else (a range or overflow
@@ -13,7 +16,7 @@ program fuzz_poa;
 
 {$I ../poa.inc}
 
-uses {$ifdef unix}cthreads,{$endif} SysUtils, Classes, BaseUnix, poaformat;
+uses {$ifdef unix}cthreads,{$endif} SysUtils, Classes, BaseUnix, poacm, poaformat, poaima;
 
 function LoadFile(const fn: string): TBytes;
 var
@@ -71,10 +74,20 @@ begin
           back := PoaPluginDecode(c, Length(a));
           if not Same(a, back) then Bug('the plugin''s stream does not give back its input');
         end;
+    end
+    else if mode = 'i' then
+    begin
+      if ImaSize(a) <= 1 shl 20 then back := ImaDecode(a);
+    end
+    else if mode = 'j' then
+    begin
+      if (Length(a) > 0) and ImaEncode(a, 1 + a[0] and 1, c) then
+        if not Same(a, ImaDecode(c)) then Bug('the IMA stream does not give back its input');
     end;
   except
+    on e: EImaVersion do ;
     on e: EPoaFormat do
-      if mode <> 'd' then Bug('refused its own output or input: ' + e.Message);
+      if (mode <> 'd') and (mode <> 'i') then Bug('refused its own output or input: ' + e.Message);
     on e: EOutOfMemory do ;
     on e: Exception do
     begin
@@ -87,9 +100,9 @@ end;
 exports FuzzOne name 'fuzz_one';
 
 begin
-  if (ParamCount <> 2) or ((ParamStr(1) <> 'd') and (ParamStr(1) <> 'e') and (ParamStr(1) <> 'p')) then
+  if (ParamCount <> 2) or ((ParamStr(1) <> 'd') and (ParamStr(1) <> 'e') and (ParamStr(1) <> 'p') and (ParamStr(1) <> 'i') and (ParamStr(1) <> 'j')) then
   begin
-    WriteLn(StdErr, 'usage: fuzz_poa d|e|p <file>');
+    WriteLn(StdErr, 'usage: fuzz_poa d|e|p|i|j <file>');
     Halt(2);
   end;
   mode := ParamStr(1);

@@ -580,6 +580,7 @@ begin
     if not ImaEncode(a, channels, c) then Exit(POA_E_NOT_TAKEN);
     back := ImaDecode(c);
     if (Length(back) <> Length(a)) or not CompareMem(@back[0], @a[0], Length(a)) then Exit(POA_E_NOT_TAKEN);
+    back := nil;
     if Hand(c, output^, outSize^) then Result := POA_OK else Result := POA_E_MEMORY;
   except
     on EPoaFormat do Result := POA_E_NOT_TAKEN;
