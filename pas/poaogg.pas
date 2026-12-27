@@ -224,7 +224,8 @@ begin
   p := 0;
   gapStart := 0;
   while p < n do
-    if TryPage(a, p, pg) then
+    if a[p] <> Ord('O') then Inc(p)             { nearly every byte of a file that is not Ogg }
+    else if TryPage(a, p, pg) then
     begin
       FlushGap;
       SetLength(s.Pages, Length(s.Pages) + 1);

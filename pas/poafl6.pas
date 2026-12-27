@@ -33,8 +33,13 @@ type
     procedure Room;
   end;
 
+{ The length of the FLAC frame at P[0..Len-1], both its CRCs right, when it is
+  one that needs nothing more to be told; 0: none, or for poaflac to say. }
+function Fl6Span(P: PByte; Len: SizeInt; Bps: Integer): SizeInt;
+
 implementation
 
+function poa_fl6_span(p: PByte; n: PtrInt; depth: LongInt): PtrInt; cdecl; external;
 function poa_fl6_size(nch: LongInt): Int64; cdecl; external;
 procedure poa_fl6_init(s: Pointer; nch, bps: LongInt); cdecl; external;
 function poa_fl6_read(s: Pointer; p: PByte; n: PtrInt; sbps: LongInt): PtrInt; cdecl; external;
@@ -50,6 +55,11 @@ procedure poa_fl6_setlast(s: Pointer; num: Int64; bs: LongInt); cdecl; external;
 function poa_fl6_most(s: Pointer): Int64; cdecl; external;
 function poa_fl6_room(s: Pointer): Int64; cdecl; external;
 procedure poa_fl6_once; cdecl; external;
+
+function Fl6Span(P: PByte; Len: SizeInt; Bps: Integer): SizeInt;
+begin
+  Result := poa_fl6_span(P, Len, Bps);
+end;
 
 constructor TFl6.Create(AChannels, ABps: Integer);
 begin
