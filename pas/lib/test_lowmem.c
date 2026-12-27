@@ -225,6 +225,10 @@ static int child(int what, size_t spare, const char *name) {
   limit(spare);
   meet();
   for (int i = 0; i < THREADS; i++) { pthread_join(t[i], NULL); for (int k = 0; k < 3; k++) sum[k] += w[i].n[k]; }
+#ifdef _WIN32
+  /* the library's blocks are the process heap's too: none written past its end (PJA's and PTA's find, 12/2026) */
+  if (!HeapValidate(GetProcessHeap(), 0, NULL)) { fprintf(stderr, "the heap is damaged\n"); return 98; }
+#endif
   unlimit();
   for (int i = 0; i < THREADS; i++) if (w[i].oddn) {
     src_t s = { w[i].odd, w[i].oddn, 0 }; dst_t d = { w[i].room, 0, on + sn + 65536 };
