@@ -179,7 +179,7 @@ type
     V6: TVb6;                   { format 6's Vorbis: the model, and the setup of stream V6k }
     V6k: Integer;
     Om: TOpHook;                 { TOp6Model from format 6 on, or TOpModel }
-    Oc: TOpCoder;
+    Oc, OcCheck: TOpCoder;
     Tm: TThModel;
     Tc: TThCoder;               { the Theora reader, of one stream at a time }
     T6: TTh6;                   { format 6's Theora, of one stream at a time: T6k }
@@ -294,6 +294,7 @@ begin
   VmSrc.Free;
   Om.Free;
   Oc.Free;
+  OcCheck.Free;
   inherited Destroy;
 end;
 
@@ -540,6 +541,7 @@ begin
   if Om = nil then
   begin
     Oc := TOpCoder.Create;
+    if Ac.Encoding then OcCheck := TOpCoder.Create;
     if Format >= 6 then
     begin
       Om := TOp6Model.Create;
@@ -560,8 +562,8 @@ begin
       Continue;
     end;
     if not Ac.Encoding then ok := 0
-    else if silk then ok := Ord(SilkRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc))
-    else ok := Ord(CeltRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc));
+    else if silk then ok := Ord(SilkRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc, OcCheck))
+    else ok := Ord(CeltRoundTrip(pk[fr.Offs[f]], fr.Lens[f], fr.Toc, OcCheck));
     ok := Side.CodeFlag(Ac, ok, 203 + Ord(silk));
     if ok = 0 then
     begin
@@ -571,6 +573,7 @@ begin
     end;
     if Format >= 6 then NeedFormat := 6;
     Oc.Hook := Om;
+    if Ac.Encoding then Oc.Known := @OcCheck.Tape[0];
     if silk then
     begin
       try

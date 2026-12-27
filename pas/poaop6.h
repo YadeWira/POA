@@ -56,7 +56,7 @@ typedef struct O6M {
   int16_t st16[4096], lgt[4096];
   uint16_t sq16[4096];
   int32_t rec[256], rt9[256]; /* rates: counters, mixers */
-  int16_t rtp[256], ang[1025];
+  int16_t rtp[256], ang[1025], lg32[257], lg64[O6_VK + 1]; /* o6_lg of 32 k, 64 k */
   int16_t pri[2][177 * O6_VK]; /* the pulses' prior: none here; no more here */
   uint32_t t[O6_C9][1 << O6_TB] V6_AL;
   int16_t w5[2][1024 * O6_N5] V6_AL, w9[2][4096 * O6_N9] V6_AL;
@@ -99,13 +99,12 @@ V6_INL int32_t o6_lg(const O6M *M, int32_t x) /* 64 * log2(1 + x) */
   l = 31 - (uint32_t)__builtin_clz(v);
   return (int32_t)(l * 64 + ((v >> (l - 6)) & 63));
 }
-/* a counter: probability (16 bits), times seen (16) */
+/* a counter: probability (16 bits), times seen (16); not a branch on the bit nor on the first time */
 V6_INL void o6_upd(const O6M *M, uint32_t *s, int32_t bit, uint32_t p0, uint32_t lim)
 {
-  uint32_t v = *s, n = v & 65535, p = n ? v >> 16 : p0;
-  if (bit) p += (65535 - p) * (uint32_t)M->rec[n] >> 16;
-  else p -= p * (uint32_t)M->rec[n] >> 16;
-  *s = p << 16 | (n + (n < lim));
+  const uint32_t n = *s & 65535, v = n ? *s : p0 << 16, up = 0 - (uint32_t)(bit != 0),
+                 d = ((v >> 16) ^ (up & 65535)) * (uint32_t)M->rec[n] & 0xFFFF0000u;
+  *s = v - ((d ^ up) - up) + (n < lim);
 }
 
 static const int16_t o6_eb[22] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  10, 12,
@@ -133,11 +132,10 @@ static inline uint32_t o6_sqrt(uint64_t v)
   uint64_t r = 0, b;
   if (!v) return 0;
   b = (uint64_t)1 << ((63 - __builtin_clzll(v)) & ~1);
-  while (b) {
-    if (v >= r + b) {
-      v -= r + b;
-      r = (r >> 1) + b;
-    } else r >>= 1;
+  while (b) { /* no branch on the bits: nothing foresees them */
+    const uint64_t t = r + b, m = 0 - (uint64_t)(v >= t);
+    v -= t & m;
+    r = (r >> 1) + (b & m);
     b >>= 2;
   }
   return (uint32_t)r;
@@ -188,17 +186,44 @@ static void o6_deint(int32_t *x, int32_t n0, int32_t stride, int32_t had, int32_
   }
   v6_copy(x, t, sizeof(int32_t) * (size_t)n);
 }
+/* the products fit: a leaf's |x| is at most 2^14, its norm too, and turning keeps it */
 static void o6_rot1(int32_t *x, int32_t len, int32_t stride, int32_t c, int32_t s)
 {
-  int32_t i;
-#define RR                                                                                                   \
-  {                                                                                                          \
-    int64_t a = x[i], b = x[i + stride];                                                                     \
-    x[i + stride] = (int32_t)((c * b + s * a + 16384) >> 15);                                                \
-    x[i] = (int32_t)((c * a - s * b + 16384) >> 15);                                                         \
+  int32_t i, a, b;
+#define RC (c * a - s * b + 16384) >> 15
+#define RS (c * b + s * a + 16384) >> 15
+  if (stride == 1) { /* each step takes what the one before gave: in a register */
+    if (len < 2) return;
+    a = x[0];
+    for (i = 0; i < len - 1; i++) {
+      b = x[i + 1];
+      x[i] = RC;
+      a = RS;
+    }
+    x[len - 1] = a;
+    b = x[len - 2];
+    for (i = len - 3; i >= 0; i--) {
+      a = x[i];
+      x[i + 1] = RS;
+      b = RC;
+    }
+    x[0] = b;
+    return;
   }
-  for (i = 0; i < len - stride; i++) RR for (i = len - 2 * stride - 1; i >= 0; i--) RR
-#undef RR
+  for (i = 0; i < len - stride; i++) {
+    a = x[i];
+    b = x[i + stride];
+    x[i + stride] = RS;
+    x[i] = RC;
+  }
+  for (i = len - 2 * stride - 1; i >= 0; i--) {
+    a = x[i];
+    b = x[i + stride];
+    x[i + stride] = RS;
+    x[i] = RC;
+  }
+#undef RC
+#undef RS
 }
 static void o6_rot(int32_t *x, int32_t len, int32_t dir, int32_t stride, int32_t k, int32_t spread)
 {
@@ -246,15 +271,15 @@ static void o6_age(O6M *M) /* the frame is done: it becomes history */
       int32_t *restrict s1 = M->x.s1[c], *restrict s2 = M->x.s2[c];
       const int32_t *restrict l = M->x.cx[0], *restrict r = M->x.cx[1], *restrict ul = M->x.cu[0],
                               *restrict ur = M->x.cu[1];
-      const int32_t kz = M->x.hlm[1] != M->x.lm ? 0 : 1;
+      const int32_t kz = M->x.hlm[1] != M->x.lm ? 0 : -1;
       if (c < 2)
-        for (j = 0; j < n; j++) s1[j] = M->x.cu[c][j] + (kz * (s1[j] - M->x.cu[c][j]) >> 3);
+        for (j = 0; j < n; j++) s1[j] = M->x.cu[c][j] + ((kz & (s1[j] - M->x.cu[c][j])) >> 3);
       else
         for (j = 0; j < n; j++) {
           int32_t d = c == 2 ? l[j] + r[j] : r[j] - l[j], f = (ul[j] + ur[j]) >> 3;
           d = (d < 0 ? -d : d) * 23170 >> 15;
           d = d < f ? f : d;
-          s1[j] = d + (kz * (s1[j] - d) >> 3);
+          s1[j] = d + ((kz & (s1[j] - d)) >> 3);
         }
       for (j = 0; j < n; j++) s2[j] += ((s1[j] << 4) - s2[j]) >> fz;
     }
@@ -311,7 +336,7 @@ void poa_o6x_final(O6M *M, int32_t b, int32_t c, int32_t q, int32_t bits)
 void poa_o6x_leaf(O6M *M, int32_t s, int32_t off, int32_t n, int32_t k, int32_t bb, int32_t gain,
                   const int32_t *y)
 {
-  int32_t *x = M->x.x[s] + off, *u = M->x.u[s] + off, i, g, r;
+  int32_t *restrict x = M->x.x[s] + off, *restrict u = M->x.u[s] + off, i, g, r;
   if (!y) {
     g = (gain << 14) / (int32_t)(o6_sqrt((uint64_t)n << 16) << 7);
     for (i = 0; i < n; i++) {
@@ -322,11 +347,26 @@ void poa_o6x_leaf(O6M *M, int32_t s, int32_t off, int32_t n, int32_t k, int32_t 
   }
   for (i = r = 0; i < n; i++) r += y[i] * y[i];
   g = (gain << 14) / (int32_t)o6_sqrt((uint64_t)r << 14);
+  /* |y| * g is at most 2^22: |y| is no more than the root of r */
   for (i = 0; i < n; i++) {
-    x[i] = (int32_t)(((int64_t)y[i] * g + 128) >> 8);
-    u[i] = y[i] ? v6_iab(x[i]) : g * 5 >> 12;
+    const int32_t v = (y[i] * g + 128) >> 8, z = y[i] ? 0 : -1;
+    x[i] = v;
+    u[i] = (v6_iab(v) & ~z) | ((g * 5 >> 12) & z);
   }
   o6_rot(x, n, -1, bb, k, M->x.spread);
+}
+/* a[i] / b[i], b at least 1. As doubles it is exact: the quotient is never nearer a whole number, from below,
+   than 1 / b */
+static void o6_div(int32_t *restrict d, const int32_t *restrict a, const int32_t *restrict b, int32_t n)
+{
+  int32_t i = 0;
+#if POA_SSE2
+  for (; i + 1 < n; i += 2)
+    _mm_storel_epi64((__m128i *)(d + i),
+                     _mm_cvttpd_epi32(_mm_div_pd(_mm_cvtepi32_pd(_mm_loadl_epi64((const __m128i *)(a + i))),
+                                                 _mm_cvtepi32_pd(_mm_loadl_epi64((const __m128i *)(b + i))))));
+#endif
+  for (; i < n; i++) d[i] = a[i] / b[i];
 }
 /* before a band's partitions: the predictions of slot s in coding order */
 void poa_o6x_fwd(O6M *M, int32_t s, int32_t n, int32_t bb0, int32_t rec, int32_t td)
@@ -351,22 +391,25 @@ void poa_o6x_fwd(O6M *M, int32_t s, int32_t n, int32_t bb0, int32_t rec, int32_t
     if (b > 1) o6_deint(m, nb >> rec, b << rec, bb0 == 1, 0);
   }
   if (M->x.other[s]) {
-    int32_t b = bb0, nb = n / bb0, *m = M->x.pc + 8, o = M->x.o_, i, w = 1;
-    const int32_t *cr = M->x.cr[M->x.ms] + o, *cn = M->x.cn[M->x.ms] + o;
-    for (i = 0; i < n; i++) {
-      int64_t u = 2 * (int64_t)cr[i], v = 2 * (int64_t)cn[i] + 8;
-      if (w) {
-        if (i) {
-          u += w * (int64_t)cr[i - 1];
-          v += w * (int64_t)cn[i - 1];
-        }
-        if (i + 1 < n) {
-          u += w * (int64_t)cr[i + 1];
-          v += w * (int64_t)cn[i + 1];
-        }
+    int32_t b = bb0, nb = n / bb0, *m = M->x.pc + 8, o = M->x.o_, i;
+    const int32_t *restrict cr = M->x.cr[M->x.ms] + o, *restrict cn = M->x.cn[M->x.ms] + o;
+    int32_t nu[176], de[176]; /* each place and half the ones beside it; at most 2^21 */
+    if (M->x.have) {
+      for (i = 0; i < n; i++) {
+        nu[i] = 2 * cr[i] * 256;
+        de[i] = 2 * cn[i] + 8;
       }
-      m[i] = M->x.have ? v6_clp((int32_t)u, -(1 << 22), 1 << 22) * 256 / v6_clp((int32_t)v, 1, 1 << 30) : 0;
-    }
+      for (i = 1; i < n; i++) {
+        nu[i] += cr[i - 1] * 256;
+        de[i] += cn[i - 1];
+      }
+      for (i = 0; i + 1 < n; i++) {
+        nu[i] += cr[i + 1] * 256;
+        de[i] += cn[i + 1];
+      }
+      o6_div(m, nu, de, n);
+    } else
+      for (i = 0; i < n; i++) m[i] = 0;
     for (k = 0; k < rec; k++) o6_haarm(m, n >> k, 1 << k);
     b >>= rec;
     nb <<= rec;
@@ -416,23 +459,32 @@ void poa_o6x_band(O6M *M, int32_t b, int32_t ch, int32_t ms)
   }
   for (s = 0; s <= ms; s++)
     for (t = 0; t < 2; t++) {
-      const int32_t *h = (t ? M->x.s2 : M->x.s1)[ms ? 2 + s : ch] + o;
-      int32_t *d = M->x.pn0[t][s] + 8;
+      const int32_t *restrict h = (t ? M->x.s2 : M->x.s1)[ms ? 2 + s : ch] + o;
+      int32_t *restrict d = M->x.pn0[t][s] + 8;
       if (!M->x.have) {
         for (i = 0; i < n; i++) d[i] = 1;
         continue;
       }
-      {
-        int32_t e[176 + 4], *restrict z = e + 2;
-        const int32_t *restrict hh = h;
-        for (i = 0; i < n; i++) z[i] = hh[i];
-        z[-1] = z[-2] = h[0];
-        z[n] = z[n + 1] = h[n - 1];
-        if (t)
-          for (i = 0; i < n; i++) d[i] = 8 * z[i] + 2 * (z[i - 1] + z[i + 1]) + 1;
-        else
-          for (i = 0; i < n; i++) d[i] = 8 * z[i] + 4 * (z[i - 1] + z[i + 1]) + z[i - 2] + z[i + 2] + 1;
+      /* the places beside, two on each side; past the ends, the last */
+#define HH(k) h[v6_clp(k, 0, n - 1)]
+#define D0(a, b, c, e, f) 8 * c + 4 * (b + e) + a + f + 1
+#define D1(a, b, c, e, f) 8 * c + 2 * (b + e) + 1
+#define DD(D, i0, i1)                                                                                        \
+  for (i = i0; i < i1; i++) d[i] = D(HH(i - 2), HH(i - 1), h[i], HH(i + 1), HH(i + 2));
+#define DS(D)                                                                                                \
+  DD(D, 0, o6_min(n, 2))                                                                                     \
+  for (i = 2; i < n - 2; i++) d[i] = D(h[i - 2], h[i - 1], h[i], h[i + 1], h[i + 2]);                        \
+  DD(D, n > 4 ? n - 2 : 2, n)
+      if (t) {
+        DS(D1)
+      } else {
+        DS(D0)
       }
+#undef HH
+#undef D0
+#undef D1
+#undef DD
+#undef DS
     }
 }
 /* mono or dual stereo: slot 0 is channel ch, done */

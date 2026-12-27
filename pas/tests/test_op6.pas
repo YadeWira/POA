@@ -40,6 +40,7 @@ var
   refs: array of TFrameRef;
   nref, k, s, p, f, i, n, t, frames, silk, raw, bad, turned, failed: Integer;
   ar: TArith;
+  chk: TOpCoder;
   inB, outB: Int64;
   h: THash16;
   hex: string;
@@ -85,6 +86,7 @@ end;
 begin
   frames := 0; silk := 0; raw := 0; bad := 0; turned := 0; failed := 0; inB := 0; outB := 0;
   all := nil;
+  chk := TOpCoder.Create;
   for k := 1 to ParamCount do
   begin
     a := LoadFile(ParamStr(k));
@@ -103,10 +105,10 @@ begin
             if fr.Lens[f] <= 1 then Continue;
             if OpusIsSilk(fr.Toc) then
             begin
-              if not SilkRoundTrip(pks[p][fr.Offs[f]], fr.Lens[f], fr.Toc) then begin Inc(raw); Continue; end;
+              if not SilkRoundTrip(pks[p][fr.Offs[f]], fr.Lens[f], fr.Toc, chk) then begin Inc(raw); Continue; end;
               Inc(silk);
             end
-            else if not CeltRoundTrip(pks[p][fr.Offs[f]], fr.Lens[f], fr.Toc) then begin Inc(raw); Continue; end;
+            else if not CeltRoundTrip(pks[p][fr.Offs[f]], fr.Lens[f], fr.Toc, chk) then begin Inc(raw); Continue; end;
             if nref >= Length(refs) then SetLength(refs, 2 * nref + 64);
             refs[nref].P := p; refs[nref].Off := fr.Offs[f]; refs[nref].Len := fr.Lens[f];
             refs[nref].Toc := fr.Toc;

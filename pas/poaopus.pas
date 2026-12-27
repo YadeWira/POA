@@ -21,6 +21,12 @@
 unit poaopus;
 
 {$I poa.inc}
+{ POA_FAST: the release build, without range and overflow checks: the tests
+  keep them. Every index is a band, or a symbol below its range, or bounded
+  by the frame's 1275 bytes, whatever the bytes are. }
+{$ifdef POA_FAST}
+  {$R-}{$Q-}
+{$endif}
 
 interface
 
@@ -60,6 +66,9 @@ type
       var Y: array of LongInt); virtual; abstract;
     { before each frame }
     procedure StartFrame(Coder: TOpCoder); virtual;
+    { the model's arithmetic coder, for what poacore.c codes whole (TOpCoder.Shells) }
+    procedure ToC(out ar: TArCore; room: SizeInt); virtual;
+    procedure FromC(const ar: TArCore); virtual;
   end;
 
   EOpus = class(Exception);
@@ -73,7 +82,7 @@ type
     HLagHi, HLagLo, HG, HDG, HSig, HCb1, HLag, HContour, HPer: LongInt;
     HLtp: array[0..3] of LongInt;
     HIx: array[0..15] of LongInt;
-    HQ: array[0..639] of LongInt;     { magnitudes: the last frame, this one }
+    HP: array[0..640] of LongInt;     { the sum of the magnitudes before each place: the last frame, this one }
     HSums: array[0..39] of LongInt;   { the blocks' sums: the last frame, this one }
   end;
 
@@ -82,19 +91,39 @@ const
   SK_IDX = (4 + 9 + 4 + 16) * SizeOf(LongInt);
 
 type
+  { poaop6c.h's O6Ec: the range coder's state }
+  TOpEc = record
+    Rng, Val, Ext, Offs, EndOffs, Storage: LongWord;
+    Rem, NbitsTotal, Err, Enc: LongInt;
+    Buf: PByte;
+  end;
+
+  PArCore = ^TArCore;
+
+  { poaop6c.h's O6Shell }
+  TOpShell = record
+    M: Pointer;
+    A: PArCore;
+    E, S: ^TOpEc;
+    Tape, Known: PByte;
+    Code: PPByte;
+    Ofs: PByte;
+    Q, Hp: PLongInt;
+    Ty, Lag: LongInt;
+  end;
+
   TOpCoder = class
   public
     { SILK's histories: of each channel's frames, then of its LBRR ones; the
       last packet's frames, which the LBRR ones repeat; what tells the LBRR
       contexts from the others }
     Sk: array[0..3] of TSkHist;
-    SkOld: array[0..1, 0..2] of TSkHist;
+    SkOld: array[0..1, 0..2, 0..SK_IDX - 1] of Byte;
     Salt: LongWord;
     { the contexts of the next symbol, when its reader has better ones }
     NCx: LongInt;
     Cx: array[0..5] of LongWord;
     Nx: array[0..3] of LongInt;
-    Gx: array[0..7] of LongInt;
     Encoding: Boolean;
     Hook: TOpHook;
     PdfKind: TOpPdf;
@@ -113,6 +142,15 @@ type
     { per-frame facts the model may use }
     LM, Chans, StartBand, EndBand: Integer;
     Ox: Pointer;                     { format 6's model (poaop6), which follows the frame; nil: none }
+    { reading: the encoder that writes the same symbols beside it (CeltRoundTrip); nil: none.
+      Both have the same Rng at every symbol }
+    Sh: TOpCoder;
+    { what IcdfP read, kept by a check, and given to the reader that comes
+      next to the same frame, which need not look for it; nil: none }
+    Tape: array of Byte;
+    TapeN: SizeInt;
+    Known: PByte;
+    destructor Destroy; override;
     procedure Ctx6(a, b, c, d, e, f: LongInt);
     procedure InitDecode(const Data; Len: Integer);
     procedure InitEncode(Len: Integer);
@@ -131,7 +169,17 @@ type
     function ThetaStep(Band, Info: Integer; Qn: Integer): Integer;
     function ThetaTri(Band, Info: Integer; Qn: Integer): Integer;
     procedure PulseVec(Band, Depth, N, K: Integer; var Y: array of LongInt);
+    { SILK's shell blocks: of P[i] pulses, Count of them, by poacore.c: with
+      format 6's model (Model) or in a check. G: its tables, Q, Hp, Ty and
+      Lag, the rest set here }
+    procedure Shells(var G: TOpShell; Model: Boolean; const P: array of Integer; Count: Integer);
+    { the same for N signs of the kind J, Info }
+    procedure Signs(J, Info: Integer; Icdf0: Byte; N: Integer);
   private
+    procedure ToEc(out E: TOpEc);
+    procedure FromEc(const E: TOpEc);
+    procedure ToShell(var G: TOpShell; Model: Boolean; Room: SizeInt; out E, S: TOpEc; out ar: TArCore);
+    procedure FromShell(const G: TOpShell);
     { decoder }
     function ReadByte: Integer;
     function ReadByteFromEnd: Integer;
@@ -162,17 +210,6 @@ type
     PadLen: Integer;                  { bytes of padding after the last frame }
   end;
 
-  { Keeps the symbols of a frame read, to write it back: CeltRoundTrip. }
-  TOpTape = class(TOpHook)
-    V: array of LongInt;
-    Cnt, Pos: Integer;
-    procedure Put(X: LongInt);
-    procedure Sym(Coder: TOpCoder; El: TOpElem; Band, Info: Integer;
-      Range: LongWord; var X: LongInt); override;
-    procedure Pulses(Coder: TOpCoder; Band, Depth, N, K: Integer;
-      var Y: array of LongInt); override;
-  end;
-
 { False if the packet is not valid framing. }
 function OpusFrames(const P: array of Byte; Len: Integer; out F: TOpFrames): Boolean;
 
@@ -190,8 +227,15 @@ procedure CeltFrame(C: TOpCoder);
 procedure CeltSetup(C: TOpCoder; Toc: Byte);
 
 { True if the CELT-only frame Data[0..Len-1] is read to its end and written
-  back the same, byte for byte: then the model can carry it. Never raises. }
-function CeltRoundTrip(const Data; Len: Integer; Toc: Byte): Boolean;
+  back the same, byte for byte: then the model can carry it. Never raises.
+  C: a coder for such checks only, kept from one frame to the next. }
+function CeltRoundTrip(const Data; Len: Integer; Toc: Byte; C: TOpCoder): Boolean;
+
+{ The same for other readers of frames: C, with an encoder beside it, starts
+  to read Data[0..Len-1]; Room: the encoder's. Then whether it wrote its
+  first Len bytes the same. }
+procedure CheckStart(C: TOpCoder; const Data; Len, Room: Integer);
+function CheckEnd(C: TOpCoder; const Data; Len: Integer): Boolean;
 
 implementation
 
@@ -211,6 +255,10 @@ procedure poa_o6x_band(m: Pointer; b, ch, ms: LongInt); cdecl; external;
 procedure poa_o6x_put(m: Pointer; b, ch, sign0: LongInt); cdecl; external;
 procedure poa_o6x_merge(m: Pointer; b, mid, side, inv, itheta, sign: LongInt); cdecl; external;
 procedure poa_o6x_end(m: Pointer; silence: LongInt); cdecl; external;
+function poa_op_alloc(e, al: Pointer; ofs, cap: PLongInt; st, en, cc, lm, trim, total: LongInt;
+  bits, thresh: PLongInt; out skip: LongInt): LongInt; cdecl; external;
+procedure poa_o6_signs(var g: TOpShell; j, info, icdf0, n: LongInt); cdecl; external;
+procedure poa_o6_shells(var g: TOpShell; z, p, next: LongInt); cdecl; external;
 procedure poa_o6_lap(m: Pointer; fs, decay: LongInt); cdecl; external;
 procedure poa_o6_split(m: Pointer; b, stereo, slot, depth, off, n: LongInt); cdecl; external;
 
@@ -227,7 +275,6 @@ const
   QTHETA_OFFSET_TWOPHASE = 16;
   FINE_OFFSET = 21;
   MAX_FINE_BITS = 8;
-  ALLOC_STEPS = 6;
   LOG_MAX_PSEUDO = 6;
   SPREAD_ICDF: array[0..3] of Byte = (25, 23, 2, 0);
   TRIM_ICDF: array[0..10] of Byte = (126, 124, 119, 109, 87, 41, 19, 9, 4, 2, 0);
@@ -258,11 +305,26 @@ procedure TOpHook.StartFrame(Coder: TOpCoder);
 begin
 end;
 
+procedure TOpHook.ToC(out ar: TArCore; room: SizeInt);
+begin
+  ar := Default(TArCore);
+end;
+
+procedure TOpHook.FromC(const ar: TArCore);
+begin
+end;
+
+destructor TOpCoder.Destroy;
+begin
+  Sh.Free;
+  inherited Destroy;
+end;
+
 procedure TOpCoder.Ctx6(a, b, c, d, e, f: LongInt);
 begin
   NCx := 6; Cx[0] := LongWord(a); Cx[1] := LongWord(b); Cx[2] := LongWord(c); Cx[3] := LongWord(d); Cx[4] := LongWord(e); Cx[5] := LongWord(f);
   if Salt <> 0 then for a := 0 to 5 do Cx[a] := Cx[a] xor Salt;
-  FillChar(Nx, SizeOf(Nx), 0);
+  Nx[0] := 0; Nx[1] := 0; Nx[2] := 0; Nx[3] := 0;
 end;
 
 procedure TOpCoder.InitDecode(const Data; Len: Integer);
@@ -338,6 +400,11 @@ var
 begin
   while Rng <= EC_CODE_BOT do
   begin
+    if Sh <> nil then
+    begin
+      Sh.CarryOut(LongInt(Sh.Val shr EC_CODE_SHIFT));
+      Sh.Val := (Sh.Val shl 8) and (EC_CODE_TOP - 1);
+    end;
     Inc(NbitsTotal, 8);
     Rng := Rng shl 8;
     sym := Rem;
@@ -372,6 +439,7 @@ var
 begin
   s := Ext * (Ft - Fh);
   Val := Val - s;
+  if (Sh <> nil) and (Fl > 0) then Sh.Val := Sh.Val + Rng - Ext * (Ft - Fl);
   if Fl > 0 then Rng := Ext * (Fh - Fl) else Rng := Rng - s;
   DNormalize;
 end;
@@ -395,6 +463,7 @@ begin
   EndWindow := window;
   NendBits := available;
   Inc(NbitsTotal, N);
+  if Sh <> nil then Sh.EBits(Result, N);
 end;
 
 function TOpCoder.DUInt(Ft: LongWord): LongWord;
@@ -609,6 +678,7 @@ begin
     s := r shr Logp;
     v := Ord(Val < s);
     if v = 0 then Val := Val - s;
+    if (Sh <> nil) and (v <> 0) then Sh.Val := Sh.Val + (r - s);
     if v <> 0 then Rng := s else Rng := r - s;
     DNormalize;
     PdfKind := pkLogp; PdfParam := Logp;
@@ -644,13 +714,29 @@ begin
     s := Rng;
     d := Val;
     r := s shr Ftb;
-    v := -1;
-    repeat
-      tt := s;
-      Inc(v);
+    if Known <> nil then
+    begin
+      v := Known^;
+      Inc(Known);
+      if v = 0 then tt := s else tt := r * T[v - 1];
       s := r * T[v];
-    until d >= s;
+    end
+    else
+    begin
+      v := -1;
+      repeat
+        tt := s;
+        Inc(v);
+        s := r * T[v];
+      until d >= s;
+    end;
     Val := d - s;
+    if Sh <> nil then
+    begin
+      if v > 0 then Sh.Val := Sh.Val + Rng - tt;
+      Tape[TapeN] := v;
+      Inc(TapeN);
+    end;
     Rng := tt - s;
     DNormalize;
     PdfKind := pkIcdf; PdfParam := Ftb; PdfIcdf := T;
@@ -753,6 +839,7 @@ begin
       else fl := fl + Fs;
     end;
     if (fl >= 32768) or (Fs = 0) or (fl > fm) then raise EOpus.Create('laplace');
+    { the same interval as the writer's below, for every value of every pdf: Sh needs no other }
     DUpdate(fl, LongWord(IMin(fl + Fs, 32768)), 32768);
     PdfKind := pkUniform;
     SymHook(oeCoarse, Band, Info, 0, v);
@@ -901,8 +988,9 @@ begin
   begin
     nc := poa_op_urow(N, K);
     idx := DUInt(nc);
+    if Hook = nil then Exit;      { a check: what they are does not matter }
     poa_op_unrank(N, K, idx, @Y[0]);
-    if Hook <> nil then Hook.Pulses(Self, Band, Depth, N, K, Y);
+    Hook.Pulses(Self, Band, Depth, N, K, Y);
   end
   else
   begin
@@ -916,39 +1004,95 @@ begin
   end;
 end;
 
-{ ---------------------------------------------------------------- tape }
-
-procedure TOpTape.Put(X: LongInt);
+procedure TOpCoder.ToEc(out E: TOpEc);
 begin
-  if Cnt >= Length(V) then SetLength(V, 2 * Cnt + 256);
-  V[Cnt] := X;
-  Inc(Cnt);
+  E.Rng := Rng; E.Val := Val; E.Ext := Ext; E.Offs := Offs; E.EndOffs := EndOffs; E.Storage := Storage;
+  E.Rem := Rem; E.NbitsTotal := NbitsTotal; E.Err := Ord(Err); E.Enc := Ord(Encoding);
+  E.Buf := @Buf[0];
 end;
 
-procedure TOpTape.Sym(Coder: TOpCoder; El: TOpElem; Band, Info: Integer;
-  Range: LongWord; var X: LongInt);
+procedure TOpCoder.FromEc(const E: TOpEc);
 begin
-  if not Coder.Encoding then Put(X)
-  else
+  Rng := E.Rng; Val := E.Val; Ext := E.Ext; Offs := E.Offs;
+  Rem := E.Rem; NbitsTotal := E.NbitsTotal; Err := E.Err <> 0;
+end;
+
+procedure TOpCoder.ToShell(var G: TOpShell; Model: Boolean; Room: SizeInt; out E, S: TOpEc; out ar: TArCore);
+begin
+  ToEc(E);
+  G.E := @E; G.S := nil; G.M := nil; G.A := @ar; G.Tape := nil; G.Known := Known;
+  if Sh <> nil then
   begin
-    if Pos >= Cnt then raise EOpus.Create('tape');
-    X := V[Pos];
-    Inc(Pos);
+    Sh.ToEc(S);
+    G.S := @S;
+    G.Tape := @Tape[TapeN];
+  end;
+  if Model then
+  begin
+    G.M := Ox;
+    Hook.ToC(ar, Room);
   end;
 end;
 
-procedure TOpTape.Pulses(Coder: TOpCoder; Band, Depth, N, K: Integer; var Y: array of LongInt);
-var
-  j: Integer;
+procedure TOpCoder.FromShell(const G: TOpShell);
 begin
-  for j := 0 to N - 1 do
-    if not Coder.Encoding then Put(Y[j])
-    else
-    begin
-      if Pos >= Cnt then raise EOpus.Create('tape');
-      Y[j] := V[Pos];
-      Inc(Pos);
-    end;
+  if G.M <> nil then Hook.FromC(G.A^);
+  if Sh <> nil then
+  begin
+    Sh.FromEc(G.S^);
+    TapeN := G.Tape - @Tape[0];
+  end;
+  Known := G.Known;
+  FromEc(G.E^);
+end;
+
+procedure TOpCoder.Shells(var G: TOpShell; Model: Boolean; const P: array of Integer; Count: Integer);
+var
+  e, s: TOpEc;
+  ar: TArCore;
+  i, next: Integer;
+begin
+  { 15 splits a block of at most 5 decisions, of 12 bits the dearest }
+  ToShell(G, Model, 128 * Count, e, s, ar);
+  for i := 0 to Count - 1 do
+  begin
+    if i + 1 < Count then next := P[i + 1] else next := P[i];
+    poa_o6_shells(G, 16 * i, P[i], next);
+  end;
+  FromShell(G);
+end;
+
+procedure TOpCoder.Signs(J, Info: Integer; Icdf0: Byte; N: Integer);
+var
+  g: TOpShell;
+  e, s: TOpEc;
+  ar: TArCore;
+begin
+  ToShell(g, Ox <> nil, 64, e, s, ar);
+  poa_o6_signs(g, J, Info, Icdf0, N);
+  FromShell(g);
+end;
+
+procedure CheckStart(C: TOpCoder; const Data; Len, Room: Integer);
+begin
+  if C.Sh = nil then
+  begin
+    C.Sh := TOpCoder.Create;
+    { at most 12 SILK frames in one (3, of 2 channels, and their LBRR), each
+      of 20 blocks of 11 sums, 15 splits, 160 low bits and 16 signs, and
+      less than 100 more; CELT's are fewer }
+    SetLength(C.Tape, 65536);
+  end;
+  C.InitDecode(Data, Len);
+  C.Sh.InitEncode(Room);          { second: starting to read moves it }
+  C.TapeN := 0;
+end;
+
+function CheckEnd(C: TOpCoder; const Data; Len: Integer): Boolean;
+begin
+  C.Sh.Rng := C.Rng;
+  C.Sh.Done;
+  Result := (not C.Sh.Err) and CompareMem(@C.Sh.Buf[0], @Data, Len);
 end;
 
 procedure CeltSetup(C: TOpCoder; Toc: Byte);
@@ -959,37 +1103,19 @@ begin
   C.EndBand := OpusCeltEnd(Toc);
 end;
 
-function CeltRoundTrip(const Data; Len: Integer; Toc: Byte): Boolean;
-var
-  c: TOpCoder;
-  tape: TOpTape;
+function CeltRoundTrip(const Data; Len: Integer; Toc: Byte; C: TOpCoder): Boolean;
 begin
   Result := False;
   if (Len <= 1) or (Len > OP_MAX_FRAME) or not OpusIsCelt(Toc) then Exit;
-  c := TOpCoder.Create;
-  tape := TOpTape.Create;
   try
-    try
-      c.Hook := tape;
-      c.InitDecode(Data, Len);
-      CeltSetup(c, Toc);
-      CeltFrame(c);
-      if c.Err or (c.Tell > 8 * Len) then Exit;
-      c.InitEncode(Len);
-      CeltSetup(c, Toc);
-      CeltFrame(c);
-      c.Done;
-      Result := (not c.Err) and (tape.Pos = tape.Cnt) and CompareMem(@c.Buf[0], @Data, Len);
-    except
-      Result := False;
-    end;
-  finally
-    tape.Free;
-    c.Free;
+    CheckStart(C, Data, Len, Len);
+    CeltSetup(C, Toc);
+    CeltFrame(C);
+    Result := (not C.Err) and (C.Tell <= 8 * Len) and CheckEnd(C, Data, Len);
+  except
+    Result := False;
   end;
 end;
-
-{ ---------------------------------------------------------------- framing }
 
 function OpusIsCelt(Toc: Byte): Boolean;
 begin
@@ -1016,6 +1142,7 @@ begin
   Result := (Toc and 4) <> 0;
 end;
 
+{$push}{$R+}{$Q+}    { these are the file's bytes, and it is not where the time goes }
 function OpusFrames(const P: array of Byte; Len: Integer; out F: TOpFrames): Boolean;
 var
   pos, rest, i, count, pad, tmp, lastSize: Integer;
@@ -1115,24 +1242,33 @@ begin
   if F.Offs[count - 1] + F.Lens[count - 1] + pad <> Len then Exit;
   Result := True;
 end;
+{$pop}
 
 { ---------------------------------------------------------------- CELT }
 
-function Bits2Pulses(Band, LM, B: Integer): Integer;
 var
-  ci, lo, hi, i, mid, clo: Integer;
+  { bits2pulses for each size, band and bits (from 257 on, past every cost, the same) }
+  PulsesOf: array[0..5 * CELT_NB - 1, 0..257] of Byte;
+
+procedure InitPulsesOf;
+var
+  t, B, ci, lo, hi, i, mid, clo: Integer;
 begin
-  ci := CELT_CACHE_INDEX[(LM + 1) * CELT_NB + Band];
-  lo := 0;
-  hi := CELT_CACHE_BITS[ci];
-  Dec(B);
-  for i := 0 to LOG_MAX_PSEUDO - 1 do
-  begin
-    mid := (lo + hi + 1) shr 1;
-    if CELT_CACHE_BITS[ci + mid] >= B then hi := mid else lo := mid;
-  end;
-  if lo = 0 then clo := -1 else clo := CELT_CACHE_BITS[ci + lo];
-  if B - clo <= CELT_CACHE_BITS[ci + hi] - B then Result := lo else Result := hi;
+  for t := 0 to High(PulsesOf) do
+    if CELT_CACHE_INDEX[t] >= 0 then
+      for B := 0 to 257 do
+      begin
+        ci := CELT_CACHE_INDEX[t];
+        lo := 0;
+        hi := CELT_CACHE_BITS[ci];
+        for i := 0 to LOG_MAX_PSEUDO - 1 do
+        begin
+          mid := (lo + hi + 1) shr 1;
+          if CELT_CACHE_BITS[ci + mid] >= B - 1 then hi := mid else lo := mid;
+        end;
+        if lo = 0 then clo := -1 else clo := CELT_CACHE_BITS[ci + lo];
+        if B - 1 - clo <= CELT_CACHE_BITS[ci + hi] - (B - 1) then PulsesOf[t, B] := lo else PulsesOf[t, B] := hi;
+      end;
 end;
 
 function Pulses2Bits(Band, LM, Q: Integer): Integer;
@@ -1326,7 +1462,7 @@ begin
   end
   else
   begin
-    q := Bits2Pulses(Ctx.I, LM, B);
+    q := PulsesOf[(LM + 1) * CELT_NB + Ctx.I, IMax(0, IMin(B, 257))];
     currBits := Pulses2Bits(Ctx.I, LM, q);
     Dec(Ctx.RemainingBits, currBits);
     while (Ctx.RemainingBits < 0) and (q > 0) do
@@ -1480,11 +1616,11 @@ function ComputeAllocation(C: TOpCoder; Start, EndB: Integer; const Offsets, Cap
   out Balance: LongInt; var Bits, EBits: array of LongInt; var FinePriority: array of Integer;
   CC, LM: Integer): Integer;
 var
-  lo, hi, j, mid, N, codedBands, skipStart, skipRsv, intensityRsv, dualRsv: LongInt;
-  bits1, bits2, thresh, trimOffset: array[0..CELT_NB - 1] of LongInt;
-  psum, bitsj, bits1j, bits2j, tmp, allocFloor, logM, left, percoeff, bandWidth,
+  j, N, codedBands, skipStart, skipRsv, intensityRsv, dualRsv: LongInt;
+  thresh: array[0..CELT_NB - 1] of LongInt;
+  psum, tmp, allocFloor, logM, left, percoeff, bandWidth,
     bandBits, rem, N0, den, offset, NClogN, excess, bit, extraFine, extraBits: LongInt;
-  done, stereo, dual: Boolean;
+  stereo, dual: Boolean;
 begin
   Total := IMax(Total, 0);
   skipStart := Start;
@@ -1503,91 +1639,11 @@ begin
       Total := Total - dualRsv;
     end;
   end;
-  for j := Start to EndB - 1 do
-  begin
-    thresh[j] := IMax(CC shl BITRES, (3 * (CELT_EBANDS[j + 1] - CELT_EBANDS[j]) shl LM shl BITRES) shr 4);
-    { C: ">>6" on a value that may be negative: arithmetic shift }
-    trimOffset[j] := SarLongint(CC * (CELT_EBANDS[j + 1] - CELT_EBANDS[j]) * (AllocTrim - 5 - LM) * (EndB - j - 1)
-      * (1 shl (LM + BITRES)), 6);
-    if (CELT_EBANDS[j + 1] - CELT_EBANDS[j]) shl LM = 1 then
-      trimOffset[j] := trimOffset[j] - (CC shl BITRES);
-  end;
-  lo := 1;
-  hi := 11 - 1;
-  repeat
-    done := False;
-    psum := 0;
-    mid := (lo + hi) shr 1;
-    for j := EndB - 1 downto Start do
-    begin
-      N := CELT_EBANDS[j + 1] - CELT_EBANDS[j];
-      bitsj := (CC * N * CELT_ALLOC[mid * CELT_NB + j] shl LM) shr 2;
-      if bitsj > 0 then bitsj := IMax(0, bitsj + trimOffset[j]);
-      bitsj := bitsj + Offsets[j];
-      if (bitsj >= thresh[j]) or done then
-      begin
-        done := True;
-        psum := psum + IMin(bitsj, Cap[j]);
-      end
-      else if bitsj >= CC shl BITRES then psum := psum + (CC shl BITRES);
-    end;
-    if psum > Total then hi := mid - 1 else lo := mid + 1;
-  until lo > hi;
-  hi := lo;
-  Dec(lo);
-  for j := Start to EndB - 1 do
-  begin
-    N := CELT_EBANDS[j + 1] - CELT_EBANDS[j];
-    bits1j := (CC * N * CELT_ALLOC[lo * CELT_NB + j] shl LM) shr 2;
-    if hi >= 11 then bits2j := Cap[j]
-    else bits2j := (CC * N * CELT_ALLOC[hi * CELT_NB + j] shl LM) shr 2;
-    if bits1j > 0 then bits1j := IMax(0, bits1j + trimOffset[j]);
-    if bits2j > 0 then bits2j := IMax(0, bits2j + trimOffset[j]);
-    if lo > 0 then bits1j := bits1j + Offsets[j];
-    bits2j := bits2j + Offsets[j];
-    if Offsets[j] > 0 then skipStart := j;
-    bits2j := IMax(0, bits2j - bits1j);
-    bits1[j] := bits1j;
-    bits2[j] := bits2j;
-  end;
-
-  { interp_bits2pulses }
+  psum := poa_op_alloc(@CELT_EBANDS[0], @CELT_ALLOC[0], @Offsets[0], @Cap[0], Start, EndB, CC, LM,
+    AllocTrim, Total, @Bits[0], @thresh[0], skipStart);
   allocFloor := CC shl BITRES;
   stereo := CC > 1;
   logM := LM shl BITRES;
-  lo := 0;
-  hi := 1 shl ALLOC_STEPS;
-  for j := 0 to ALLOC_STEPS - 1 do
-  begin
-    mid := (lo + hi) shr 1;
-    psum := 0;
-    done := False;
-    for N := EndB - 1 downto Start do
-    begin
-      tmp := bits1[N] + ((mid * bits2[N]) shr ALLOC_STEPS);
-      if (tmp >= thresh[N]) or done then
-      begin
-        done := True;
-        psum := psum + IMin(tmp, Cap[N]);
-      end
-      else if tmp >= allocFloor then psum := psum + allocFloor;
-    end;
-    if psum > Total then hi := mid else lo := mid;
-  end;
-  psum := 0;
-  done := False;
-  for j := EndB - 1 downto Start do
-  begin
-    tmp := bits1[j] + ((lo * bits2[j]) shr ALLOC_STEPS);
-    if (tmp < thresh[j]) and not done then
-    begin
-      if tmp >= allocFloor then tmp := allocFloor else tmp := 0;
-    end
-    else done := True;
-    tmp := IMin(tmp, Cap[j]);
-    Bits[j] := tmp;
-    psum := psum + tmp;
-  end;
   codedBands := EndB;
   while True do
   begin
@@ -1878,5 +1934,6 @@ begin
 end;
 
 initialization
+  InitPulsesOf;
   if HaveCpu then poa_op_uinit;
 end.

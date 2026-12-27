@@ -33,8 +33,8 @@ function SilkEncodeRoom(Toc: Byte; Len: Integer): Integer;
 
 { True if the frame Data[0..Len-1] is read to its end and written back the
   same, byte for byte (its redundant CELT bytes aside, which go as they
-  are): then the model can carry it. Never raises. }
-function SilkRoundTrip(const Data; Len: Integer; Toc: Byte): Boolean;
+  are): then the model can carry it. Never raises. C: as CeltRoundTrip's. }
+function SilkRoundTrip(const Data; Len: Integer; Toc: Byte; C: TOpCoder): Boolean;
 
 implementation
 
@@ -258,77 +258,43 @@ begin
   end;
 end;
 
-{ The shell coder's split of p pulses at Q[at..at+2*h-1] into two halves of
-  h, at level lev; dr: the pulses expected in the h after them. }
-function Split(C: TOpCoder; var S: TSilkState; n, p, lev, idx, at, h, dr, ty: Integer; m: Boolean): Integer;
-var
-  t: PByte;
-  i, l, a, b, lg, d: Integer;
-  q: PLongInt;
-  function LG8(x: Integer): Integer;
-  begin
-    Result := SK_LG[IMin2(x, 63)];
-  end;
+const
+  SHELL_CODE: array[0..3] of PByte = (@SILK_SHELL_CODE_TABLE0, @SILK_SHELL_CODE_TABLE1,
+    @SILK_SHELL_CODE_TABLE2, @SILK_SHELL_CODE_TABLE3);
+
+{ The shell coder's split of p pulses into two halves; what the older
+  formats' models are asked, symbol by symbol, and format 6's for a block it
+  has no better contexts for: the rest go through TOpCoder.Shells. }
+function Split(C: TOpCoder; p, lev, idx: Integer): Integer;
 begin
   if p <= 0 then Exit(0);
-  case lev of
-    0: t := @SILK_SHELL_CODE_TABLE0[SILK_SHELL_CODE_TABLE_OFFSETS[p]];
-    1: t := @SILK_SHELL_CODE_TABLE1[SILK_SHELL_CODE_TABLE_OFFSETS[p]];
-    2: t := @SILK_SHELL_CODE_TABLE2[SILK_SHELL_CODE_TABLE_OFFSETS[p]];
-  else t := @SILK_SHELL_CODE_TABLE3[SILK_SHELL_CODE_TABLE_OFFSETS[p]];
-  end;
-  if m then
-  begin
-    q := @C.Sk[n].HQ[320 + at];
-    l := 0; for i := 1 to h do Inc(l, q[-i]);
-    if h < 4 then begin l := 0; for i := 1 to 2 * h do Inc(l, q[-i] * 4 div (2 * h)); end else l := l * 4 div h;
-    dr := dr * 4 div h;       { both: in 1/4 of a pulse a place }
-    a := 0; b := 0;
-    if ty >= 4 then begin lg := C.Sk[n].HLag; if at - lg - 1 >= -319 then
-      begin
-        for i := -1 to h do begin d := q[i - lg]; Inc(a, d); if (i >= 0) and (i < h) then Inc(a, d); end;
-        for i := h - 1 to 2 * h do if i - lg < 0 then begin d := q[i - lg]; Inc(b, d); if (i >= h) and (i < 2 * h) then Inc(b, d); end;
-      end; end;
-    C.NCx := 8; C.Gx[0] := l; C.Gx[1] := dr; C.Gx[2] := a; C.Gx[3] := b; C.Gx[4] := idx; C.Gx[5] := ty; C.Gx[6] := IMin2(q[-1], 7); C.Gx[7] := IMin2(q[-2], 7);
-  end;
-  Result := C.IcdfP(oeSkShell, lev, idx, t, p + 1, 8);
+  Result := C.IcdfP(oeSkShell, lev, idx, SHELL_CODE[lev] + SILK_SHELL_CODE_TABLE_OFFSETS[p], p + 1, 8);
 end;
 
-procedure Shell(C: TOpCoder; var S: TSilkState; n: Integer; var Q: array of Integer; at, p4, next, ty: Integer; m: Boolean);
+{ p pulses in the 2 shl lev places at Q: each half to its leaves before the
+  next, the order of silk_shell_decoder }
+procedure Shell(C: TOpCoder; Q: PLongInt; p, lev, idx: Integer);
 var
-  p3, p2, p1: array[0..7] of Integer;
-  i, j, k, r3, r2, r1, z: Integer;
+  v: Integer;
 begin
-  p3[0] := Split(C, S, n, p4, 3, 0, at, 8, next div 2, ty, m); p3[1] := p4 - p3[0];
-  { the depth-first order of silk_shell_decoder: each half to its leaves }
-  for i := 0 to 1 do
+  v := Split(C, p, lev, idx);
+  if lev = 0 then
   begin
-    if i = 0 then r3 := p3[1] else r3 := next div 2;           { in the 8 after }
-    p2[2 * i] := Split(C, S, n, p3[i], 2, i, at + 8 * i, 4, r3 div 2, ty, m); p2[2 * i + 1] := p3[i] - p2[2 * i];
-    for j := 0 to 1 do
-    begin
-      if j = 0 then r2 := p2[2 * i + 1] else r2 := r3 div 2;   { in the 4 after }
-      p1[4 * i + 2 * j] := Split(C, S, n, p2[2 * i + j], 1, 2 * i + j, at + 8 * i + 4 * j, 2, r2 div 2, ty, m);
-      p1[4 * i + 2 * j + 1] := p2[2 * i + j] - p1[4 * i + 2 * j];
-      for k := 0 to 1 do
-      begin
-        if k = 0 then r1 := p1[4 * i + 2 * j + 1] else r1 := r2 div 2;
-        z := at + 8 * i + 4 * j + 2 * k;
-        Q[z] := Split(C, S, n, p1[4 * i + 2 * j + k], 0, 4 * i + 2 * j + k, z, 1, r1 div 2, ty, m);
-        Q[z + 1] := p1[4 * i + 2 * j + k] - Q[z];
-        if m then begin C.Sk[n].HQ[320 + z] := Q[z]; C.Sk[n].HQ[321 + z] := Q[z + 1]; end;
-      end;
-    end;
+    Q[0] := v; Q[1] := p - v;
+    Exit;
   end;
+  Shell(C, Q, v, lev - 1, 2 * idx);
+  Shell(C, Q + (1 shl lev), p - v, lev - 1, 2 * idx + 1);
 end;
 
 procedure Pulses(C: TOpCoder; var S: TSilkState; n, sig, qo: Integer; lbrr: Boolean);
 var
-  rate, iter, i, j, k, p, a, ty, s1, s2, s3, g, nx: Integer;
+  rate, iter, i, j, k, p, a, ty, s1, s2, s3, g: Integer;
   m: Boolean;
   sum, nls: array[0..MAX_BLOCKS - 1] of Integer;
   q: array[0..MAX_BLOCKS * SHELL_LEN - 1] of Integer;
   icdf: array[0..1] of Byte;
+  g6: TOpShell;
 begin
   m := (C.Ox <> nil) and (not lbrr or (S.Frames > 1)); ty := sig * 2 + qo;
   if m then with C.Sk[n + 2 * Ord(lbrr)] do
@@ -365,16 +331,22 @@ begin
     end;
     if m then C.Sk[n + 2 * Ord(lbrr)].HSums[20 + i] := sum[i];
   end;
-  for i := 0 to iter - 1 do
+  if m or (C.Hook = nil) then
   begin
-    if i + 1 < iter then nx := sum[i + 1] else nx := sum[i];
-    if sum[i] > 0 then Shell(C, S, n + 2 * Ord(lbrr), q, i * SHELL_LEN, sum[i], nx, ty, m)
-    else for k := 0 to SHELL_LEN - 1 do begin q[i * SHELL_LEN + k] := 0; if m then C.Sk[n + 2 * Ord(lbrr)].HQ[320 + i * SHELL_LEN + k] := 0; end;
-  end;
+    g6.Code := @SHELL_CODE[0]; g6.Ofs := @SILK_SHELL_CODE_TABLE_OFFSETS[0];
+    g6.Q := @q[0]; g6.Hp := @C.Sk[n + 2 * Ord(lbrr)].HP[320];
+    g6.Ty := ty; g6.Lag := 0;
+    if ty >= 4 then g6.Lag := C.Sk[n + 2 * Ord(lbrr)].HLag;
+    C.Shells(g6, m, sum, iter);
+  end
+  else
+    for i := 0 to iter - 1 do Shell(C, @q[i * SHELL_LEN], sum[i], 3, 0);
   if m then with C.Sk[n + 2 * Ord(lbrr)] do
   begin
     { this frame ends where the next begins }
-    for k := 319 downto 0 do if k >= 320 - iter * 16 then HQ[k] := HQ[k + iter * 16] else HQ[k] := 0;
+    k := 320 - iter * 16; j := HP[320];
+    FillChar(HP[0], k * SizeOf(HP[0]), 0);
+    for k := k to 320 do HP[k] := HP[k + iter * 16] - j;
     for k := 0 to 19 do if k >= 20 - iter then HSums[k] := sum[k - (20 - iter)] else HSums[k] := 0;
   end;
   for i := 0 to iter - 1 do
@@ -398,9 +370,10 @@ begin
     begin
       if (p and $1F) < 6 then j := p and $1F else j := 6;
       icdf[0] := SILK_SIGN_ICDF[7 * (qo + 2 * sig) + j];
-      for k := 0 to SHELL_LEN - 1 do
-        if q[i * SHELL_LEN + k] > 0 then
-          C.Icdf(oeSkSign, j, qo + 2 * sig, icdf, 8);
+      p := 0;
+      for k := 0 to SHELL_LEN - 1 do Inc(p, Ord(q[i * SHELL_LEN + k] > 0));
+      if (C.Hook = nil) or (C.Ox <> nil) then C.Signs(j, qo + 2 * sig, icdf[0], p)
+      else for k := 1 to p do C.IcdfP(oeSkSign, j, qo + 2 * sig, @icdf[0], 2, 8);
     end;
   end;
 end;
@@ -474,7 +447,7 @@ begin
         Indices(C, S, n, i, False, cond, sig, qo);
         C.Salt := 0;
         Pulses(C, S, n, sig, qo, False);
-        if C.Ox <> nil then Move(C.Sk[n], C.SkOld[n, i], SizeOf(TSkHist));
+        if C.Ox <> nil then Move(C.Sk[n], C.SkOld[n, i], SK_IDX);
       end;
     prevOnlyMid := onlyMid;
   end;
@@ -511,6 +484,7 @@ begin
       { the range coder ends before the redundant frame (dec.storage -=
         redundancy_bytes); no bit was read from the end yet }
       C.Storage := Len - RedBytes;
+      if C.Sh <> nil then C.Sh.Storage := C.Storage;
     end;
   end;
   if hybrid then
@@ -524,33 +498,19 @@ begin
   end;
 end;
 
-function SilkRoundTrip(const Data; Len: Integer; Toc: Byte): Boolean;
+function SilkRoundTrip(const Data; Len: Integer; Toc: Byte; C: TOpCoder): Boolean;
 var
-  c: TOpCoder;
-  tape: TOpTape;
-  red, red2: Integer;
+  red: Integer;
 begin
   Result := False;
   if (Len <= 1) or (Len > OP_MAX_FRAME) or not OpusIsSilk(Toc) then Exit;
-  c := TOpCoder.Create;
-  tape := TOpTape.Create;
   try
-    try
-      c.Hook := tape;
-      c.InitDecode(Data, Len);
-      SilkFrame(c, Toc, Len, red);
-      if c.Err or ((Toc shr 3 >= 12) and (c.Tell > 8 * LongInt(c.Storage))) then Exit;
-      c.InitEncode(SilkEncodeRoom(Toc, Len));
-      SilkFrame(c, Toc, Len, red2);
-      c.Done;
-      Result := (not c.Err) and (tape.Pos = tape.Cnt) and (red2 = red) and
-                CompareMem(@c.Buf[0], @Data, Len - red);
-    except
-      Result := False;
-    end;
-  finally
-    tape.Free;
-    c.Free;
+    CheckStart(C, Data, Len, SilkEncodeRoom(Toc, Len));
+    SilkFrame(C, Toc, Len, red);
+    Result := (not C.Err) and ((Toc shr 3 < 12) or (C.Tell <= 8 * LongInt(C.Storage))) and
+              CheckEnd(C, Data, Len - red);
+  except
+    Result := False;
   end;
 end;
 

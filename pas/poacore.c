@@ -1426,10 +1426,69 @@ uint32_t poa_op_rank(int32_t n, const int32_t *y, uint32_t *nc)
     const uint32_t *r = op_u[n - j];
     i += r[m];
     m += iabs(y[j]);
-    if (y[j] < 0) i += r[m + 1];
+    i += r[m + 1] & (0u - (y[j] < 0));      /* a sign: no branch */
   }
   *nc = op_u[n][m] + op_u[n][m + 1];
   return i;
+}
+
+/* CELT's bit allocation up to the bands' first shares (clt_compute_allocation and interp_bits2pulses as far
+   as the first symbol it reads): e: the bands' edges, al: the table of 11 rows of 21, all of bands st..en-1.
+   Gives their bits and thresholds, the band the skipping stops at and the bits given out. */
+int32_t poa_op_alloc(const int16_t *e, const uint8_t *al, const int32_t *ofs, const int32_t *cap, int32_t st,
+                     int32_t en, int32_t cc, int32_t lm, int32_t trim, int32_t total, int32_t *bits,
+                     int32_t *thresh, int32_t *skip)
+{
+  int32_t w[21], tr[21], b1[21], b2[21], j, i, lo = 1, hi = 10, mid, sum, done, v;
+  const int32_t fl = cc << 3;
+  for (j = st; j < en; j++) {
+    const int32_t n = e[j + 1] - e[j];
+    w[j] = cc * n;
+    v = 3 * n << lm << 3 >> 4;
+    thresh[j] = v > fl ? v : fl;
+    tr[j] = (w[j] * (trim - 5 - lm) * (en - j - 1) * (1 << (lm + 3)) >> 6) - (n << lm == 1 ? fl : 0);
+  }
+#define SHARE(row, j) (v = w[j] * al[(row) * 21 + (j)] << lm >> 2, v = v > 0 && v + tr[j] < 0 ? 0 : v > 0 ? v + tr[j] : v)
+/* from the top band down: what is short of its threshold gets a floor or nothing, until one is not */
+#define GIVE(x)                                                                                              \
+  for (sum = done = 0, j = en - 1; j >= st; j--) {                                                           \
+    v = x;                                                                                                   \
+    done |= v >= thresh[j];                                                                                  \
+    sum += done ? min32(v, cap[j]) : v >= fl ? fl : 0;                                                       \
+  }
+  while (lo <= hi) {
+    mid = (lo + hi) >> 1;
+    GIVE((SHARE(mid, j), v + ofs[j]))
+    if (sum > total) hi = mid - 1;
+    else lo = mid + 1;
+  }
+  hi = lo--;
+  *skip = st;
+  for (j = st; j < en; j++) {
+    SHARE(lo, j);
+    b1[j] = v + (lo > 0 ? ofs[j] : 0);
+    if (hi >= 11) v = cap[j], v = v > 0 && v + tr[j] < 0 ? 0 : v > 0 ? v + tr[j] : v;
+    else SHARE(hi, j);
+    v += ofs[j] - b1[j];
+    b2[j] = v > 0 ? v : 0;
+    if (ofs[j] > 0) *skip = j;
+  }
+  for (lo = 0, hi = 64, i = 0; i < 6; i++) {
+    mid = (lo + hi) >> 1;
+    GIVE(b1[j] + (mid * b2[j] >> 6))
+    if (sum > total) hi = mid;
+    else lo = mid;
+  }
+  for (sum = done = 0, j = en - 1; j >= st; j--) {
+    v = b1[j] + (lo * b2[j] >> 6);
+    done |= v >= thresh[j];
+    v = min32(done ? v : v >= fl ? fl : 0, cap[j]);
+    bits[j] = v;
+    sum += v;
+  }
+#undef SHARE
+#undef GIVE
+  return sum;
 }
 
 /* ---- the Theora and Speex models' symbols (poathmodel.pas: Generic and
