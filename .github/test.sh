@@ -163,6 +163,10 @@ if [ "$(uname -s)" = Linux ] && command -v nm > /dev/null; then
   nm -u "$OUT"/lib/c/*.o | awk 'NF {print $NF}' | grep -v ':$' | grep -vx '_GLOBAL_OFFSET_TABLE_' | sort -u | comm -23 - "$OUT/lib/defined.txt" > "$OUT/lib/undefined.txt"
   if [ -s "$OUT/lib/undefined.txt" ]; then cat "$OUT/lib/undefined.txt"; echo "FAIL: libpoa's C objects need a library"; exit 1; fi
 fi
+# shifts that clang makes out of floating point, and FreePascal ends on (build_c.sh)
+if command -v objdump > /dev/null && objdump -d "$OUT"/lib/c/poacore.o | grep 'cvttps2dq.*%xmm'; then
+  echo "FAIL: poacore.c converts floats where it has none"; exit 1
+fi
 # the test finds the library by its rpath alone (no DYLD_LIBRARY_PATH: on
 # macOS the install name a program records is @rpath/poa.dylib, not the
 # path the library was built at)

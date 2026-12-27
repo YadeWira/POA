@@ -22,6 +22,11 @@ CC=${CC:-cc}
 FLAGS="-O3 -fwrapv -ffp-contract=off -fno-stack-protector"
 if $CC --version 2>/dev/null | grep -qi clang; then
   FLAGS="$FLAGS -fno-builtin"
+  # plain C stays plain: clang makes shifts side by side out of floating
+  # point (cvttps2dq), which raises an exception for one by 31 bits or for a
+  # lane not used, and FreePascal ends the program on it (.github/test.sh
+  # looks for it in the build with vectors)
+  case " $* " in *" -DPOA_SCALAR "*) FLAGS="$FLAGS -fno-vectorize -fno-slp-vectorize" ;; esac
 else
   FLAGS="$FLAGS -fno-tree-loop-distribute-patterns"
 fi
