@@ -43,7 +43,7 @@ typedef struct {
   uint16_t ap[2][1024 * 16 * 33];
   uint16_t hp[2][96][64], fl[8]; /* the headers' own */
   ImCh c[2];
-  int64_t a[IM_K][FL6_K], b[1][FL6_K];
+  int64_t a[IM_K][IM_K + 4];
   int32_t lw[1][FL6_K];
   Fl6Work wk;
 } ImM;
@@ -114,14 +114,14 @@ static void im_solve(ImM *M, ImCh *c, const ImCh *o, int32_t late)
   }
   z = __builtin_clzll((uint64_t)mx) - 4; /* mx 2^z under 2^60 */
   for (i = 0; i < IM_K; i++) {
-    for (j = 0; j <= i; j++) M->a[i][j] = shs(c->cv[i + 1][j + 1], z);
-    M->b[0][i] = shs(c->cv[i + 1][0], z);
+    for (j = 0; j <= i; j++) M->a[j][i] = shs(c->cv[i + 1][j + 1], z);
+    M->a[i][IM_K] = shs(c->cv[i + 1][0], z);
   }
   g = shs(1 << 20, z);
   if (z > 40 || g > 1ll << 58) g = 1ll << 58;
   {
     const int64_t rg[2] = {g, g};
-    fl6_solve(&M->wk, IM_K, &M->a[0][0], (const int64_t(*)[FL6_K])M->b, 1, M->lw, 20, rg, 0, FL6_K);
+    fl6_solve(&M->wk, IM_K, &M->a[0][0], 1, M->lw, 20, rg, 0, IM_K + 4, 0);
   }
   for (i = 0; i < IM_K; i++) c->lw[i] = M->lw[0][i];
 }

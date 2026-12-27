@@ -52,11 +52,12 @@ typedef struct {
 typedef struct {
   int16_t st16[4096], lgt[4096];
   uint16_t sq16[4096];
-  int32_t rec[1024];
+  uint32_t rec[1024]; /* 2^17 / (2 n + 3), in both halves */
   int32_t bits; /* log2 of a table's places: 14 to 20 */
   uint32_t *tb[S6_NC];
   int16_t w[2][4096 * S6_NI] V6_AL;
   uint16_t ap[4096 * 33];
+  int16_t lc[5][5][128] V6_AL; /* s6_near's */
   int32_t mode, fpp; /* the header's */
   /* the packet */
   int32_t md, n, at, fail;
@@ -78,9 +79,26 @@ typedef struct {
 static inline void s6_upd(const Sx6 *M, uint32_t *s, int32_t bit)
 {
   uint32_t v = *s, n = v & 1023, p = v >> 10; /* 22 bits of probability */
-  if (bit) p += (uint32_t)(((uint64_t)(4194303 - p) * (uint32_t)M->rec[n]) >> 16);
-  else p -= (uint32_t)(((uint64_t)p * (uint32_t)M->rec[n]) >> 16);
-  *s = p << 10 | (n + (n < 1023));
+  const uint32_t r = M->rec[n] & 65535, m = bit ? 4194303 : 0;
+  p ^= m; /* from the bit's end */
+  p -= (p >> 16) * r + ((p & 65535) * r >> 16);
+  *s = (p ^ m) << 10 | (n + (n < 1023));
+}
+#if POA_SSE2
+/* four of them */
+static inline __m128i s6_upd4(__m128i v, __m128i r, __m128i m)
+{
+  const __m128i k = _mm_set1_epi32(1023), n = _mm_and_si128(v, k);
+  __m128i p = _mm_xor_si128(_mm_srli_epi32(v, 10), m);
+  p = _mm_sub_epi32(p, _mm_add_epi32(_mm_mulhi_epu16(p, r), _mm_srli_epi32(_mm_mullo_epi16(p, r), 16)));
+  return _mm_or_si128(_mm_slli_epi32(_mm_xor_si128(p, m), 10), _mm_sub_epi32(n, _mm_cmpgt_epi32(k, n)));
+}
+#endif
+/* the first line of table i that a field el will ask for in the context cx */
+static inline void s6_ahead(const Sx6 *M, int32_t el, int32_t i, int32_t cx)
+{
+  __builtin_prefetch(
+      M->tb[i] + (((v6_h2((uint32_t)(el * 64 + i), (uint32_t)cx) + 0x9E3779B1u) >> (36 - M->bits)) << 4), 1);
 }
 /* a field of nb bits, by the contexts M->s.cx; set: the second mixer's weights */
 static __attribute__((noinline)) int32_t s6_sym(Sx6 *M, int32_t el, int32_t v, int32_t nb, int32_t set)
@@ -90,8 +108,6 @@ static __attribute__((noinline)) int32_t s6_sym(Sx6 *M, int32_t el, int32_t v, i
   int32_t loc = 1;
   int16_t st[S6_NI] V6_AL;
   for (i = 0; i < S6_NC; i++) h[i] = v6_h2((uint32_t)(el * 64 + i), (uint32_t)M->s.cx[i]);
-  for (i = 0; i < S6_NI; i++) st[i] = 0;
-  st[S6_NC] = 256;
   if (M->ml) {
     like = M->hist[M->mp & M->hm];
     like = like >> 8 == el ? (like & 255) | 1 << nb : -1;
@@ -104,23 +120,43 @@ static __attribute__((noinline)) int32_t s6_sym(Sx6 *M, int32_t el, int32_t v, i
       }
       loc = 1;
     }
-    uint32_t *s[S6_NC], *mc = 0;
+    if (k && (nb - k) % 4 == 0) /* the next lines, either way: they come while this bit is coded */
+      for (i = 0; i < S6_NC; i++) {
+        const uint32_t *t = M->tb[i];
+        const uint32_t x = h[i] + (uint32_t)node * 2 * 0x9E3779B1u;
+        __builtin_prefetch(t + ((x >> (36 - M->bits)) << 4), 1);
+        __builtin_prefetch(t + (((x + 0x9E3779B1u) >> (36 - M->bits)) << 4), 1);
+      }
+    uint32_t *mc = 0;
     int32_t p, q, s0, s1, p0, p1, e, i1, lb = 0;
     const int32_t sel = (el * 128 + (node < 128 ? node : 127)) & 4095;
     int16_t *w0 = M->w[0] + sel * S6_NI, *w1 = M->w[1] + (set & 4095) * S6_NI;
-    for (i = 0; i < S6_NC; i++) {
-      s[i] = ln[i] + loc;
-      e = (int32_t)(*s[i] & 1023);
-      p = M->st16[*s[i] >> 20];
-      st[i] = (int16_t)(e < 4 ? p * e >> 2 : p);
-    }
-    st[7] = 0;
+    const uint32_t v0 = ln[0][loc], v1 = ln[1][loc], v2 = ln[2][loc], v3 = ln[3][loc], v4 = ln[4][loc],
+                   v5 = ln[5][loc];
+    int32_t lk = 0;
     if (like >= 0 && like >> (k + 1) == node) {
       lb = like >> k & 1;
       mc = M->mc + (v6_clp(M->ml >> 2, 0, 15) * 2 + (k == nb - 1)) * 4 + (M->miss < 3 ? M->miss : 3);
       p = M->st16[*mc >> 20];
-      st[7] = (int16_t)(lb ? p : -p);
+      lk = lb ? p : -p;
     }
+#if POA_SSE2
+    const __m128i va = _mm_setr_epi32((int32_t)v0, (int32_t)v1, (int32_t)v2, (int32_t)v3),
+                  vb = _mm_setr_epi32((int32_t)v4, (int32_t)v5, 1023, 1023), kn = _mm_set1_epi32(1023);
+    /* a counter seen fewer than four times says less */
+    _mm_store_si128(
+        (__m128i *)st,
+        _mm_srai_epi16(
+            _mm_mullo_epi16(_mm_setr_epi16(M->st16[v0 >> 20], M->st16[v1 >> 20], M->st16[v2 >> 20],
+                                           M->st16[v3 >> 20], M->st16[v4 >> 20], M->st16[v5 >> 20], 256,
+                                           (int16_t)lk),
+                            _mm_min_epi16(_mm_packs_epi32(_mm_and_si128(va, kn), _mm_and_si128(vb, kn)),
+                                          _mm_set1_epi16(4))),
+            2));
+#else
+#define S6_IN(v) (M->st16[(v) >> 20] * (int32_t)(((v) & 1023) < 4 ? (v) & 1023 : 4) >> 2)
+    v6_set8(st, S6_IN(v0), S6_IN(v1), S6_IN(v2), S6_IN(v3), S6_IN(v4), S6_IN(v5), 256, lk);
+#endif
     s0 = v6_clp(v6_dot(st, w0, S6_NI) >> 14, -2047, 2047);
     s1 = v6_clp(v6_dot(st, w1, S6_NI) >> 14, -2047, 2047);
     p0 = SQZ(s0);
@@ -136,7 +172,24 @@ static __attribute__((noinline)) int32_t s6_sym(Sx6 *M, int32_t el, int32_t v, i
     v6_train(w0, st, ((e - p0) >> 1) * 30 >> 8, S6_NI);
     v6_train(w1, st, ((e - p1) >> 1) * 30 >> 8, S6_NI);
     v6_apu(M->ap, i1, e);
-    for (i = 0; i < S6_NC; i++) s6_upd(M, s[i], bit);
+#if POA_SSE2
+    {
+      const __m128i m = _mm_set1_epi32(bit ? 4194303 : 0);
+      __m128i a = s6_upd4(va,
+                          _mm_setr_epi32((int32_t)M->rec[v0 & 1023], (int32_t)M->rec[v1 & 1023],
+                                         (int32_t)M->rec[v2 & 1023], (int32_t)M->rec[v3 & 1023]),
+                          m),
+              b = s6_upd4(vb, _mm_setr_epi32((int32_t)M->rec[v4 & 1023], (int32_t)M->rec[v5 & 1023], 0, 0), m);
+      ln[0][loc] = (uint32_t)_mm_cvtsi128_si32(a);
+      ln[1][loc] = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi32(a, 0x55));
+      ln[2][loc] = (uint32_t)_mm_cvtsi128_si32(_mm_unpackhi_epi32(a, a));
+      ln[3][loc] = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi32(a, 0xFF));
+      ln[4][loc] = (uint32_t)_mm_cvtsi128_si32(b);
+      ln[5][loc] = (uint32_t)_mm_cvtsi128_si32(_mm_shuffle_epi32(b, 0x55));
+    }
+#else
+    for (i = 0; i < S6_NC; i++) s6_upd(M, ln[i] + loc, bit);
+#endif
     if (mc) s6_upd(M, mc, bit == lb);
     node = node * 2 + bit;
     loc = loc * 2 + bit;
@@ -205,9 +258,12 @@ static int32_t s6_f(Sx6 *M, int32_t el, int32_t nb, int32_t set, int32_t peek)
     M->fail = 1;
     return 0;
   }
-  if (M->md == S6_DECODE)
-    for (i = 0; i < nb; i++)
-      if (v >> (nb - 1 - i) & 1) M->out[(M->pos + i) >> 3] |= (uint8_t)(128 >> ((M->pos + i) & 7));
+  if (M->md == S6_DECODE) { /* 8 bits at most: in a byte, or two */
+    uint8_t *o = M->out + (M->pos >> 3);
+    i = v << (16 - nb - (int32_t)(M->pos & 7));
+    o[0] |= (uint8_t)(i >> 8);
+    if (i & 255) o[1] |= (uint8_t)i;
+  }
   M->pos += nb;
   return v;
 }
@@ -228,7 +284,8 @@ void poa_s6_init(Sx6 *M, int32_t bits) /* M: zeros, aligned to 64 */
   M->hist = (uint16_t *)(p + (1 << (bits - 1)));
   M->hm = (4u << bits) - 1;
   v6_tabs(M->st16, M->sq16, M->lgt);
-  for (i = 0; i < 1024; i++) M->rec[i] = 131072 / (2 * i + 3);
+  s6_neartab(M);
+  for (i = 0; i < 1024; i++) M->rec[i] = (uint32_t)(131072 / (2 * i + 3)) * 65537u;
   for (q = 0; q < 2; q++)
     for (i = 0; i < 4096; i++) {
       for (k = 0; k < S6_NC; k++) M->w[q][i * S6_NI + k] = 3500;

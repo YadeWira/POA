@@ -57,6 +57,8 @@ function FlacNativeWalk(P: PByte; n: SizeInt; eof: Boolean; var w: TFlnWalk): Si
 
 implementation
 
+uses poafl6;
+
 type
   { the reader wants a hook; where a frame ends needs none of its fields }
   TNoHook = class(TFlHook)
@@ -145,18 +147,23 @@ begin
         Break;
       end;
       if not FlacIsFrame(P + at, m) then Break;
-      c.InitDecode(P + at, m);
-      try
-        c.Frame;
-      except
-        on EFlacOverrun do
-        begin
-          if more then begin w.Want := 2 * SizeUInt(m); Exit(-1); end;
-          Break;
+      len := Fl6Span(P + at, m, info.Bps);
+      if len = 0 then
+      begin
+        c.InitDecode(P + at, m);
+        try
+          c.Frame;
+        except
+          on EFlacOverrun do
+          begin
+            if more then begin w.Want := 2 * SizeUInt(m); Exit(-1); end;
+            Break;
+          end;
+          on EFlac do Break;
         end;
-        on EFlac do Break;
+        len := c.OutBytes;
       end;
-      Inc(at, c.OutBytes);
+      Inc(at, len);
       w.At := SizeUInt(at);
       w.Want := 0;
       if w.Frames < High(w.Frames) then Inc(w.Frames);
@@ -200,6 +207,8 @@ var
     m := n - p;
     if m > FLN_MAX_FRAME then m := FLN_MAX_FRAME;
     if not FlacIsFrame(@a[p], m) then Exit;
+    Result := Fl6Span(@a[p], m, info.Bps);
+    if Result > 0 then Exit;
     try
       c.InitDecode(@a[p], m);
       c.Frame;

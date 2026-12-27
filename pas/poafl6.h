@@ -89,8 +89,9 @@ typedef struct {
 /* what is too large for the stack (a Windows compiler asks its library for
    more than a page of it) */
 typedef struct {
-  uint64_t l[FL6_K][FL6_K + 2] __attribute__((aligned(16)));
-  int64_t T[FL6_K + 1][FL6_K + 1], A[FL6_K][FL6_K];
+  /* the right sides' rows too, two at most, and three more: they go by four */
+  uint64_t l[FL6_K + 5][FL6_K + 4] __attribute__((aligned(32)));
+  int64_t T[FL6_K + 1][FL6_K + 1], A[FL6_K][FL6_K + 4];
   int32_t hb[2][FL6_B + FL6_K + 8];
   uint64_t sum[512];
 } Fl6Work;
@@ -239,30 +240,95 @@ static inline int64_t shs(int64_t v, int32_t s)
 }
 
 /* w (Q24): the solution of A w = b, k unknowns. A (Q60, its diagonal
-   under 1) by rows of FL6_K, its lower half; b Q60. */
+   under 1) by rows of `stride`, its upper half; after a row's k values those of the nb right sides, Q60 (and
+   three more may be read). */
 #define FL6_BI (1 << 30)
-/* the sum of u[q] v[q], 32-bit values in 64-bit lanes, mod 2^64 */
-static inline uint64_t fl6_udot(const uint64_t *u, const uint64_t *v, int32_t n)
+/* d[t]: the sum of u[q] v[q] for q < n, u the t-th of four rows, 32-bit values in 64-bit lanes, mod 2^64. v is
+   0 from n to the next multiple of 4 */
+#define FL6_ROW (FL6_K + 4)
+static inline void fl6_udot4(uint64_t *d, const uint64_t *u, const uint64_t *v, int32_t n)
 {
-  uint64_t d;
-  ptrdiff_t i = 0;
+  int32_t i;
 #if defined(__SSE2__) && !defined(POA_SCALAR)
-  __m128i s = _mm_setzero_si128(), t = s;
-  for (; i + 4 <= n; i += 4) {
-    s = _mm_add_epi64(
-        s, _mm_mul_epu32(_mm_load_si128((const __m128i *)(u + i)), _mm_load_si128((const __m128i *)(v + i))));
-    t = _mm_add_epi64(t, _mm_mul_epu32(_mm_load_si128((const __m128i *)(u + i + 2)),
-                                       _mm_load_si128((const __m128i *)(v + i + 2))));
+  __m128i s0 = _mm_setzero_si128(), s1 = s0, s2 = s0, s3 = s0;
+#define FL6_UM(t) _mm_mul_epu32(y, _mm_load_si128((const __m128i *)(u + (t) * FL6_ROW + i)))
+  for (i = 0; i < n; i += 2) {
+    const __m128i y = _mm_load_si128((const __m128i *)(v + i));
+    s0 = _mm_add_epi64(s0, FL6_UM(0));
+    s1 = _mm_add_epi64(s1, FL6_UM(1));
+    s2 = _mm_add_epi64(s2, FL6_UM(2));
+    s3 = _mm_add_epi64(s3, FL6_UM(3));
   }
-  s = _mm_add_epi64(s, t);
-  s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
-  _mm_storel_epi64((__m128i *)&d, s);
+#undef FL6_UM
+  _mm_storeu_si128((__m128i *)d, _mm_add_epi64(_mm_unpacklo_epi64(s0, s1), _mm_unpackhi_epi64(s0, s1)));
+  _mm_storeu_si128((__m128i *)(d + 2), _mm_add_epi64(_mm_unpacklo_epi64(s2, s3), _mm_unpackhi_epi64(s2, s3)));
 #else
-  d = 0;
+  int32_t t;
+  for (t = 0; t < 4; t++, u += FL6_ROW)
+    for (d[t] = 0, i = 0; i < n; i++) d[t] += (uint64_t)(uint32_t)u[i] * (uint32_t)v[i];
 #endif
-  for (; i < n; i++) d += (uint64_t)(uint32_t)u[i] * (uint32_t)v[i];
-  return d;
 }
+#if defined(__x86_64__) && !defined(POA_SCALAR)
+#define FL6_AVX 1
+#define FL6_T2 __attribute__((target("avx2")))
+/* and what fl6_solve does with them: the n-th values of the four rows u, their sums rs with them */
+static inline FL6_T2 void fl6_next4a(uint64_t *u, uint64_t *rs, const int64_t *a, const uint64_t *v, int32_t n,
+                                     uint64_t c, int32_t e, int32_t r)
+{
+  __m256i s0 = _mm256_setzero_si256(), s1 = s0, s2 = s0, s3 = s0;
+  int32_t i;
+#define FL6_UM(t) _mm256_mul_epu32(y, _mm256_load_si256((const __m256i *)(u + (t) * FL6_ROW + i)))
+  for (i = 0; i < n; i += 4) {
+    const __m256i y = _mm256_load_si256((const __m256i *)(v + i));
+    s0 = _mm256_add_epi64(s0, FL6_UM(0));
+    s1 = _mm256_add_epi64(s1, FL6_UM(1));
+    s2 = _mm256_add_epi64(s2, FL6_UM(2));
+    s3 = _mm256_add_epi64(s3, FL6_UM(3));
+  }
+#undef FL6_UM
+  s0 = _mm256_add_epi64(_mm256_unpacklo_epi64(s0, s1), _mm256_unpackhi_epi64(s0, s1));
+  s2 = _mm256_add_epi64(_mm256_unpacklo_epi64(s2, s3), _mm256_unpackhi_epi64(s2, s3));
+  s0 = _mm256_add_epi64(_mm256_permute2x128_si256(s0, s2, 0x20), _mm256_permute2x128_si256(s0, s2, 0x31));
+  s1 = _mm256_loadu_si256((const __m256i *)rs);
+  s0 = _mm256_sub_epi64(_mm256_loadu_si256((const __m256i *)a), s0);
+  s0 = _mm256_add_epi64(s0, _mm256_add_epi64(_mm256_slli_epi64(s1, 30), _mm256_set1_epi64x((int64_t)c)));
+  { /* fl6_mr and fl6_unit: held a hair under 2, not at it, for 32 bits; times r (0.7 at least) that is over 1
+       all the same */
+    const __m256i lim = _mm256_set1_epi64x((((int64_t)1 << 61) - 1) >> e), one = _mm256_set1_epi64x(1 << 30),
+                  low = _mm256_sub_epi64(_mm256_setzero_si256(), lim), bias = _mm256_set1_epi64x((int64_t)1 << 33);
+    s0 = _mm256_blendv_epi8(s0, lim, _mm256_cmpgt_epi64(s0, lim));
+    s0 = _mm256_blendv_epi8(s0, low, _mm256_cmpgt_epi64(low, s0));
+    /* >> 30: only its lower 32 bits are asked for; then the product's, its sign kept */
+    s0 = _mm256_srli_epi64(_mm256_sll_epi64(s0, _mm_cvtsi32_si128(e)), 30);
+    s0 = _mm256_mul_epi32(s0, _mm256_set1_epi32(r));
+    s0 = _mm256_sub_epi64(_mm256_srli_epi64(_mm256_add_epi64(s0, _mm256_slli_epi64(bias, 30)), 30), bias);
+    s0 = _mm256_add_epi64(s0, one); /* 0 to 2^31 */
+    s0 = _mm256_andnot_si256(_mm256_cmpgt_epi64(_mm256_setzero_si256(), s0), s0);
+    s2 = _mm256_add_epi64(one, one);
+    s0 = _mm256_blendv_epi8(s0, s2, _mm256_cmpgt_epi64(s0, s2));
+  }
+  _mm256_storeu_si256((__m256i *)rs, _mm256_add_epi64(s1, s0));
+  {
+    const __m128i x = _mm256_castsi256_si128(s0), y = _mm256_extracti128_si256(s0, 1);
+    _mm_storel_epi64((__m128i *)(u + n), x);
+    _mm_storeh_pd((double *)(u + FL6_ROW + n), _mm_castsi128_pd(x));
+    _mm_storel_epi64((__m128i *)(u + 2 * FL6_ROW + n), y);
+    _mm_storeh_pd((double *)(u + 3 * FL6_ROW + n), _mm_castsi128_pd(y));
+  }
+}
+/* a[q] -= (l[q] - 2^30) s, q < n and up to the next multiple of 4 */
+static inline FL6_T2 void fl6_backa(int64_t *a, const uint64_t *l, int32_t s, int32_t n)
+{
+  const __m256i y = _mm256_set1_epi32(s), one = _mm256_set1_epi64x(1 << 30);
+  int32_t i;
+  for (i = 0; i < n; i += 4)
+    _mm256_storeu_si256(
+        (__m256i *)(a + i),
+        _mm256_sub_epi64(_mm256_loadu_si256((const __m256i *)(a + i)),
+                         _mm256_mul_epi32(
+                             _mm256_sub_epi32(_mm256_load_si256((const __m256i *)(l + i)), one), y)));
+}
+#endif
 
 /* s 2^e r, s Q60 (kept where that is under 2), r and the result Q30 */
 static inline int64_t fl6_mr(int64_t s, int32_t e, int32_t r)
@@ -273,58 +339,68 @@ static inline int64_t fl6_mr(int64_t s, int32_t e, int32_t r)
   return (((s << e) >> 30) * (int64_t)r) >> 30;
 }
 
-static void fl6_solve(Fl6Work *wk, int32_t k, const int64_t *a, const int64_t (*b)[FL6_K], int32_t nb,
-                      int32_t (*w)[FL6_K], int32_t reg, const int64_t *ridge, int32_t two, int32_t stride)
+static inline int64_t fl6_unit(int64_t s) { return s > FL6_BI ? FL6_BI : s < -FL6_BI ? -FL6_BI : s; }
+
+static inline __attribute__((always_inline)) void fl6_solve(Fl6Work *wk, const int32_t k, const int64_t *a,
+                                                            const int32_t nb, int32_t (*w)[FL6_K],
+                                                            int32_t reg, const int64_t *ridge, int32_t two,
+                                                            int32_t stride, const int32_t avx)
 {
-  /* the factor's rows, each value + 2^30 so that it is not negative */
-  uint64_t (*restrict l)[FL6_K + 2] = wk->l;
-  uint64_t zz[FL6_K + 2] __attribute__((aligned(16)));
+  /* the factor's rows, each value + 2^30 so that it is not negative; then those of the right sides, which go
+     the same way. By columns: the rows of one do not wait for each other */
+  uint64_t (*restrict l)[FL6_ROW] = wk->l;
   int32_t r[FL6_K], e[FL6_K], i, j, q, t;
-  uint64_t rs[FL6_K]; /* each row's sum */
-  int64_t s, acc[FL6_K];
-  for (i = 0; i < k; i++) {
-    const int64_t *ai = a + i * stride;
-    const int64_t rg = ridge[i & two];
-    uint64_t *li = l[i], si = 0;
-    for (j = 0; j < i; j++) {
-      /* sum (u - B)(v - B) = sum uv - B (sum u + sum v) + j B^2 */
-      s = (int64_t)((uint64_t)ai[j] - fl6_udot(li, l[j], j) + ((si + rs[j]) << 30) - ((uint64_t)j << 60));
-      s = fl6_mr(s, e[j], r[j]);
-      if (s > FL6_BI) s = FL6_BI;
-      if (s < -FL6_BI) s = -FL6_BI;
-      li[j] = (uint64_t)(s + FL6_BI);
-      si += li[j];
-    }
-    rs[i] = si;
-    s = (int64_t)((uint64_t)(ai[i] + (ai[i] >> reg) + rg + ((int64_t)1 << 22)) - fl6_udot(li, li, i) +
-                  (si << 31) - ((uint64_t)i << 60));
+  uint64_t rs[FL6_K + 5], d[4]; /* each row's sum so far */
+  int64_t s, acc[FL6_K + 4];
+  (void)avx;
+  for (i = 0; i < k + nb; i++) rs[i] = 0;
+  for (j = 0; j < k; j++) {
+    uint64_t *lj = l[j];
+    const int64_t *aj = a + j * stride, di = aj[j], rg = ridge[j & two];
+    uint64_t v = 0, c;
+    for (q = 0; q < j; q++) v += (uint64_t)(uint32_t)lj[q] * (uint32_t)lj[q];
+    s = (int64_t)((uint64_t)(di + (di >> reg) + rg + ((int64_t)1 << 22)) - v + (rs[j] << 31) -
+                  ((uint64_t)j << 60));
     {
-      int64_t m = (ai[i] >> (reg + 2)) + (rg >> 2) + ((int64_t)1 << 20);
+      int64_t m = (di >> (reg + 2)) + (rg >> 2) + ((int64_t)1 << 20);
       int32_t x;
       uint32_t u;
       if (s < m) s = m;
       u = fl6_rsqrt((uint64_t)s << 3, &x); /* 1 / sqrt(s / 2^60) = u 2^x / sqrt(2) */
-      r[i] = (int32_t)(((uint64_t)u * 1518500250u) >> 31);
-      e[i] = x;
+      r[j] = (int32_t)(((uint64_t)u * 1518500250u) >> 31);
+      e[j] = x;
+    }
+    for (q = j; q < ((j + 3) & ~3); q++) lj[q] = 0;
+    /* sum (u - B)(v - B) = sum uv - B (sum u + sum v) + j B^2 */
+    c = (rs[j] << 30) - ((uint64_t)j << 60);
+    for (i = j + 1; i < k + nb; i += 4) {
+#ifdef FL6_AVX
+      if (avx) {
+        fl6_next4a(l[i], rs + i, aj + i, lj, j, c, e[j], r[j]);
+        continue;
+      }
+#endif
+      fl6_udot4(d, l[i], lj, j);
+      for (t = i; t < i + 4 && t < k + nb; t++) {
+        s = fl6_unit(fl6_mr((int64_t)((uint64_t)aj[t] - d[t - i] + (rs[t] << 30) + c), e[j], r[j]));
+        l[t][j] = (uint64_t)(s + FL6_BI);
+        rs[t] += (uint64_t)(s + FL6_BI);
+      }
     }
   }
   for (t = 0; t < nb; t++) {
-    uint64_t si = 0;
-    for (i = 0; i < k; i++) {
-      s = (int64_t)((uint64_t)b[t][i] - fl6_udot(l[i], zz, i) + ((si + rs[i]) << 30) - ((uint64_t)i << 60));
-      s = fl6_mr(s, e[i], r[i]);
-      if (s > FL6_BI) s = FL6_BI;
-      if (s < -FL6_BI) s = -FL6_BI;
-      zz[i] = (uint64_t)(s + FL6_BI);
-      si += zz[i];
-    }
-    for (i = 0; i < k; i++) acc[i] = ((int64_t)zz[i] - FL6_BI) << 24;
+    for (i = 0; i < k; i++) acc[i] = ((int64_t)l[k + t][i] - FL6_BI) << 24;
+    for (; i & 3; i++) acc[i] = 0;
     for (i = k - 1; i >= 0; i--) {
       s = fl6_mr(acc[i], e[i], r[i]);
       if (s > INT32_MAX) s = INT32_MAX;
       if (s < -INT32_MAX) s = -INT32_MAX;
       w[t][i] = (int32_t)s;
-      for (q = 0; q < i; q++) acc[q] -= (int64_t)((int32_t)(uint32_t)l[i][q] - FL6_BI) * s;
+#ifdef FL6_AVX
+      if (avx) fl6_backa(acc, l[i], (int32_t)s, i);
+      else
+#endif
+        for (q = 0; q < i; q++) acc[q] -= (int64_t)((int32_t)(uint32_t)l[i][q] - FL6_BI) * s;
     }
   }
 }
@@ -354,10 +430,59 @@ static inline int64_t fl6_dot16(const int16_t *x, const int16_t *y, int32_t n)
 #endif
 }
 
-static void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t ysh)
+/* the sum of x[i] y[i], 32-bit values, over a block; x[n] and y[n] are read (and not used) */
+static inline int64_t fl6_dotb(const int32_t *x, const int32_t *y)
 {
-  int32_t n = g->n, n1 = n + 1, m, i, j, t, e = end - 1, s = end - FL6_B, c, d, k = g->k, sc[2] = {0, 0};
-  int64_t (*restrict T)[FL6_K + 1] = wk->T, (*restrict A)[FL6_K] = wk->A, b[2][FL6_K];
+  int64_t u = 0;
+  int32_t t;
+  for (t = 0; t < FL6_B; t++) u += (int64_t)x[t] * y[t];
+  return u;
+}
+#ifdef FL6_AVX
+static inline FL6_T2 int64_t fl6_sum4(__m256i d)
+{
+  __m128i r = _mm_add_epi64(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
+  int64_t v;
+  _mm_storel_epi64((__m128i *)&v, _mm_add_epi64(r, _mm_unpackhi_epi64(r, r)));
+  return v;
+}
+static inline FL6_T2 int64_t fl6_dotba(const int32_t *x, const int32_t *y)
+{
+  __m256i d = _mm256_setzero_si256(), f = d;
+  int32_t t;
+#define FL6_ML(o)                                                                                            \
+  _mm256_mul_epi32(_mm256_loadu_si256((const __m256i *)(x + t + o)),                                         \
+                   _mm256_loadu_si256((const __m256i *)(y + t + o)))
+  for (t = 0; t < FL6_B; t += 8) {
+    d = _mm256_add_epi64(d, FL6_ML(0));
+    f = _mm256_add_epi64(f, FL6_ML(1)); /* the odd ones */
+  }
+#undef FL6_ML
+  return fl6_sum4(_mm256_add_epi64(d, f));
+}
+static inline FL6_T2 int64_t fl6_dot16a(const int16_t *x, const int16_t *y, int32_t n)
+{
+  __m256i s = _mm256_setzero_si256(), m, g;
+  int32_t i;
+  for (i = 0; i < n; i += 16) {
+    m = _mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)(x + i)), _mm256_loadu_si256((const __m256i *)(y + i)));
+    g = _mm256_srai_epi32(m, 31);
+    s = _mm256_add_epi64(s, _mm256_add_epi64(_mm256_unpacklo_epi32(m, g), _mm256_unpackhi_epi32(m, g)));
+  }
+  return fl6_sum4(s);
+}
+#define FL6_DOTB(x, y) (avx ? fl6_dotba(x, y) : fl6_dotb(x, y))
+#define FL6_DOT16(x, y, n) (avx ? fl6_dot16a(x, y, n) : fl6_dot16(x, y, n))
+#else
+#define FL6_DOTB(x, y) fl6_dotb(x, y)
+#define FL6_DOT16(x, y, n) fl6_dot16(x, y, n)
+#endif
+
+static inline __attribute__((always_inline)) void fl6_olsb(Fl6Work *wk, Fl6Group *g, int32_t end,
+                                                           int32_t wide, int32_t ysh, const int32_t avx)
+{
+  int32_t n = g->n, n1 = n + 1, m, i, j, e = end - 1, s = end - FL6_B, c, d, k = g->k, sc[2] = {0, 0};
+  int64_t (*restrict T)[FL6_K + 1] = wk->T, (*restrict A)[FL6_K + 4] = wk->A;
   int32_t w[2][FL6_K], (*restrict hb)[FL6_B + FL6_K + 8] = wk->hb;
   int32_t *h[2];
   for (c = 0; c < g->nc; c++) {
@@ -371,18 +496,13 @@ static void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t
     int64_t *cv = g->cv[m];
     if (!wide) {
       const int16_t *xs = g->c[m == 1].y16 + s, *ys = g->c[m >= 1].y16 + s;
-      for (j = 0; j <= n; j++) T[0][j] = fl6_dot16(xs, ys - j, FL6_B);
+      for (j = 0; j <= n; j++) T[0][j] = FL6_DOT16(xs, ys - j, FL6_B);
       if (m == 2)
-        for (j = 1; j <= n; j++) T[j][0] = fl6_dot16(xs - j, ys, FL6_B);
+        for (j = 1; j <= n; j++) T[j][0] = FL6_DOT16(xs - j, ys, FL6_B);
     } else
       for (j = 0; j <= n; j++) {
-        int64_t u = 0, v = 0;
-        for (t = 0; t < FL6_B; t++) u += (int64_t)x[t] * y[t - j];
-        T[0][j] = u;
-        if (m == 2) {
-          for (t = 0; t < FL6_B; t++) v += (int64_t)x[t - j] * y[t];
-          T[j][0] = v;
-        }
+        T[0][j] = FL6_DOTB(x, y - j);
+        if (m == 2) T[j][0] = FL6_DOTB(x - j, y);
       }
     for (i = 0; i < n; i++) {
       int64_t xo = x[-1 - i], xn = x[e - i];
@@ -405,24 +525,24 @@ static void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t
   }
   if (g->nc == 1)
     for (i = 0; i < n; i++) {
-      for (j = 0; j <= i; j++) A[i][j] = shs(CV(g->cv[0], j + 1, i + 1), 2 * sc[0]);
-      b[0][i] = shs(CV(g->cv[0], 0, i + 1), 2 * sc[0]);
+      for (j = i; j < n; j++) A[i][j] = shs(CV(g->cv[0], i + 1, j + 1), 2 * sc[0]);
+      A[i][n] = shs(CV(g->cv[0], 0, i + 1), 2 * sc[0]);
     }
   else {
     /* the unknowns by age: left, right, left... */
     int32_t s2 = sc[0] + sc[1];
     for (i = 0; i < n; i++) {
       int64_t *p = A[2 * i], *q = A[2 * i + 1];
-      for (j = 0; j <= i; j++) {
-        p[2 * j] = shs(CV(g->cv[0], j + 1, i + 1), 2 * sc[0]);
+      for (j = i; j < n; j++) {
+        p[2 * j] = shs(CV(g->cv[0], i + 1, j + 1), 2 * sc[0]);
         p[2 * j + 1] = shs(CV(g->cv[2], i + 1, j + 1), s2);
         q[2 * j] = shs(CV(g->cv[2], j + 1, i + 1), s2);
-        q[2 * j + 1] = shs(CV(g->cv[1], j + 1, i + 1), 2 * sc[1]);
+        q[2 * j + 1] = shs(CV(g->cv[1], i + 1, j + 1), 2 * sc[1]);
       }
-      b[0][2 * i] = shs(CV(g->cv[0], 0, i + 1), 2 * sc[0]);
-      b[0][2 * i + 1] = shs(CV(g->cv[2], 0, i + 1), s2);
-      b[1][2 * i] = shs(CV(g->cv[2], i + 1, 0), s2);
-      b[1][2 * i + 1] = shs(CV(g->cv[1], 0, i + 1), 2 * sc[1]);
+      p[2 * n] = shs(CV(g->cv[0], 0, i + 1), 2 * sc[0]);
+      q[2 * n] = shs(CV(g->cv[2], 0, i + 1), s2);
+      p[2 * n + 1] = shs(CV(g->cv[2], i + 1, 0), s2);
+      q[2 * n + 1] = shs(CV(g->cv[1], 0, i + 1), 2 * sc[1]);
     }
   }
   /* the ridge: what the solution misses by, squared, some times over */
@@ -439,7 +559,7 @@ static void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t
       r[c] = shs(u, 2 * sc[c]);
       if (r[c] > (int64_t)1 << 58) r[c] = (int64_t)1 << 58;
     }
-    fl6_solve(wk, k, &A[0][0], (const int64_t (*)[FL6_K])b, g->nc, w, FL6_REG, r, g->nc == 2, FL6_K);
+    fl6_solve(wk, k, &A[0][0], g->nc, w, FL6_REG, r, g->nc == 2, FL6_K + 4, avx);
   }
   for (c = 0; c < g->nc; c++)
     for (i = 0; i < k; i++) {
@@ -458,6 +578,17 @@ static void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t
       }
     }
 }
+
+static __attribute__((noinline)) void fl6_ols(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide, int32_t ysh)
+{ fl6_olsb(wk, g, end, wide, ysh, 0); }
+#ifdef FL6_AVX
+static __attribute__((noinline)) FL6_T2 void fl6_olsa(Fl6Work *wk, Fl6Group *g, int32_t end, int32_t wide,
+                                                      int32_t ysh)
+{ fl6_olsb(wk, g, end, wide, ysh, 1); }
+#define FL6_OLS (avx ? fl6_olsa : fl6_ols)
+#else
+#define FL6_OLS fl6_ols
+#endif
 
 /* ---- the LMS stages ---- */
 
@@ -511,12 +642,11 @@ static int32_t fl6_lms(int16_t *restrict w, const int16_t *restrict x, int32_t n
 #endif
 }
 
-#if defined(__x86_64__) && !defined(POA_SCALAR)
-#define FL6_AVX 1
+#ifdef FL6_AVX
 /* the same with 16 at a time; the same numbers */
-static __attribute__((noinline, target("avx2"))) int32_t fl6_lms_avx2(int16_t *restrict w,
-                                                                      const int16_t *restrict x, int32_t n,
-                                                                      int32_t g)
+static inline FL6_T2 int32_t fl6_lms_avx2(int16_t *restrict w,
+                                                                   const int16_t *restrict x, int32_t n,
+                                                                   int32_t g)
 {
   __m256i G = _mm256_set1_epi16((int16_t)g), one = _mm256_set1_epi16(1), d = _mm256_setzero_si256(), f = d;
   int16_t *we = w + n;
@@ -529,10 +659,12 @@ static __attribute__((noinline, target("avx2"))) int32_t fl6_lms_avx2(int16_t *r
     _mm256_storeu_si256((__m256i *)(w + o), a);                                                              \
     d = _mm256_add_epi32(d, _mm256_madd_epi16(a, _mm256_loadu_si256((const __m256i *)(x + o + 1))));         \
   } while (0)
-  for (; w != we; w += 32, x += 32) {
-    FL6_L2(0, d);
-    FL6_L2(16, f);
-  }
+  if (n == 16) FL6_L2(0, d);
+  else
+    for (; w != we; w += 32, x += 32) {
+      FL6_L2(0, d);
+      FL6_L2(16, f);
+    }
   d = _mm256_add_epi32(d, f);
   r = _mm_add_epi32(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
   r = _mm_add_epi32(r, _mm_shuffle_epi32(r, 0x4E));
@@ -585,7 +717,7 @@ static uint16_t fl6_rt[256];
 
 FL6_IN int64_t poa_fl6_size(int32_t nch) { return (int64_t)sizeof(Fl6) + FL6_MEM(nch); }
 
-/* s: poa_fl6_size(nch) bytes of zeros, aligned to 16; nch channels */
+/* s: poa_fl6_size(nch) bytes of zeros, aligned to 32; nch channels */
 FL6_IN void poa_fl6_init(Fl6 *s, int32_t nch, int32_t bps)
 {
   uint8_t *m = (uint8_t *)(s + 1);
@@ -897,25 +1029,74 @@ static inline int64_t fl6_dot32(const int32_t *w, const int32_t *y, int32_t n)
   return d;
 }
 
+#ifdef FL6_AVX
+/* the same, n a multiple of 8 */
+static inline FL6_T2 int64_t fl6_dot32a(const int32_t *w, const int32_t *y, int32_t n)
+{
+  __m256i d = _mm256_setzero_si256();
+  __m128i r;
+  int64_t v;
+  int32_t i;
+  for (i = 0; i < n; i += 8) {
+    const __m256i a = _mm256_loadu_si256((const __m256i *)(w + i)),
+                  b = _mm256_loadu_si256((const __m256i *)(y + i));
+    d = _mm256_add_epi64(d, _mm256_add_epi64(_mm256_mul_epi32(a, b), _mm256_mul_epi32(_mm256_shuffle_epi32(a, 0xF5),
+                                                                                      _mm256_shuffle_epi32(b, 0xF5))));
+  }
+  r = _mm_add_epi64(_mm256_castsi256_si128(d), _mm256_extracti128_si256(d, 1));
+  r = _mm_add_epi64(r, _mm_unpackhi_epi64(r, r));
+  _mm_storel_epi64((__m128i *)&v, r);
+  return v;
+}
+#define FL6_DOT32(w, y, n) (avx ? fl6_dot32a(w, y, n) : fl6_dot32(w, y, n))
+#else
+#define FL6_DOT32(w, y, n) fl6_dot32(w, y, n)
+#endif
+
 static inline int32_t cl20(int64_t v)
 { return v > 1 << 20 ? 1 << 20 : v < -(1 << 20) ? -(1 << 20) : (int32_t)v; }
 
-static void fl6_stack(Fl6Work *wk, Fl6Stack *t)
+/* five unknowns: too few for AVX2 to help */
+static __attribute__((noinline)) void fl6_stack(Fl6Work *wk, Fl6Stack *t)
 {
   static const int64_t z0[1] = {0};
-  int64_t mx = 1, B[1][FL6_K], M[FL6_ST * FL6_ST];
+  int64_t mx = 1, M[FL6_ST][FL6_ST + 4];
   int32_t W[1][FL6_K], z, i, j;
   for (i = 0; i < FL6_ST; i++)
     if (t->c[i * FL6_ST + i] > mx) mx = t->c[i * FL6_ST + i];
   z = (__builtin_clzll((uint64_t)mx) - 4) & ~1;
   for (i = 0; i < FL6_ST; i++) {
-    for (j = 0; j <= i; j++) M[i * FL6_ST + j] = shs(t->c[i * FL6_ST + j], z);
-    M[i * FL6_ST + i] += (int64_t)32768 << (z > 40 ? 40 : z < 0 ? 0 : z);
-    B[0][i] = shs(t->b[i], z);
+    for (j = 0; j <= i; j++) M[j][i] = shs(t->c[i * FL6_ST + j], z);
+    M[i][i] += (int64_t)32768 << (z > 40 ? 40 : z < 0 ? 0 : z);
+    M[i][FL6_ST] = shs(t->b[i], z);
   }
-  fl6_solve(wk, FL6_ST, M, (const int64_t (*)[FL6_K])B, 1, W, FL6_SR, z0, 0, FL6_ST);
+  fl6_solve(wk, FL6_ST, &M[0][0], 1, W, FL6_SR, z0, 0, FL6_ST + 4, 0);
   for (i = 0; i < FL6_ST; i++) t->g[i] = W[0][i];
 }
+
+#ifdef FL6_AVX
+/* what the stack learns from a sample (fl6_body has the plain loop); four at a time, over the diagonal too, where
+   nobody looks */
+static inline FL6_T2 void fl6_learna(Fl6Stack *t, const int32_t *xs, int64_t e)
+{
+  const __m256i x = _mm256_cvtepi32_epi64(_mm_loadu_si128((const __m128i *)xs)),
+                top = _mm256_set1_epi64x((int64_t)1 << (63 - FL6_SD));
+  const int64_t l = xs[FL6_ST - 1];
+  int32_t i;
+#define FL6_LN4(p, y)                                                                                        \
+  do {                                                                                                       \
+    const __m256i v = _mm256_loadu_si256((const __m256i *)(p)),                                              \
+                  q = _mm256_sub_epi64(_mm256_xor_si256(_mm256_srli_epi64(v, FL6_SD), top), top);            \
+    _mm256_storeu_si256((__m256i *)(p),                                                                      \
+                        _mm256_add_epi64(v, _mm256_sub_epi64(_mm256_mul_epi32(x, _mm256_set1_epi64x(y)), q))); \
+  } while (0)
+  for (i = 0; i < FL6_ST; i++) FL6_LN4(t->c + i * FL6_ST, xs[i]);
+  FL6_LN4(t->b, e);
+#undef FL6_LN4
+  t->c[FL6_ST * FL6_ST - 1] += l * l - (t->c[FL6_ST * FL6_ST - 1] >> FL6_SD);
+  t->b[FL6_ST - 1] += l * e - (t->b[FL6_ST - 1] >> FL6_SD);
+}
+#endif
 
 /* the repeats' buffer: the bytes it should have for the frame at hand, or 0
    when it is large enough; then the new one, of zeros, the old one's words
@@ -990,14 +1171,16 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t *D)
 }
 
 #ifdef FL6_AVX
-#define FL6_LMS(w, x, n, g) ((n) >= 64 && fl6_avx2 ? fl6_lms_avx2(w, x, n, g) : fl6_lms(w, x, n, g))
+#define FL6_LMS(w, x, n, g) (avx ? fl6_lms_avx2(w, x, n, g) : fl6_lms(w, x, n, g))
 #else
 #define FL6_LMS fl6_lms
 #endif
 
 static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, int32_t gi, int32_t c0,
-                                                           const int32_t nc, const int32_t wide)
+                                                           const int32_t nc, const int32_t wide,
+                                                           const int32_t avx)
 {
+  (void)avx;
   const int32_t N = nc == 2 ? FL6_N : FL6_N1;
   Fl6Group *g = &s->g[gi];
   Fl6Frame *f = &s->fr;
@@ -1007,6 +1190,7 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
   int32_t bs = f->bs, as = f->chan, n, c, i, j, lm, fill = g->fill, enc = ac->enc;
   int32_t A[2][2] = {{2, 0}, {0, 2}}, kind[2], ysh = f->ibps > FL6_YB ? f->ibps - FL6_YB : 0;
   int64_t lim[2];
+  int32_t rc[2][32], ro[2];
   for (c = 0; c < nc; c++) kind[c] = f->nch == 2 ? c : 4 + c0 + c;
   if (f->nch == 2 && as >= 8) {
     if (as == 8) {
@@ -1027,6 +1211,13 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
   for (c = 0; c < nc; c++) {
     stk[c] = &s->st[kind[c]];
     lim[c] = ((int64_t)1 << (f->s[c0 + c].bps + f->s[c0 + c].wasted - 1 + 8));
+    /* FLAC's coefficients the oldest sample's first, zeros before to a multiple of 8 */
+    ro[c] = 0;
+    if (f->s[c0 + c].type > 1) {
+      const Fl6Sub *u = &f->s[c0 + c];
+      ro[c] = (u->order + 7) & ~7;
+      for (i = 0; i < ro[c]; i++) rc[c][i] = i < ro[c] - u->order ? 0 : u->coef[ro[c] - 1 - i];
+    }
   }
   lm = fl6_level(g, stk, f->ibps, 0);
   /* a value in Q8 to the stacks' scale */
@@ -1039,7 +1230,7 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       Fl6Chan *h = &g->c[c];
       int64_t d = 0, u;
       if (wide) {
-        for (j = 0; j < nc; j++) d += fl6_dot32(h->w + j * N, g->c[j].y + FL6_PAD + n - N, N);
+        for (j = 0; j < nc; j++) d += FL6_DOT32(h->w + j * N, g->c[j].y + FL6_PAD + n - N, N);
         d >>= 16;
       } else {
         for (j = 0; j < nc; j++) d += fl6_dotw(h->wh[j], h->wl[j], g->c[j].y16 + FL6_PAD + n - N, N);
@@ -1087,9 +1278,12 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       }
       xs[0] = 0;
       if (has) {
-        const int32_t *xp = u->x + n - 1, *co = u->coef;
-        int64_t d = 0;
-        for (i = 0; i < u->order; i++) d += (int64_t)co[i] * xp[-i];
+        int64_t d;
+        if (n >= ro[c]) d = FL6_DOT32(rc[c], u->x + n - ro[c], ro[c]);
+        else {
+          const int32_t *xp = u->x + n - 1;
+          for (d = 0, i = 0; i < u->order; i++) d += (int64_t)u->coef[i] * xp[-i];
+        }
         d >>= u->shift;
         u->fp[n] = (int32_t)d;
         xs[0] = SC((d << (8 + wst)) - base);
@@ -1134,11 +1328,15 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       X[c] = (int64_t)x << wst;
       /* the stack learns */
       e = SC(X[c] * 256 - base);
-      for (i = 0; i < FL6_ST; i++) {
-        int64_t *cr = t->c + i * FL6_ST;
-        for (j = 0; j <= i; j++) cr[j] += (int64_t)xs[i] * xs[j] - (cr[j] >> FL6_SD);
-        t->b[i] += xs[i] * e - (t->b[i] >> FL6_SD);
-      }
+#ifdef FL6_AVX
+      if (avx) fl6_learna(t, xs, e);
+      else
+#endif
+        for (i = 0; i < FL6_ST; i++) {
+          int64_t *cr = t->c + i * FL6_ST;
+          for (j = 0; j <= i; j++) cr[j] += (int64_t)xs[i] * xs[j] - (cr[j] >> FL6_SD);
+          t->b[i] += xs[i] * e - (t->b[i] >> FL6_SD);
+        }
       if ((++t->k & FL6_SK) == 0) fl6_stack(&s->wk, t);
     }
     /* left and right */
@@ -1198,15 +1396,19 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       }
     }
     /* apart, so that the inputs just stored are in the cache when read whole */
-    for (c = 0; c < nc; c++)
-      for (j = 0; j < FL6_NL; j++) {
-        Fl6Lms *l = &g->c[c].l[j];
-        const int32_t ln = fl6_ln[j], qw = fl6_lq[j];
-        l->p = (FL6_LMS(l->w, l->v + FL6_LPAD + n - ln, ln, l->r) + (1 << (qw - 1))) >> qw;
-      }
+    for (c = 0; c < nc; c++) {
+      Fl6Lms *l = g->c[c].l;
+#define FL6_NEXT(ln, qw)                                                                                     \
+  l->p = (FL6_LMS(l->w, l->v + FL6_LPAD + n - ln, ln, l->r) + (1 << (qw - 1))) >> qw;                        \
+  l++
+      FL6_NEXT(1024, 17); /* FL6_LN and FL6_LQ, each length its own code */
+      FL6_NEXT(256, 16);
+      FL6_NEXT(32, 15);
+      FL6_NEXT(16, 14);
+    }
     if (++fill == FL6_B) {
       fill = 0;
-      fl6_ols(&s->wk, g, FL6_PAD + n + 1, wide, ysh);
+      FL6_OLS(&s->wk, g, FL6_PAD + n + 1, wide, ysh);
     }
   }
 #undef SC
@@ -1226,14 +1428,21 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
   }
 }
 
-static __attribute__((noinline)) void fl6_g1n(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)
-{ fl6_body(s, a, gi, c0, 1, 0); }
-static __attribute__((noinline)) void fl6_g2n(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)
-{ fl6_body(s, a, gi, c0, 2, 0); }
-static __attribute__((noinline)) void fl6_g1w(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)
-{ fl6_body(s, a, gi, c0, 1, 1); }
-static __attribute__((noinline)) void fl6_g2w(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)
-{ fl6_body(s, a, gi, c0, 2, 1); }
+#define FL6_G(name, at, nc, wide, avx)                                                                             \
+  static __attribute__((noinline)) at void name(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)                   \
+  { fl6_body(s, a, gi, c0, nc, wide, avx); }
+#define FL6_NONE
+FL6_G(fl6_g1n, FL6_NONE, 1, 0, 0)
+FL6_G(fl6_g2n, FL6_NONE, 2, 0, 0)
+FL6_G(fl6_g1w, FL6_NONE, 1, 1, 0)
+FL6_G(fl6_g2w, FL6_NONE, 2, 1, 0)
+#ifdef FL6_AVX
+/* the same again for the machines that have AVX2 */
+FL6_G(fl6_g1na, FL6_T2, 1, 0, 1)
+FL6_G(fl6_g2na, FL6_T2, 2, 0, 1)
+FL6_G(fl6_g1wa, FL6_T2, 1, 1, 1)
+FL6_G(fl6_g2wa, FL6_T2, 2, 1, 1)
+#endif
 
 /* a pair, or a channel, that holds one value: nothing to code, and the
    history as if it had been so */
@@ -1310,6 +1519,13 @@ static void fl6_group(Fl6 *s, ArCore *a, int32_t gi, int32_t c0)
     fl6_still(s, gi, c0);
     return;
   }
+#ifdef FL6_AVX
+  if (fl6_avx2) {
+    if (s->g[gi].nc == 2) (wide ? fl6_g2wa : fl6_g2na)(s, a, gi, c0);
+    else (wide ? fl6_g1wa : fl6_g1na)(s, a, gi, c0);
+    return;
+  }
+#endif
   if (s->g[gi].nc == 2) {
     if (wide) fl6_g2w(s, a, gi, c0);
     else fl6_g2n(s, a, gi, c0);
@@ -1894,6 +2110,106 @@ FL6_IN intptr_t poa_fl6_read(Fl6 *s, const uint8_t *p, intptr_t n, int32_t sbps)
                    bps + ((f->chan == 8 && c == 1) || (f->chan == 9 && c == 0) || (f->chan == 10 && c == 1))))
       return 0;
   if (fl6_get(&b, (int32_t)(-b.pos & 7))) return 0;
+  e = (intptr_t)(b.pos >> 3);
+  if (fl6_get(&b, 16) != fl6_crc16(p, e) || b.bad) return 0;
+  return e + 2;
+}
+
+/* the length of the FLAC frame at p, of n bytes at most (its CRCs right; depth: what STREAMINFO says), when it
+   is a plain one: no other than poaflac.pas would say, which looks at the rest. 0: not one, or let it look */
+FL6_IN intptr_t poa_fl6_span(const uint8_t *p, intptr_t n, int32_t depth)
+{
+  Fl6Rd b = {p, 16, (int64_t)n * 8, 0};
+  int32_t bsc, src, chan, ssc, bs, nch, bps, c, i, m;
+  uint32_t v;
+  intptr_t e;
+  if (n < 6 || p[0] != 0xFF || (p[1] & 0xFE) != 0xF8) return 0;
+  bsc = (int32_t)fl6_get(&b, 4);
+  src = (int32_t)fl6_get(&b, 4);
+  chan = (int32_t)fl6_get(&b, 4);
+  ssc = (int32_t)fl6_get(&b, 3);
+  if (!bsc || src == 15 || chan > 10 || ssc == 3 || fl6_get(&b, 1)) return 0;
+  v = fl6_get(&b, 8);
+  if (v >= 128) {
+    static const int64_t least[6] = {128, 2048, 65536, 1 << 21, 1 << 26, (int64_t)1 << 31};
+    int64_t num;
+    if (v < 0xC0 || v == 0xFF) return 0;
+    for (m = 1; v >> (6 - m) & 1; m++);
+    num = m > 5 ? 0 : v & ((1u << (6 - m)) - 1);
+    for (i = 0; i < m; i++) {
+      v = fl6_get(&b, 8);
+      if ((v & 0xC0) != 0x80) return 0;
+      num = num << 6 | (v & 63);
+    }
+    if (num < least[m - 1]) return 0;
+  }
+  bs = bsc == 1 ? 192 : bsc < 6 ? 576 << (bsc - 2) : bsc == 6 ? (int32_t)fl6_get(&b, 8) + 1
+     : bsc == 7 ? (int32_t)fl6_get(&b, 16) + 1 : 256 << (bsc - 8);
+  if (src > 11) (void)fl6_get(&b, src == 12 ? 8 : 16);
+  e = (intptr_t)(b.pos >> 3);
+  if (b.bad || fl6_get(&b, 8) != fl6_crc8(p, e)) return 0;
+  nch = chan < 8 ? chan + 1 : 2;
+  bps = ssc ? fl6_ssb[ssc] : depth;
+  if (bps < 4 || bps > 24) return 0;
+  for (c = 0; c < nch; c++) {
+    int32_t d = bps + ((chan == 8 && c == 1) || (chan == 9 && c == 0) || (chan == 10 && c == 1)), type, order, pb,
+            po, cnt;
+    if (fl6_get(&b, 1)) return 0;
+    type = (int32_t)fl6_get(&b, 6);
+    if (fl6_get(&b, 1)) {
+      do
+        if (--d < 1) return 0;
+      while (!fl6_get(&b, 1));
+    }
+    if (type < 2) {
+      b.pos += type ? (int64_t)d * bs : d;
+      if (b.pos > b.len) return 0;
+      continue;
+    }
+    if (type >= 8 && type <= 12) order = type - 8;
+    else if (type >= 32) order = type - 31;
+    else return 0;
+    if (order > bs) return 0;
+    b.pos += (int64_t)d * order;
+    if (b.pos > b.len) return 0;
+    if (type >= 32) {
+      int32_t prec = (int32_t)fl6_get(&b, 4);
+      if (prec == 15) return 0;
+      b.pos += 5 + (prec + 1) * order;
+      if (b.pos > b.len) return 0;
+    }
+    pb = 4 + (int32_t)fl6_get(&b, 2);
+    if (pb > 5) return 0;
+    po = (int32_t)fl6_get(&b, 4);
+    cnt = bs >> po;
+    if (cnt << po != bs || cnt < order) return 0;
+    for (i = 0; i < 1 << po; i++) {
+      int32_t k = (int32_t)fl6_get(&b, pb), left = i ? cnt : cnt - order;
+      if (b.bad) return 0;
+      if (k == (1 << pb) - 1) {
+        b.pos += (int64_t)fl6_get(&b, 5) * left;
+        if (b.pos > b.len) return 0;
+        continue;
+      }
+      while (left > 0) { /* the codes that are whole in 57 bits at a time */
+        uint64_t w = fl6_peek(&b);
+        int32_t z, at = 0;
+        for (; left > 0 && w; left--) {
+          z = __builtin_clzll(w) + 1 + k;
+          if (at && at + z > 57) break;
+          at += z;
+          if (at > 57) { /* the first, a long one: its zeros are what counts */
+            left--;
+            break;
+          }
+          w = w << (z - k) << k;
+        }
+        b.pos += at ? at : 57; /* a run of zeros goes on */
+        if (b.pos > b.len) return 0;
+      }
+    }
+  }
+  if (b.bad || fl6_get(&b, (int32_t)(-b.pos & 7))) return 0;
   e = (intptr_t)(b.pos >> 3);
   if (fl6_get(&b, 16) != fl6_crc16(p, e) || b.bad) return 0;
   return e + 2;

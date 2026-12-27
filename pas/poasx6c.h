@@ -16,23 +16,54 @@ static const int32_t S6_OL[32] = {
     371,  493,   656,   873,   1162,  1546,  2057,  2738,  3643,  4848,  6451,
     8585, 11424, 15202, 20230, 26920, 35823, 47671, 63437, 84417, 112336}; /* 16 exp(q / 3.5) */
 static const int16_t S6_S3[8] = {63, 167, 318, 438, 569, 736, 961, 1359}, S6_S1[2] = {722, 1077};
-/* the entry of a codebook nearest to a target, 4 (or 1, or 1/2) times finer than the entries */
-static int32_t s6_near(const int8_t *cb, int32_t d, const int32_t *t, int32_t mul)
+/* the spectrum's codebooks for s6_near: entries 1, 2 or 4 times over, by pairs of values, a 0 in the tenth's place
+   of the ones of five */
+static const int8_t *const S6_LC[5] = {SX_L, SX_L_low1, SX_L_low2, SX_L_high1, SX_L_high2};
+static const int8_t S6_LM[5] = {4, 2, 1, 2, 1};
+static void s6_neartab(Sx6 *M)
 {
+  int32_t s, i, k;
+  for (s = 0; s < 5; s++)
+    for (k = 0; k < (s ? 6 : 10); k++)
+      for (i = 0; i < 64; i++)
+        M->lc[s][k / 2][i * 2 + k % 2] = (int16_t)(s && k == 5 ? 0 : S6_LC[s][i * (s ? 5 : 10) + k] * S6_LM[s]);
+}
+/* the entry of codebook s nearest to a target of 10 values, or 5 and a 0 (all under 2^13: sums of a few entries) */
+static int32_t s6_near(const Sx6 *M, int32_t s, const int32_t *t)
+{
+  const int32_t n = s ? 3 : 5;
   int32_t i, k, b = 0;
-  int64_t bd = (int64_t)1 << 62;
-  for (i = 0; i < 64; i++) {
-    int64_t e = 0;
-    for (k = 0; k < d; k++) {
-      const int32_t x = t[k] - cb[i * d + k] * mul;
-      e += (int64_t)x * x;
-    }
-    if (e < bd) {
-      bd = e;
-      b = i;
+#if POA_SSE2
+  __m128i e[16], m = _mm_set1_epi32(INT32_MAX), q;
+  for (i = 0; i < 16; i++) e[i] = _mm_setzero_si128();
+  for (k = 0; k < n; k++) {
+    const __m128i *c = (const __m128i *)M->lc[s][k];
+    q = _mm_set1_epi32((int32_t)((uint32_t)t[2 * k + 1] << 16 | (uint16_t)t[2 * k]));
+    for (i = 0; i < 16; i++) {
+      const __m128i x = _mm_sub_epi16(q, _mm_load_si128(c + i));
+      e[i] = _mm_add_epi32(e[i], _mm_madd_epi16(x, x));
     }
   }
+#define S6_MIN(a, b)                                                                                         \
+  (q = _mm_cmpgt_epi32(a, b), _mm_or_si128(_mm_and_si128(q, b), _mm_andnot_si128(q, a)))
+  for (i = 0; i < 16; i++) m = S6_MIN(m, e[i]);
+  m = S6_MIN(m, _mm_shuffle_epi32(m, 0x4E));
+  m = S6_MIN(m, _mm_shuffle_epi32(m, 0xB1));
+  for (i = 0; !(b = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(m, e[i])))); i++);
+  return i * 4 + __builtin_ctz((uint32_t)b);
+#else
+  int32_t e[64], x, y;
+  for (i = 0; i < 64; i++) e[i] = 0;
+  for (k = 0; k < n; k++)
+    for (i = 0; i < 64; i++) {
+      x = t[2 * k] - M->lc[s][k][i * 2];
+      y = t[2 * k + 1] - M->lc[s][k][i * 2 + 1];
+      e[i] += x * x + y * y;
+    }
+  for (i = 1; i < 64; i++)
+    if (e[i] < e[b]) b = i;
   return b;
+#endif
 }
 #define CX(i, v) (M->s.cx[i] = (int32_t)(v))
 #define F(el, nb, set) s6_f(M, el, nb, set, 0)
@@ -51,12 +82,12 @@ static int32_t s6_voiced(const Sx6 *M, const int32_t *x, int32_t lag)
   static const int16_t T[7] = {-192, -128, -91, -64, -43, -27, -12}; /* 64 log2 of 1/8 to 7/8 */
   int16_t b[S6_W] V6_AL, c[S6_W] V6_AL;
   int32_t i, mx = 1, sh = 0, d, e;
-  const int32_t *o = x - S6_W;
-  for (i = 0; i < S6_W; i++) mx |= v6_iab(o[i]) | v6_iab(o[i - lag]);
+  const int32_t *o = x - S6_W, *l = o - lag;
+  for (i = 0; i < S6_W; i++) mx |= ((o[i] ^ o[i] >> 31) - (o[i] >> 31)) | ((l[i] ^ l[i] >> 31) - (l[i] >> 31));
   while (mx >> sh > 4095) sh++;
   for (i = 0; i < S6_W; i++) {
     b[i] = (int16_t)(o[i] >> sh);
-    c[i] = (int16_t)(o[i - lag] >> sh);
+    c[i] = (int16_t)(l[i] >> sh);
   }
   d = v6_dot(b, c, S6_W);
   if (d <= 0) return 0;
@@ -70,6 +101,7 @@ static int32_t s6_nb(Sx6 *M)
 {
   int32_t n2 = 0, ne = 0, v, k, i, j, id, adv, sm, dsf, c = M->s.pm[0], on = M->md != S6_READ;
   const int8_t *N;
+  uint32_t inv;
   for (;;) {
     if (M->pos + 5 > M->lim) return 0;
     for (i = 0; i < S6_NC; i++) CX(i, 0);
@@ -124,12 +156,12 @@ static int32_t s6_nb(Sx6 *M)
   if (!sm) return 1;
   N = S6_NB[sm];
   dsf = N[6] ? 40 / N[6] : 0;
+  inv = dsf ? 0xFFFFFFFFu / (uint32_t)dsf + 1 : 0;
   /* the spectrum */
   {
     int32_t cur[10];
     for (i = 0; i < 10; i++) cur[i] = 0;
     for (i = 0; i < N[0]; i++) {
-      static const int8_t *const LC[5] = {SX_L, SX_L_low1, SX_L_low2, SX_L_high1, SX_L_high2};
       const int32_t *o = M->s.f0 + 8 + 0, *q = M->s.f1 + 8;
       int32_t st = N[0] == 3 && i == 2 ? 3 : i, p = i ? M->s.ls[0] : 64, b = st;
       CX(0, b);
@@ -139,20 +171,21 @@ static int32_t s6_nb(Sx6 *M)
       CX(4, b | o[st] << 4 | q[st] << 11);
       CX(5, b | p << 4 | o[0] << 11);
       {
-        const int32_t d = st ? 5 : 10, of = st > 2 ? 5 : 0, mu = !st ? 4 : st & 1 ? 2 : 1;
+        const int32_t d = st ? 5 : 10, of = st > 2 ? 5 : 0, mu = S6_LM[st];
         int32_t t[10];
+        t[5] = 0;
         if (on) {
           for (k = 0; k < d; k++) t[k] = M->s.plsp[of + k] - cur[of + k];
-          ne = s6_near(LC[st], d, t, mu);
+          ne = s6_near(M, st, t);
           for (k = 0; k < d; k++) t[k] = M->s.plsa[of + k] / 16 - cur[of + k];
-          n2 = s6_near(LC[st], d, t, mu);
+          n2 = s6_near(M, st, t);
         }
         CX(5, b | n2 << 4);
         CX(4, b | ne << 4);
         CX(3, b | ne << 4 | o[st] << 10);
         v = F(S6_LSP, 6, 1024 + st * 64 + ne);
         if (on)
-          for (k = 0; k < d; k++) cur[of + k] += LC[st][v * d + k] * mu;
+          for (k = 0; k < d; k++) cur[of + k] += S6_LC[st][v * d + k] * mu;
       }
       M->s.ls[1] = i ? M->s.ls[0] : 64;
       M->s.ls[0] = v;
@@ -271,14 +304,25 @@ static int32_t s6_nb(Sx6 *M)
       {
         int32_t p1 = 0, p2 = 0, nn = N[6] * (sm == 7 ? 2 : 1);
         const int8_t *cb = S6_CB[sm];
+        int32_t pv[10]; /* the prediction's level under each sub-vector, in eighths of en */
+        for (i = 0; i < N[6]; i++) pv[i] = 0;
+        if (on && N[4])
+          for (i = 0; i < N[6]; i++) {
+            int32_t pe = 0;
+            for (k = 0; k < dsf; k++) pe += v6_iab(P[4 + i * dsf + k]);
+            pe = (int32_t)((uint64_t)(uint32_t)pe * inv >> 32) * 8 / en; /* pe / dsf: under 2^26 */
+            pv[i] = pe > 15 ? 15 : pe;
+          }
         for (i = 0; i < nn; i++) {
           const int32_t o = i >= N[6], ii = o ? i - N[6] : i, b = sm | o << 4;
           uint8_t *u = M->s.sh[0][j][0] + i;
-          int32_t pe = 0;
-          if (on && N[4]) {
-            for (k = 0; k < dsf; k++) pe += v6_iab(P[4 + ii * dsf + k]);
-            pe = pe / dsf * 8 / en;
-            pe = pe > 15 ? 15 : pe;
+          const int32_t pe = pv[ii];
+          if (on && i + 1 < nn) { /* what the next one asks for, but for what this one is */
+            const int32_t o1 = i + 1 >= N[6], b1 = sm | o1 << 4;
+            s6_ahead(M, S6_SHAPE, 0, b1 | M->s.f0[8] << 5);
+            s6_ahead(M, S6_SHAPE, 3, b1 | pv[o1 ? i + 1 - N[6] : i + 1] << 5 | sg << 9);
+            s6_ahead(M, S6_SHAPE, 4, b1 | (o1 ? i + 1 - N[6] : i + 1) << 5 | j << 8 | u[1] << 10);
+            s6_ahead(M, S6_SHAPE, 5, b1 | u[21] << 5 | u[1] << 13);
           }
           CX(0, b | M->s.f0[8] << 5);
           CX(1, b | ii << 5 | p1 << 8 | p2 << 16);
