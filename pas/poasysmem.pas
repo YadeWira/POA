@@ -137,16 +137,46 @@ end;
 {$endif}
 
 const
+{$ifdef linux}
+  { glibc keeps this much of a process's addresses for a thread's malloc the
+    first time it asks, and does without when it cannot }
+  ARENA = 64 shl 20;
+  HOLD = ARENA div 2;
+  HOLDS = 6;
+  PLENTY = HOLDS * HOLD;
+{$else}
   PLENTY = 64 shl 20;
+{$endif}
 
 var
   gate: LongInt = 0;
   owner: PtrUInt = 0;     { whose turn it is, while Quiet > 0 }
 {$ifdef linux}
-  held: Pointer = nil;    { HOLD bytes, from RoomBegin to RoomEnd }
+  held: array[1..HOLDS] of Pointer;    { HOLD bytes each, from RoomBegin to RoomEnd }
 
-const
-  HOLD = PLENTY div 2;
+{ addresses alone: only a limit on those (RLIMIT_AS) counts them }
+function Addresses(size: SizeUInt): Pointer;
+begin
+  Result := c_mmap(nil, size, PROT_NONE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
+  if Result = Pointer(-1) then Result := nil;
+end;
+
+{ A new thread's malloc comes before its variables, and other threads' at any
+  time: with a few MB more than an arena left, one took what was asked for
+  here. So, addresses taken until no arena fits, and more than HOLD left }
+procedure NoArena;
+var
+  i: Integer;
+  p: Pointer;
+begin
+  for i := 1 to HOLDS do
+  begin
+    p := Addresses(ARENA);
+    if p = nil then Exit;
+    c_munmap(p, ARENA);
+    held[i] := Addresses(HOLD);
+  end;
+end;
 {$endif}
 
 function RoomBegin(size: SizeUInt): Boolean;
@@ -163,23 +193,23 @@ begin
   until Result or not GiveBack;
   if not Result then InterlockedIncrement(Refusals);
 {$ifdef linux}
-  { glibc keeps 64 MB of addresses for a thread's malloc the first time it
-    asks, before its variables are there, and does without when it cannot:
-    with a little more than that left, those took what was asked for here.
-    So that they do not fit }
-  if Result and Probe(PLENTY) then
-  begin
-    held := c_mmap(nil, HOLD, PROT_READ or PROT_WRITE, MAP_PRIVATE or MAP_ANONYMOUS, -1, 0);
-    if held = Pointer(-1) then held := nil;
-  end;
+  if Result then NoArena;
 {$endif}
 end;
 
 procedure RoomEnd;
+{$ifdef linux}
+var
+  i: Integer;
+{$endif}
 begin
 {$ifdef linux}
-  if held <> nil then c_munmap(held, HOLD);
-  held := nil;
+  for i := 1 to HOLDS do
+    if held[i] <> nil then
+    begin
+      c_munmap(held[i], HOLD);
+      held[i] := nil;
+    end;
 {$endif}
   InterlockedDecrement(Quiet);
   InterlockedExchange(gate, 0);
