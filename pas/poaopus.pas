@@ -1077,11 +1077,11 @@ procedure CheckStart(C: TOpCoder; const Data; Len, Room: Integer);
 begin
   if C.Sh = nil then
   begin
-    C.Sh := TOpCoder.Create;
     { at most 12 SILK frames in one (3, of 2 channels, and their LBRR), each
       of 20 blocks of 11 sums, 15 splits, 160 low bits and 16 signs, and
       less than 100 more; CELT's are fewer }
     SetLength(C.Tape, 65536);
+    C.Sh := TOpCoder.Create;        { last: with no memory for the tape, there is neither }
   end;
   C.InitDecode(Data, Len);
   C.Sh.InitEncode(Room);          { second: starting to read moves it }
@@ -1113,7 +1113,8 @@ begin
     CeltFrame(C);
     Result := (not C.Err) and (C.Tell <= 8 * Len) and CheckEnd(C, Data, Len);
   except
-    Result := False;
+    on EOutOfMemory do raise;        { an error, and not a frame kept as it is }
+    else Result := False;
   end;
 end;
 

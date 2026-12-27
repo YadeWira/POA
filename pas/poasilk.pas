@@ -510,7 +510,8 @@ begin
     Result := (not C.Err) and ((Toc shr 3 < 12) or (C.Tell <= 8 * LongInt(C.Storage))) and
               CheckEnd(C, Data, Len - red);
   except
-    Result := False;
+    on EOutOfMemory do raise;        { an error, and not a frame kept as it is }
+    else Result := False;
   end;
 end;
 

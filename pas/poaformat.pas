@@ -540,8 +540,8 @@ begin
   silk := OpusIsSilk(fr.Toc);
   if Om = nil then
   begin
-    Oc := TOpCoder.Create;
-    if Ac.Encoding then OcCheck := TOpCoder.Create;
+    if Oc = nil then Oc := TOpCoder.Create;
+    if Ac.Encoding and (OcCheck = nil) then OcCheck := TOpCoder.Create;
     if Format >= 6 then
     begin
       Om := TOp6Model.Create;
