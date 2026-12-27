@@ -568,12 +568,7 @@ begin
         ncv[c] := 0;
       end;
     { a value is at most 65 decisions, of 12 bits at most each }
-    if ac.Encoding and (ac.BufPos + 128 * SizeInt(bk^.Dims) + 64 > Length(ac.Buf)) then
-      SetLength(ac.Buf, 2 * Length(ac.Buf) + 128 * SizeInt(bk^.Dims) + 64);
-    ar.X1 := ac.X1; ar.X2 := ac.X2; ar.X := ac.X;
-    ar.Enc := Ord(ac.Encoding);
-    ar.Buf := PByte(ac.Buf); ar.Pos := ac.BufPos; ar.Len := Length(ac.Buf);
-    ar.Bad := 0;
+    ac.ToC(ar, 128 * SizeInt(bk^.Dims) + 64);
     g.Dims := bk^.Dims; g.Lv := lv; g.Z := bk^.PriZ;
     g.S := s; g.Nch := nch; g.J0 := j0; g.Step := step;
     g.Book := ev.Book; g.Pass := ev.Pass; g.Shift := 32 - T[0].Bits;

@@ -197,7 +197,7 @@ end;
 { POA's .poa of a, verified: decoded back and compared. False when POA
   does not take it (not Ogg) or does not make it smaller. }
 function EncodeVerified(const a: TBytes; out c: TBytes; threads: LongInt): Boolean;
-var st: TPoaStats; back: TBytes; verified: Boolean;
+var st: TPoaStats; verified: Boolean;
 begin
   Result := False;
   verified := False;
@@ -205,8 +205,12 @@ begin
   else c := PoaEncode(a, st);
   if ((st.Pages = 0) and not st.Native) or (Length(c) >= Length(a)) or (c[5] and POA_FLAG_STORED <> 0) then Exit;
   if verified then Exit(True);
-  back := PoaDecode(c);
-  Result := (Length(back) = Length(a)) and ((Length(a) = 0) or CompareMem(@back[0], @a[0], Length(a)));
+  try
+    PoaCheck(c, a);
+    Result := True;
+  except
+    on EPoaFormat do;
+  end;
 end;
 
 { one of the filter's jobs. Encoding: the Ogg file as a .poa, not ok when

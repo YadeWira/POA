@@ -50,8 +50,15 @@ type
     Index: SizeInt;             { into Pages or Gaps }
   end;
 
+  { a page of a scan: the rest is in the file (OggPage) }
+  TOggMark = record
+    Pos: SizeInt;
+    Size: LongInt;
+    CrcOk: Boolean;
+  end;
+
   TOggScan = record
-    Pages: array of TOggPage;
+    Pages: array of TOggMark;
     Gaps: array of TOggGap;
     Items: array of TOggItem;
     procedure Clear;
@@ -76,6 +83,9 @@ function OggCrc(const a: TBytes; aFirst, aLen: SizeInt; aCrc: LongWord = 0): Lon
 { Splits a whole file into pages and gaps. Never fails: a file with no
   page at all is a single gap. }
 procedure OggScan(const a: TBytes; out s: TOggScan);
+
+{ A page of a's scan, whole. }
+procedure OggPage(const a: TBytes; const m: TOggMark; out pg: TOggPage);
 
 { The page's bytes, rebuilt from its fields and the payload a[DataPos..]. }
 function OggWritePage(const p: TOggPage; const a: TBytes): TBytes;
@@ -160,12 +170,10 @@ begin
   a[p + 3] := (v shr 24) and $FF;
 end;
 
-{ The page at p, when there is a whole one there. The CRC field counts as
-  zero when the CRC is computed. }
-function TryPage(const a: TBytes; p: SizeInt; out pg: TOggPage): Boolean;
+{ The page at p, when there is a whole one there, but for CrcOk. }
+function ReadPage(const a: TBytes; p: SizeInt; out pg: TOggPage): Boolean;
 var
   n, i: SizeInt;
-  t: TBytes;
 begin
   Result := False;
   n := Length(a);
@@ -188,11 +196,28 @@ begin
   end;
   pg.DataPos := p + OGG_HDR + pg.NSeg;
   if n - pg.DataPos < pg.DataLen then Exit;
+  pg.CrcOk := False;
+  Result := True;
+end;
+
+procedure OggPage(const a: TBytes; const m: TOggMark; out pg: TOggPage);
+begin
+  if not ReadPage(a, m.Pos, pg) then raise Exception.Create('OggPage: no page there');
+  pg.CrcOk := m.CrcOk;
+end;
+
+{ The page at p, its CRC checked (its field counts as zero in it). }
+function TryPage(const a: TBytes; p: SizeInt; out pg: TOggPage): Boolean;
+var
+  t: TBytes;
+begin
+  Result := ReadPage(a, p, pg);
+  if not Result then Exit;
+  t := nil;
   SetLength(t, OGG_HDR + pg.NSeg);
   Move(a[p], t[0], Length(t));
   Wr32(t, 22, 0);
   pg.CrcOk := OggCrc(a, pg.DataPos, pg.DataLen, OggCrc(t, 0, Length(t))) = pg.Crc;
-  Result := True;
 end;
 
 procedure OggScan(const a: TBytes; out s: TOggScan);
@@ -229,7 +254,9 @@ begin
     begin
       FlushGap;
       SetLength(s.Pages, Length(s.Pages) + 1);
-      s.Pages[High(s.Pages)] := pg;
+      s.Pages[High(s.Pages)].Pos := p;
+      s.Pages[High(s.Pages)].Size := pg.Size;
+      s.Pages[High(s.Pages)].CrcOk := pg.CrcOk;
       AddItem(True, High(s.Pages));
       Inc(p, pg.Size);
       gapStart := p;
@@ -307,6 +334,7 @@ var
   i, j, k, seg: SizeInt;
   cur: array of TBytes;         { the packet being assembled, per stream }
   open: array of Boolean;       { a packet is open (last lacing was 255) }
+  page: TOggPage;
   pg: ^TOggPage;
   pos: SizeInt;
 begin
@@ -315,7 +343,8 @@ begin
   open := nil;
   for i := 0 to High(s.Pages) do
   begin
-    pg := @s.Pages[i];
+    OggPage(a, s.Pages[i], page);
+    pg := @page;
     { the latest stream with this serial; a BOS page starts a new one
       (a chained file may reuse the serial of the link before) }
     k := -1;
@@ -365,12 +394,15 @@ function OggStreamPackets(const a: TBytes; const s: TOggScan; aSerial: LongWord)
 var
   i, seg, pos, j, n: SizeInt;
   cur: TBytes;
+  page: TOggPage;
 begin
   Result := nil;
   n := 0;
   cur := nil;
   for i := 0 to High(s.Pages) do
-    with s.Pages[i] do
+  begin
+    OggPage(a, s.Pages[i], page);
+    with page do
     begin
       if Serial <> aSerial then Continue;
       pos := DataPos;
@@ -392,6 +424,7 @@ begin
         end;
       end;
     end;
+  end;
   SetLength(Result, n);
 end;
 

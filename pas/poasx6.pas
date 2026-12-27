@@ -7,12 +7,13 @@ unit poasx6;
 
 interface
 
-uses SysUtils, poacm;
+uses SysUtils, poacm, poasysmem;
 
 type
   TSx6 = class
   private
-    Buf, M: Pointer;
+    M: Pointer;
+    Size: SizeInt;
     Fpp: LongInt;
   public
     { ABits: log2 of the tables' places, 14 to 20 }
@@ -41,14 +42,14 @@ constructor TSx6.Create(ABits: LongInt);
 begin
   inherited Create;
   if ABits < 14 then ABits := 14 else if ABits > 20 then ABits := 20;
-  Buf := AllocMem(poa_s6_size(ABits) + 64);
-  M := Align(Buf, 64);
+  Size := poa_s6_size(ABits);
+  M := SysZeros(Size);
   poa_s6_init(M, ABits);
 end;
 
 destructor TSx6.Destroy;
 begin
-  if Buf <> nil then FreeMem(Buf);
+  SysRelease(M, Size);
   inherited Destroy;
 end;
 

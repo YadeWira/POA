@@ -26,12 +26,14 @@ var
   i, p: SizeInt;
   b: TBytes;
   g: TOggGap;
+  pg: TOggPage;
 begin
   p := 0;
   for i := 0 to High(s.Items) do
     if s.Items[i].IsPage then
     begin
-      b := OggWritePage(s.Pages[s.Items[i].Index], a);
+      OggPage(a, s.Pages[s.Items[i].Index], pg);
+      b := OggWritePage(pg, a);
       if (Length(b) > Length(a) - p) or
          ((Length(b) > 0) and not CompareMem(@b[0], @a[p], Length(b))) then
         Exit(False);

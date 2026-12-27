@@ -138,13 +138,8 @@ begin
   Result := True;
 end;
 
-function SameBytes(const a, b: TBytes): Boolean;
-begin
-  Result := (Length(a) = Length(b)) and ((Length(a) = 0) or CompareMem(@a[0], @b[0], Length(a)));
-end;
-
 function Pack(const original: TBytes; out poa: TBytes; verify, beside: Boolean): TPackResult;
-var sc: TOggScan; back: TBytes; verified: Boolean;
+var sc: TOggScan; verified: Boolean;
 begin
   poa := nil;
   Result := PackFail(ukOk);
@@ -170,13 +165,11 @@ begin
   if verify and not verified then begin
     StageEnter(stVerify);
     try
-      back := PoaDecode(poa);
+      PoaCheck(poa, original);
     except
       on e: EPoaFormat do
         raise EPoaVerify.Create('the coded stream does not decode back to the input: ' + e.Message);
     end;
-    if not SameBytes(back, original) then
-      raise EPoaVerify.Create('the coded stream decodes to other bytes than the input');
   end;
   StageEnter(stNone);
 end;

@@ -16,7 +16,7 @@ unit poaop6;
 
 interface
 
-uses SysUtils, poacm, poaopus;
+uses SysUtils, poacm, poasysmem, poaopus;
 
 type
   { poaop6.h's O6Sym }
@@ -30,7 +30,7 @@ type
 
   TOp6Model = class(TOpHook)
   private
-    Buf: Pointer;
+    Size: SizeUInt;
     G: TO6Sym;
     PrevSym: array[0..4095] of LongInt;       { the last value, by element, band and info }
     LastInFrame: array[TOpElem] of LongInt;   { the element's last symbol in this frame }
@@ -64,14 +64,14 @@ procedure poa_o6_pulses(m: Pointer; var a: TArCore; var g: TO6Sym); cdecl; exter
 constructor TOp6Model.Create;
 begin
   inherited Create;
-  Buf := AllocMem(poa_o6_size + 64);
-  M := Pointer((PtrUInt(Buf) + 63) and not PtrUInt(63));
+  Size := poa_o6_size;
+  M := SysHuge(Size);
   poa_o6_init(M, OpVectors);
 end;
 
 destructor TOp6Model.Destroy;
 begin
-  if Buf <> nil then FreeMem(Buf);
+  SysRelease(M, Size);
   inherited Destroy;
 end;
 

@@ -1,6 +1,7 @@
 { poaside's runs of one byte (CodeRun, poa_side_run) against a byte at a
-  time: the same stream, the same models after it, and the same outcome for
-  a damaged one.
+  time, and its tables' few counters in use (ByteMap, HistMap) against the
+  tables whole: the same stream, the same models after it, and the same
+  outcome for a damaged one.
     test_runs [rounds] [seed] }
 program test_runs;
 
@@ -13,6 +14,7 @@ type
 
 var
   Seed: LongWord;
+  Bits: Integer = 12;
   Fails: Integer = 0;
 
 {$push}{$Q-}{$R-}
@@ -67,22 +69,37 @@ begin
 end;
 
 function State(m: TSideModels): QWord;
-var i: Integer;
+var i, n: SizeInt; t: array of LongWord;
 begin
   Result := QWord($CBF29CE484222325);
-  for i := 0 to 3 do Sum(Result, @m.ByteT[i].S[0], Length(m.ByteT[i].S) * SizeOf(m.ByteT[i].S[0]));
+  { the four tables, one after the other }
+  n := SizeInt(1) shl m.ByteBits;
+  t := nil;
+  SetLength(t, 4 * n);
+  FillDWord(t[0], Length(t), 32768);
+  for i := 0 to High(m.ByteMap) do
+    if m.ByteMap[i].Key <> 0 then t[m.ByteMap[i].Key - 1] := m.ByteMap[i].V;
+  if m.ByteT[0].S <> nil then
+    for i := 0 to 3 do Move(m.ByteT[i].S[0], t[i * n], n * 4);
+  Sum(Result, @t[0], Length(t) * 4);
   Sum(Result, @m.ByteMx.W[0], Length(m.ByteMx.W) * SizeOf(m.ByteMx.W[0]));
   Sum(Result, @m.MatchT.S[0], Length(m.MatchT.S) * SizeOf(m.MatchT.S[0]));
   Sum(Result, @m.HistLen, SizeOf(m.HistLen));
   if m.HistLen > 0 then Sum(Result, @m.Hist[0], m.HistLen);
-  if m.HistHash <> nil then Sum(Result, @m.HistHash[0], Length(m.HistHash) * SizeOf(m.HistHash[0]));
+  t := nil;
+  SetLength(t, SizeInt(1) shl HIST_HASH_BITS);
+  for i := 0 to High(m.HistMap) do
+    if m.HistMap[i].Key <> 0 then t[m.HistMap[i].Key - 1] := m.HistMap[i].V;
+  if m.HistHash <> nil then Move(m.HistHash[0], t[0], Length(t) * 4);
+  Sum(Result, @t[0], Length(t) * 4);
 end;
 
 function Encode(const p: TParts; slow: Boolean; out st: QWord): TBytes;
 var m: TSideModels; ac: TArith; k: Integer; d: TBytes;
 begin
   NoRuns := slow;
-  m := TSideModels.Create(12);
+  NoMaps := slow;
+  m := TSideModels.Create(Bits);
   try
     ac.InitEncode;
     for k := 0 to High(p) do
@@ -102,10 +119,11 @@ function Decode(const c: TBytes; const p: TParts; slow: Boolean; out same: Boole
 var m: TSideModels; ac: TArith; k: Integer; d: TBytes;
 begin
   NoRuns := slow;
+  NoMaps := slow;
   same := True;
   st := 0;
   Result := QWord($CBF29CE484222325);
-  m := TSideModels.Create(12);
+  m := TSideModels.Create(Bits);
   try
     try
       ac.InitDecode(c, 0);
@@ -147,6 +165,8 @@ begin
   damaged := 0;
   for r := 1 to rounds do
   begin
+    { of 2^12, the tables are whole from the start }
+    Bits := 12 + 6 * (r and 1);
     p := Make;
     a := Encode(p, False, s1);
     b := Encode(p, True, s2);
