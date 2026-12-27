@@ -65,11 +65,12 @@ begin
   Result := PHeader(p - HEAD_BYTES)^.mark = OURS;
 end;
 
-{ no memory: nil. The runtime's callers make that EOutOfMemory, which the
-  libraries' exports catch, with nothing more to allocate; a runtime error
-  raised from here instead needs memory for its exception, fails again and
-  ends the host (measured on Windows x86 with 2 MB left: nil gives
-  POA_E_MEMORY, as FreePascal's own heap does) }
+{ no memory: nil, and a block that could not grow stays as it was. The
+  runtime does not look at that nil (SetLength writes through it, or past
+  the old block's end): poalast, always over this manager, never lets it
+  through, and raises EOutOfMemory in its place. A runtime error raised
+  from here would need memory for its exception, fail again and end the
+  host }
 function Fail: Pointer;
 begin
   Result := nil;
