@@ -82,30 +82,38 @@ static void t6_flags(T6 *t, ArCore *a)
     int32_t run = 0, was = 0, r0 = 0, r1 = 0;
     for (p = 0; p < 3; p++) {
       const int32_t w = t->nhf[p], h = t->nvf[p], sx = t->nhf[0] > w, sy = t->nvf[0] > h;
-      for (s = t->sb0[p]; s < t->sb0[p] + t->nsb[p]; s++)
+      const int32_t sw = (w + 3) >> 2;
+      int32_t sx0 = 0, sy0 = 0; /* the super block's place */
+      for (s = t->sb0[p]; s < t->sb0[p] + t->nsb[p]; s++, sx0++) {
+        if (sx0 == sw) {
+          sx0 = 0;
+          sy0++;
+        }
         if (t->sbf[s] == 1)
           for (i = 0; i < 16; i++) {
             static const int8_t OX[8] = {-1, 0, 1, 0, -1, 1, -1, 1}, OY[8] = {0, -1, 0, 1, -1, -1, 1, 1};
+            static const int16_t TV[3] = {-128, 128, 0};
+            static const uint8_t HX[16] = {0, 1, 1, 0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 2, 2, 3},
+                                 HY[16] = {0, 0, 1, 1, 2, 3, 3, 2, 2, 3, 3, 2, 1, 1, 0, 0};
             const int32_t f = t->sbmap[s * 16 + i];
-            int32_t n = 0, kn = 0, nx = 0, nd = 0, lu = 0, i2, r2, P, hi;
+            int32_t n = 0, kn = 0, nx = 0, nd = 0, lu = 0, i2, r2, P, hi, in;
             uint8_t *c = t->coded + f;
             const uint8_t *q = m->pcoded + f;
             uint32_t nb = 0, ty = (uint32_t)!!p;
             if (f < 0) continue;
-            y = (f - t->f0[p]) / w;
-            x = (f - t->f0[p]) - y * w;
+            x = sx0 * 4 + HX[i];
+            y = sy0 * 4 + HY[i];
+            in = x > 0 && y > 0 && x + 1 < w && y + 1 < h;
             for (k = 0; k < 8; k++) {
               int32_t X = x + OX[k], Y = y + OY[k], v = 2, o = OY[k] * w + OX[k];
-              if (X >= 0 && Y >= 0 && X < w && Y < h) {
-                v = c[o] & 2 ? 2 : c[o];
+              if (in || (X >= 0 && Y >= 0 && X < w && Y < h)) {
+                v = c[o] - (c[o] == 3);
                 if (k < 4) nx += q[o] & 1;
                 else nd += q[o] & 1;
               }
-              if (v < 2) {
-                kn++;
-                n += v;
-              }
-              st[8 + k] = (int16_t)(v == 2 ? 0 : v ? 128 : -128);
+              kn += 1 - (v >> 1);
+              n += v & 1;
+              st[8 + k] = TV[v];
               nb = nb * 3 + (uint32_t)v;
             }
             P = q[0] & 1;
@@ -148,6 +156,7 @@ static void t6_flags(T6 *t, ArCore *a)
             }
             was = k;
           }
+      }
     }
   }
 }
@@ -392,6 +401,19 @@ static const uint8_t T6_G[64] = {/* zigzag -> a grid of 10 a row with two empty 
                                  65, 74, 83, 92, 93, 84, 75, 66, 57, 48, 39, 49, 58, 67, 76, 85,
                                  94, 95, 86, 77, 68, 59, 69, 78, 87, 96, 97, 88, 79, 89, 98, 99};
 
+static const int16_t T6_CL[129] = {/* what is up to 16 away, times 26, from -64 */
+    -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416,
+    -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416,
+    -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416, -416,
+    -416, -390, -364, -338, -312, -286, -260, -234, -208, -182, -156, -130, -104, -78, -52, -26,
+    0, 26, 52, 78, 104, 130, 156, 182, 208, 234, 260, 286, 312, 338, 364, 390,
+    416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416,
+    416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416,
+    416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416, 416,
+    416};
+/* the token of a value of 1 to 6 and its sign */
+#define T6V(v) (uint16_t)((v) + 10), (uint16_t)((v) + 10 | 32)
+static const uint16_t T6_VT[14] = {0, 0, 9, 10, 11, 12, T6V(3), T6V(4), T6V(5), T6V(6)};
 /* the DCT of eight rows of small values, shifted up by n and back */
 static inline void t6_fdct(int16_t *o, tv *r, int32_t n)
 {
@@ -464,7 +486,7 @@ static inline int32_t t6_l4(const int16_t *t, int32_t x) { return t[x < 4096 ? x
 static inline int32_t t6_edge(int32_t v, int32_t r, int32_t c0)
 {
   v = (int32_t)(((int64_t)v * r) >> 16);
-  return c0 ? v : v + (v >> 1);
+  return v + ((v >> 1) & (c0 - 1) >> 3); /* c0 < 8: the shift, only of 0 */
 }
 
 static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int32_t y, const uint8_t *P,
@@ -587,8 +609,8 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
       /* what the edges ask of this coefficient, times 4 */
       el = hasl ? t6_edge(SL[vv], qv, uu) : 0;
       et = hast ? t6_edge(ST[uu], qv, vv) : 0;
-      er = hasr ? t6_edge(uu & 1 ? -SR[vv] : SR[vv], qv, uu) : 0;
-      eb = hasb ? t6_edge(vv & 1 ? -SB[uu] : SB[uu], qv, vv) : 0;
+      er = hasr ? t6_edge((SR[vv] ^ -(uu & 1)) + (uu & 1), qv, uu) : 0;
+      eb = hasb ? t6_edge((SB[uu] ^ -(vv & 1)) + (vv & 1), qv, vv) : 0;
       if (!z) {
         el -= dcp * 4;
         et -= dcp * 4;
@@ -603,7 +625,7 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
       nbm = B[z];
       own = 2 * (g[-1] + g[-10]) + g[-11] + g[-2] + g[-20];
       lp = t6_l4(lg, PQ[zz]);
-      ln2 = t6_l4(lg, nbm * 2);
+      ln2 = lg[nbm * 2]; /* the blocks' values are within 127, the edges within 2047: no need of t6_l4 */
       lo2 = t6_l4(lg, own * 2);
       le = lg[iabs(est)];
       lpv = lg[pv[z] * 8];
@@ -619,31 +641,32 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
         ln[3] = t6_line(
             m, 3, base,
             (uint32_t)(lpv >> 5 | (ln2 >> 6) << 6 | (uint32_t)(iabs(uv[z]) > 3 ? 3 : iabs(uv[z])) << 12));
-        ln[4] = t6_line(m, 4, base >> 6, (uint32_t)(lE >> 4 | t6_ml(z) << 7 | (lp >> 6) << 11));
+        ln[4] = t6_line(m, 4, base >> 6, (uint32_t)(lE >> 4 | T6_MD[64 + z] << 7 | (lp >> 6) << 11));
         ln[5] = t6_line(m, 5, base, (uint32_t)(K7(iabs(l[z])) | K7(iabs(u[z])) << 3 | K7(pv[z]) << 6));
       }
 #define T6IN(i, x, o) st[i] = (int16_t)(t6_l4(lgi, x) - (o))
-      T6IN(7, nbm * 2, 260);
+#define T6IS(i, x, o) st[i] = (int16_t)(lgi[x] - (o))
+      T6IS(7, nbm * 2, 260);
       T6IN(8, own * 2, 260);
-      T6IN(9, PQ[zz], 312);
-      T6IN(10, iabs(el), 208);
-      T6IN(11, iabs(et), 208);
-      T6IN(12, pv[z] * 8, 260);
-      T6IN(13, iabs(uv[z]) * 8, 208);
-      st[14] = (int16_t)(t6_cl(eL - z, 16) * 26);
-      st[15] = (int16_t)(t6_cl(eU - z, 16) * 26);
-      st[16] = (int16_t)(t6_cl(eP - z, 16) * 26);
+      st[9] = z ? st[20] : (int16_t)(t6_l4(lgi, PQ[0]) - 312);
+      T6IS(10, iabs(el), 208);
+      T6IS(11, iabs(et), 208);
+      T6IS(12, pv[z] * 8, 260);
+      T6IS(13, iabs(uv[z]) * 8, 208);
+      st[14] = T6_CL[64 + eL - z];
+      st[15] = T6_CL[64 + eU - z];
+      st[16] = T6_CL[64 + eP - z];
       st[17] = (int16_t)(nz * 26 - 208);
-      T6IN(18, A[z + 1] * 4, 208);
-      T6IN(19, (pv[z + 1] + pv[z + 2]) * 4, 208);
+      T6IS(18, A[z + 1] * 4, 208);
+      T6IS(19, (pv[z + 1] + pv[z + 2]) * 4, 208);
       T6IN(20, z < 63 ? PQ[T6_ZZ[z + 1]] : 0, 312);
-      T6IN(21, iabs(er), 208);
-      T6IN(22, iabs(eb), 208);
+      T6IS(21, iabs(er), 208);
+      T6IS(22, iabs(eb), 208);
       T6IN(23, GQ[zz], 208);
       if (!run) {
         cs[0] = (z * 4 + cls) * 14;
-        cs[1] = (t6_ml(eL > z ? eL - z : 0) * 10 + t6_ml(eU > z ? eU - z : 0)) * 2 + 0;
-        cs[2] = (t6_ml(eP > z ? eP - z : 0) * 16 + (lo2 >> 5 > 15 ? 15 : lo2 >> 5));
+        cs[1] = (T6_MD[64 + eL - z] * 10 + T6_MD[64 + eU - z]) * 2;
+        cs[2] = (T6_MD[64 + eP - z] * 16 + (lo2 >> 5 > 15 ? 15 : lo2 >> 5));
         cs[3] = (md * 4 + (nz > 3 ? 3 : nz)) * 8 + (qi >> 3);
         if (t6_bit(m, a, tok == T6_EOB, st, ln, 0, cs, 0)) {
           tk[z] = T6_EOB;
@@ -699,6 +722,25 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
                                 (mg > 3 ? 3 : mg) * 4 + cls + (iabs(est) > 4 ? 16 : 0)) *
                                    16;
       int32_t s2, p3;
+#if POA_SSE2
+      { /* the same as below, stored whole for the loads that follow */
+        const __m128i K0 = _mm_setr_epi16(2047, 2047, 2047, 2047, 3, 3, 3, 1),
+                      K1 = _mm_setr_epi16(2047, 2047, 6, 3, 3, 0, 0, 0), o = _mm_setzero_si128();
+        __m128i r0, r1;
+        p0 = PQ[zz] * 2 * mg;
+        p1 = GQ[zz] * 2 * mg;
+        r0 = _mm_packs_epi32(_mm_setr_epi32(el * mg * 5 >> 1, et * mg * 5 >> 1, PF[zz] < 0 ? -p0 : p0,
+                                            GF[zz] < 0 ? -p1 : p1),
+                             _mm_setr_epi32(uv[z], l[z], u[z], 1));
+        r1 = _mm_setr_epi16((int16_t)(er * mg * 2), (int16_t)(eb * mg * 2), old[z], ul[z], ur[z], 0, 0, 0);
+        r0 = _mm_max_epi16(_mm_min_epi16(r0, K0), _mm_sub_epi16(o, K0));
+        r1 = _mm_max_epi16(_mm_min_epi16(r1, K1), _mm_sub_epi16(o, K1));
+        r0 = _mm_mullo_epi16(r0, _mm_setr_epi16(1, 1, 1, 1, 256, 256, 256, 256));
+        r1 = _mm_mullo_epi16(r1, _mm_setr_epi16(1, 1, 256, 128, 128, 0, 0, 0));
+        _mm_store_si128((__m128i *)ss, r0);
+        _mm_store_si128((__m128i *)(ss + 8), r1);
+      }
+#else
       ss[0] = (int16_t)t6_cl(el * mg * 5 >> 1, 2047);
       ss[1] = (int16_t)t6_cl(et * mg * 5 >> 1, 2047);
       p0 = PQ[zz] * 2 * mg;
@@ -715,7 +757,7 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
       ss[11] = (int16_t)(t6_cl(ul[z], 3) * 128);
       ss[12] = (int16_t)(t6_cl(ur[z], 3) * 128);
       for (k = 13; k < 16; k++) ss[k] = 0;
-
+#endif
       s0 = t6_cl(v8dot(ss, w0, 16) >> 14, 2047);
       s1 = t6_cl(v8dot(ss, w1, 16) >> 14, 2047);
       p0 = T6SQ(s0);
@@ -736,39 +778,21 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
               sg = neg;
       if (comb) sp = t6_dir(m, a, enc ? (tk[z0] & 31) < 9 : 0, T6D_SPLIT + run * 4 + v, 6);
       if (!enc) {
-        int32_t T, E = 0;
-        if (comb && !sp) {
-          if (v == 1) {
-            if (run < 6) {
-              T = 22 + run;
-              E = sg;
-            } else if (run < 10) {
-              T = 28;
-              E = run - 6 + sg * 4;
-            } else {
-              T = 29;
-              E = run - 10 + sg * 8;
-            }
-          } else if (run == 1) {
-            T = 30;
-            E = v - 2 + sg * 2;
-          } else {
-            T = 31;
-            E = run - 2 + (v - 2) * 2 + sg * 4;
+        if (v < 7) tk[z] = T6_VT[v * 2 + sg];
+        else {
+          int32_t T = 17;
+          while (v >= T6_VB[T - 17 + 7]) T++;
+          tk[z] = (uint16_t)(T | ((v - T6_VB[T - 11]) + (sg << (T6_EXTRA[T] - 1))) << 5);
+        }
+        if (run) { /* with the value in one, what was put at z is not read */
+          int32_t T = (run < 9 ? 7 : 8) | (run - 1) << 5;
+          if (comb && !sp) {
+            T = v > 1 ? run == 1 ? 30 | (v - 2 + sg * 2) << 5 : 31 | (run - 2 + (v - 2) * 2 + sg * 4) << 5
+                : run < 6 ? (22 + run) | sg << 5
+                : run < 10 ? 28 | (run - 6 + sg * 4) << 5
+                           : 29 | (run - 10 + sg * 8) << 5;
           }
-          tk[z0] = (uint16_t)(T | E << 5);
-        } else {
-          if (run) tk[z0] = (uint16_t)((run < 9 ? 7 : 8) | (run - 1) << 5);
-          if (v < 3) T = 7 + v * 2 + sg;
-          else if (v < 7) {
-            T = v + 10;
-            E = sg;
-          } else {
-            T = 17;
-            while (v >= T6_VB[T - 17 + 7]) T++;
-            E = (v - T6_VB[T - 11]) + (sg << (T6_EXTRA[T] - 1));
-          }
-          tk[z] = (uint16_t)(T | E << 5);
+          tk[z0] = (uint16_t)T;
         }
       }
     }
@@ -809,7 +833,7 @@ static void t6_blocks(T6 *t, ArCore *a)
     const int32_t w = t->nhf[p], h = t->nvf[p], sx = t->nhf[0] > w, sy = t->nvf[0] > h;
     const intptr_t s = t->st[p];
     int32_t last[3] = {0, 0, 0};
-    int32_t *dc = t->live; /* free here: each fragment's DC with its reference (low 2 bits) */
+    int32_t *dc = (int32_t *)t->at; /* free here: each fragment's DC with its reference (low 2 bits) */
     for (y = 0; y < h; y++)
       for (x = 0; x < w; x++) {
         const int32_t f = t->f0[p] + y * w + x;
@@ -819,9 +843,10 @@ static void t6_blocks(T6 *t, ArCore *a)
         int16_t F[64];
         if (!t->coded[f]) {
           const uint8_t *q = t->pic[1][p] + y * 8 * s + x * 8;
+          for (k = 0; x + k < w && !t->coded[f + k]; k++) dc[f + k] = 3; /* all of them in the row */
           for (i = 0; i < 8; i++)
-            for (k = 0; k < 8; k++) o[i * s + k] = q[i * s + k];
-          dc[f] = 3;
+            for (z = 0; z < k; z++) ((T6U *)(o + i * s + z * 8))->v = ((const T6U *)(q + i * s + z * 8))->v;
+          x += k - 1;
           continue;
         }
         mb = ((y << sy) >> 1) * t->mbw + ((x << sx) >> 1);

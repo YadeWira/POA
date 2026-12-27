@@ -7,7 +7,6 @@
    follow the specification and libtheora (BSD, doc/theora-COPYING). */
 
 #define T6_PAD 24 /* picture borders (vectors reach 16 px out) */
-#define T6_NONE 0xFFFFu
 #define T6_EOB 0xFFFEu
 #define T6_MAXOVER (8 * 65536)
 #define T6_MAXROOM (64 << 20) /* a frame that may take more coded stays as bytes */
@@ -41,8 +40,11 @@ typedef struct {
   int8_t *mv; /* nfrags of luma * 2 (inter four), raster */
   int8_t *mbmv; /* nmbs * 2: the vector read (modes 2 and 6) */
   uint16_t *tk; /* nfrags * 64: token | extra << 5 at its start */
+  int32_t ntok; /* the tokens th6_parse read, without the ends of block */
   int32_t *list, ncoded, np[3]; /* the coded fragments in coded order */
-  int32_t *live;
+  uint32_t *at; /* [65][atw]: the blocks with something at each place of the zigzag, a bit each in
+                   coded order, by planes from atp; the last row takes those that end */
+  int32_t atw, atp[3];
   uint8_t *next;
   /* the pictures: 0 current, 1 previous, 2 golden */
   uint8_t *pic[3][3];
@@ -69,8 +71,19 @@ typedef struct {
   uint64_t w;
   int32_t n;
 } T6B;
+typedef struct {
+  uint64_t v;
+} __attribute__((packed, may_alias)) T6U;
 static inline void t6_fill(T6B *b)
 {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  if (b->n <= 56 && b->at + 8 <= b->len) { /* the bits past the whole bytes come again, the same */
+    const int32_t k = (63 - b->n) >> 3;
+    b->w |= __builtin_bswap64(((const T6U *)(b->p + b->at))->v) >> b->n;
+    b->at += k;
+    b->n += k * 8;
+  }
+#endif
   while (b->n <= 56) {
     b->w |= (uint64_t)(b->at < b->len ? b->p[b->at] : 0) << (56 - b->n);
     b->at++;
@@ -105,17 +118,20 @@ typedef struct {
   uint64_t w;
   int32_t n, bad;
 } T6W;
-static inline void t6_put(T6W *b, uint32_t v, int32_t n) /* n <= 32 */
+static inline void t6_flush(T6W *b, int32_t k)
 {
-  if (!n) return;
-  b->w = b->w << n | v;
-  b->n += n;
-  while (b->n >= 8) {
+  for (; k > 0; k--) {
     b->n -= 8;
     if (b->pos < b->cap) b->p[b->pos] = (uint8_t)(b->w >> b->n);
     else b->bad = 1;
     b->pos++;
   }
+}
+static inline void t6_put(T6W *b, uint32_t v, int32_t n) /* n <= 32, v within them */
+{
+  b->w = b->w << n | v;
+  b->n += n;
+  if (b->n >= 32) t6_flush(b, 4);
 }
 
 /* ---- the headers ---- */
@@ -304,7 +320,7 @@ int64_t th6_layout(T6 *t, uint8_t *mem)
   t->mv = (int8_t *)t6_take(mem, &at, (int64_t)t->f0[1] * 2);
   t->tk = (uint16_t *)t6_take(mem, &at, (int64_t)t->nfrags * 128);
   t->list = (int32_t *)t6_take(mem, &at, (int64_t)t->nfrags * 4);
-  t->live = (int32_t *)t6_take(mem, &at, (int64_t)t->nfrags * 4);
+  t->at = (uint32_t *)t6_take(mem, &at, (int64_t)(t->nfrags / 32 + 3) * 65 * 4);
   for (p = 0; p < 3; p++) {
     t->st[p] = t->nhf[p] * 8 + 2 * T6_PAD;
     for (i = 0; i < 3; i++) {
@@ -430,6 +446,19 @@ static void t6_mklist(T6 *t)
   }
   t->ncoded = n;
 }
+/* every coded block at the first place */
+static void t6_start(T6 *t)
+{
+  int32_t p, i;
+  for (p = 0, i = 0; p < 3; p++) {
+    t->atp[p] = i;
+    i += (t->np[p] + 31) >> 5;
+  }
+  t->atw = i;
+  for (i *= 65; i > 0; i--) t->at[i - 1] = 0;
+  for (p = 0; p < 3; p++)
+    for (i = 0; i < t->np[p]; i++) t->at[t->atp[p] + (i >> 5)] |= 1u << (i & 31);
+}
 static inline int32_t t6_mbany(const T6 *t, int32_t mb)
 {
   int32_t f = (mb / t->mbw) * 2 * t->nhf[0] + (mb % t->mbw) * 2;
@@ -441,10 +470,9 @@ static const uint8_t T6_BX[4] = {0, 1, 0, 1}, T6_BY[4] = {0, 0, 1, 1};
 int32_t th6_parse(T6 *t, const uint8_t *p, int32_t len)
 {
   T6B B, *b = &B;
-  int32_t i, j, k, s, f, n, run, flag, full, z, pl, g, start, keep, eobs,
+  int32_t i, j, k, s, f, n, run, flag, full, z, pl, g, start, eobs,
       ends = 0, last = -1, lastn = 0, dcb = -1,
       lz = 0; /* ends: blocks ended; last: ends after the last run when no token has followed */
-  int32_t nl[3];
   t->len = len;
   t6_open(b, p, len);
   if (len < 1 || t6_get(b, 1)) return 0;
@@ -588,17 +616,14 @@ int32_t th6_parse(T6 *t, const uint8_t *p, int32_t len)
     }
   }
   /* the tokens */
-  for (i = 0; i < n; i++) {
-    f = t->live[i] = t->list[i];
-    t->next[f] = 0;
-    for (k = 0; k < 64; k++) t->tk[f * 64 + k] = T6_NONE;
-  }
-  for (pl = 0; pl < 3; pl++) nl[pl] = t->np[pl];
+  for (i = 0; i < n; i++) t->next[t->list[i]] = 0; /* 1: a run of zeros, whose value must follow */
+  t6_start(t);
   t->hidx[0] = (uint8_t)t6_get(b, 4);
   t->hidx[1] = (uint8_t)t6_get(b, 4);
   eobs = 0;
   g = 0;
   t->emode = t->nbrk = 0;
+  t->ntok = 0;
   for (z = 0; z < 64; z++) {
     if (z == 1) {
       t->hidx[2] = (uint8_t)t6_get(b, 4);
@@ -607,15 +632,14 @@ int32_t th6_parse(T6 *t, const uint8_t *p, int32_t len)
     while (z >= T6_GRPEND[g]) g++;
     for (pl = 0, start = 0; pl < 3; start += t->np[pl], pl++) {
       const int32_t bk = g * 16 + t->hidx[(z > 0) * 2 + (pl > 0)];
-      for (i = start, keep = start; i < start + nl[pl]; i++) {
+      const int32_t *l = t->list + start;
+      uint32_t *q = t->at + z * t->atw + t->atp[pl], m;
+      for (i = 0; i < t->np[pl]; i += 32, q++)
+       for (m = *q; m; m &= m - 1) {
         int32_t tok, eb, sp;
-        f = t->live[i];
-        if ((t->next[f] & 127) != z) {
-          t->live[keep++] = f;
-          continue;
-        }
+        f = l[i + __builtin_ctz(m)];
         if (eobs > 0) {
-          if (t->next[f] & 128) return 0;
+          if (t->next[f]) return 0;
           t->tk[f * 64 + z] = T6_EOB;
           ends++;
           lz = z;
@@ -637,7 +661,7 @@ int32_t th6_parse(T6 *t, const uint8_t *p, int32_t len)
         }
         eb = (int32_t)t6_get(b, T6_EXTRA[tok]);
         /* what the model does not say: a run of zeros with no value after it, or a short one in the long token */
-        if (((t->next[f] & 128) && (tok < 9 || tok > 22)) || (tok == 8 && eb < 8)) return 0;
+        if ((t->next[f] && (tok < 9 || tok > 22)) || (tok == 8 && eb < 8)) return 0;
         if (tok < 7) {
           eobs = tok < 3 ? tok + 1 : tok < 6 ? (4 << (tok - 3)) + eb : eb ? eb : 0x7FFFFFFF;
           if (last == ends && lastn != 4095) {
@@ -654,14 +678,13 @@ int32_t th6_parse(T6 *t, const uint8_t *p, int32_t len)
           continue;
         }
         last = -1;
+        t->ntok++;
         t->tk[f * 64 + z] = (uint16_t)(tok | eb << 5);
         sp = z + t6_span(tok, eb);
-        if (sp > 64) return 0;
-        t->next[f] = (uint8_t)(tok < 9 ? sp | 128 : sp);
-        if (sp < 64) t->live[keep++] = f;
-        else if (tok < 9) return 0;
+        if (sp > 63 + (tok > 8)) return 0;
+        t->next[f] = tok < 9;
+        q[(sp - z) * t->atw] |= m & -m;
       }
-      nl[pl] = keep - start;
     }
     if (b->pos > b->lim) return 0;
   }
@@ -753,7 +776,7 @@ static int32_t t6_peob(T6 *t, T6W *w, int32_t bk, int32_t r, int32_t *hold)
 int32_t th6_write(T6 *t, uint8_t *out, int32_t cap)
 {
   T6W W = {out, cap, 0, 0, 0, 0}, *w = &W;
-  int32_t i, j, k, s, f, n, run, flag, z, pl, g, start, keep, nl[3], eobr, eobb,
+  int32_t i, j, k, s, f, n, run, flag, z, pl, g, start, eobr, eobb,
       ends = 0, nb = 0, hold = 0; /* hold: the AC codebooks follow a run that began in the DC pass */
   t6_put(w, 0, 1);
   t6_put(w, t->ftype, 1);
@@ -843,11 +866,7 @@ int32_t th6_write(T6 *t, uint8_t *out, int32_t cap)
       T6_RUNS(t6_nx(t, &i, 3))
     }
   }
-  for (i = 0; i < n; i++) {
-    f = t->live[i] = t->list[i];
-    t->next[f] = 0;
-  }
-  for (pl = 0; pl < 3; pl++) nl[pl] = t->np[pl];
+  t6_start(t);
   t6_put(w, t->hidx[0], 4);
   t6_put(w, t->hidx[1], 4);
   eobr = 0;
@@ -868,13 +887,12 @@ int32_t th6_write(T6 *t, uint8_t *out, int32_t cap)
     while (z >= T6_GRPEND[g]) g++;
     for (pl = 0, start = 0; pl < 3; start += t->np[pl], pl++) {
       const int32_t bk = g * 16 + t->hidx[(z > 0) * 2 + (pl > 0)];
-      for (i = start, keep = start; i < start + nl[pl]; i++) {
+      const int32_t *l = t->list + start;
+      uint32_t *q = t->at + z * t->atw + t->atp[pl], m;
+      for (i = 0; i < t->np[pl]; i += 32, q++)
+       for (m = *q; m; m &= m - 1) {
         int32_t tok, eb, sp;
-        f = t->live[i];
-        if (t->next[f] != z) {
-          t->live[keep++] = f;
-          continue;
-        }
+        f = l[i + __builtin_ctz(m)];
         tok = t->tk[f * 64 + z];
         if (tok == T6_EOB) {
           if (eobr && (eobr == 4095 || (t->emode == 2 && nb < t->nbrk && t->brk[nb] == ends))) {
@@ -896,15 +914,15 @@ int32_t th6_write(T6 *t, uint8_t *out, int32_t cap)
         t6_put(w, t->hf[bk].code[tok], t->hf[bk].len[tok]);
         t6_put(w, (uint32_t)eb, T6_EXTRA[tok]);
         sp = z + t6_span(tok, eb);
-        t->next[f] = (uint8_t)sp;
-        if (sp < 64) t->live[keep++] = f;
+        if (sp > 64) return 0;
+        q[(sp - z) * t->atw] |= m & -m;
       }
-      nl[pl] = keep - start;
     }
   }
   if (eobr && !t6_peob(t, w, eobb, eobr, &hold)) return 0;
   i = (int32_t)(-(w->pos * 8 + w->n) & 7);
-  t6_put(w, t->tail, i);
+  t6_put(w, t->tail & ((1u << i) - 1), i);
+  t6_flush(w, w->n >> 3);
   t->used = (int32_t)w->pos;
   return !w->bad;
 }
