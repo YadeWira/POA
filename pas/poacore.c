@@ -357,6 +357,59 @@ int32_t poa_side_byte(const SideCore *c, ArCore *a, int32_t b)
   }
   return (int32_t)(node - 256);
 }
+/* up to n more bytes b, in a run of them that the match goes on guessing (c as poa_side_byte would have it for
+   each: the same contexts, e = b): the same bits and the same models as that many calls of poa_side_byte, once
+   these have nothing left to learn from another b. Every counter stays as it is; the weights only go on in a
+   straight line, away from the bit's side of the guess, which is at its end already. Returns how many were done:
+   0, not there yet; decoding, fewer than n too when another byte comes (not taken from the coder) */
+int32_t poa_side_run(const SideCore *c, ArCore *a, int32_t b, int32_t n)
+{
+  int32_t d[8][6], p[8], *ws[8], i, k, done = 0;
+  for (i = 7; i >= 0; i--) {
+    const uint32_t node = ((uint32_t)b | 0x100) >> (i + 1);
+    const int32_t bit = b >> i & 1;
+    const uint32_t *ms = c->mt + c->ml * 2 + bit;
+    int32_t x[6], *w = c->w + (256 + node) * 6, err, still = 1, pr;
+    uint32_t v;
+    int64_t dot = 0;
+    for (k = 0; k < 4; k++) {
+      const uint32_t *s = c->t[k] + (h3(c->h[k], node, 14) >> (32 - c->bits));
+      v = *s;
+      side_upd(c, &v, bit);
+      if (v != *s) return 0;
+      x[k] = c->stretch[(v & 0xFFFF) >> 4];
+    }
+    v = *ms;
+    side_upd(c, &v, 1);
+    if (v != *ms) return 0;
+    x[4] = c->stretch[(v & 0xFFFF) >> 4];
+    if (!bit) x[4] = -x[4];
+    x[5] = 256;
+    for (k = 0; k < 6; k++) dot += (int64_t)x[k] * w[k];
+    dot >>= 16;
+    pr = c->squash[dot > 2047 ? 2047 : dot < -2047 ? -2047 : (int32_t)dot];
+    err = ((bit << 12) - pr) * 10;
+    for (k = 0; k < 6; k++) {
+      d[i][k] = (int32_t)((int64_t)x[k] * err >> 14);
+      still &= !d[i][k];
+      if (w[k] > 1 << 30 || w[k] < -(1 << 30)) return 0;
+    }
+    if (!still && (bit ? dot < 2047 || err < 0 : dot > -2047 || err > 0)) return 0;
+    ws[i] = w;
+    p[i] = pr * 16 < 1 ? 1 : pr * 16;
+  }
+  if (n > 1 << 16) n = 1 << 16; /* 2^16 steps of less than 2^13: the weights stay far from 32 bits */
+  while (done < n && !a->bad) {
+    const ArCore was = *a;
+    if (a->enc && a->len - a->pos < 40) break; /* eight decisions: at most four bytes each */
+    for (i = 7; i >= 0; i--)
+      if (ar_code(a, b >> i & 1, p[i]) != (b >> i & 1)) { *a = was; goto end; }
+    done++;
+  }
+end:
+  for (i = 0; i < 8; i++) for (k = 0; k < 6; k++) ws[i][k] += d[i][k] * done;
+  return done;
+}
 
 static inline int32_t vb_bit(VbCore *c, ArCore *a, int32_t bit, int32_t node, int32_t sel, int32_t sel2, int32_t sel3)
 {
