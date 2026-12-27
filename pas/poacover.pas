@@ -17,7 +17,12 @@
   FLAC in Ogg keeps its metadata blocks one to a packet: a PICTURE block
   (type 6) holds the picture as it is, with no base64 (Raw), and a
   VORBIS_COMMENT block (type 4) is a comment list that some taggers put
-  METADATA_BLOCK_PICTURE in as well (CoverFindFlac). }
+  METADATA_BLOCK_PICTURE in as well (CoverFindFlac).
+
+  Before METADATA_BLOCK_PICTURE there was COVERART: the image alone in
+  base64 (its type in COVERARTMIME). It is a cover with no fields before
+  the image, which every release that reads covers puts back. Only a JPEG
+  or a PNG is taken. }
 unit poacover;
 
 {$I poa.inc}
@@ -66,6 +71,7 @@ implementation
 const
   B64: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   KEY = 'METADATA_BLOCK_PICTURE=';
+  KEY_OLD = 'COVERART=';
 
 var
   B64Rev: array[0..255] of SmallInt;
@@ -188,13 +194,31 @@ begin
   Result := p;
 end;
 
+{ The n bytes at p start with key; NAME= is case-insensitive in the
+  specification. }
+function HasKey(const pk: TBytes; p, n: SizeInt; const key: string): Boolean;
+var
+  k: Integer;
+begin
+  Result := False;
+  if n <= Length(key) then Exit;
+  for k := 1 to Length(key) do
+    if UpCase(Chr(pk[p + k - 1])) <> key[k] then Exit;
+  Result := True;
+end;
+
+function IsJpegOrPng(const b: TBytes): Boolean;
+begin
+  Result := ((Length(b) > 4) and (b[0] = $FF) and (b[1] = $D8)) or
+            ((Length(b) > 8) and (b[0] = $89) and (b[1] = Ord('P')) and (b[2] = Ord('N')) and (b[3] = Ord('G')));
+end;
+
 { The pictures of the comment list that starts at p. }
 function CommentCovers(const pk: TBytes; p: SizeInt): TCovers;
 var
-  n, i, k, vpos: SizeInt;
+  n, i, kl: SizeInt;
   cnt, l: QWord;
   c: TCover;
-  ok: Boolean;
 begin
   Result := nil;
   n := Length(pk);
@@ -209,20 +233,19 @@ begin
     Dec(cnt);
     l := Rd32LE(pk, p); Inc(p, 4);
     if l > QWord(n - p) then Exit;
-    { NAME= is case-insensitive in the specification }
-    ok := l > Length(KEY);
-    if ok then
-      for k := 1 to Length(KEY) do
-        if UpCase(Chr(pk[p + k - 1])) <> KEY[k] then begin ok := False; Break; end;
-    if ok then
+    kl := 0;
+    if HasKey(pk, p, SizeInt(l), KEY) then kl := Length(KEY)
+    else if HasKey(pk, p, SizeInt(l), KEY_OLD) then kl := Length(KEY_OLD);
+    if kl > 0 then
     begin
-      vpos := p + Length(KEY);
       c := Default(TCover);
-      c.Pos := vpos;
-      c.Len := SizeInt(l) - Length(KEY);
-      if Base64Decode(pk, vpos, c.Len, c.Block) then
+      c.Pos := p + kl;
+      c.Len := SizeInt(l) - kl;
+      if Base64Decode(pk, c.Pos, c.Len, c.Block) then
       begin
-        c.DataPos := PictureDataPos(c.Block);
+        if kl = Length(KEY) then c.DataPos := PictureDataPos(c.Block)
+        else if IsJpegOrPng(c.Block) then c.DataPos := 0
+        else c.DataPos := -1;
         if c.DataPos >= 0 then
         begin
           i := Length(Result);
