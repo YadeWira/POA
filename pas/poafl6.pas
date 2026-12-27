@@ -91,12 +91,14 @@ begin
   Result := (poa_fl6_zeros(S) > 210) or (poa_fl6_few(S, @h[0]) <> 0);
 end;
 
+{ Windows counts what is asked for, used or not }
+{$if defined(CPU64) and not defined(windows)}{$define FL6_ONCE}{$endif}
 procedure TFl6.Room;
-var n: Int64; {$ifndef CPU64}p: Pointer;{$endif}
+var n: Int64; {$ifndef FL6_ONCE}p: Pointer;{$endif}
 begin
   n := poa_fl6_hist(S);
   if n = 0 then Exit;
-{$ifdef CPU64}
+{$ifdef FL6_ONCE}
   { there is address space: the most it may have, and no copies }
   if HistMem = nil then
   begin
