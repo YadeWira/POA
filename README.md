@@ -114,9 +114,11 @@ POA is the smallest of the three on every set: 0.6 to 1.9 points below
 balrogg's highest effort (`-20`), in 20 to 83% of its time to compress and
 10 to 38% to extract. Against its default (`-8`) it is 4.2 to 6.2 points
 smaller and 3 to 12 times slower. Its models cost as much to decode as to
-code (about 510 KB/s of Vorbis to extract on one thread), and `poa a` also
+code (about 660 KB/s of Vorbis to extract on one thread), and `poa a` also
 extracts, to verify: with a second thread to spare it does so while it
-codes, and `--no-verify` leaves it out.
+codes, and `--no-verify` leaves it out. These are 0.7.0's times: 0.8.1 takes
+11 to 33% less to compress these three sets and 8 to 21% less to extract, for
+the same `.poa`.
 
 ## Safe by design
 
