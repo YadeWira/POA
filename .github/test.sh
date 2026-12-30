@@ -90,6 +90,11 @@ echo "== the zpaq-std plugin"
 # result does not depend on the platform) on poa1's segment
 wait "$BPLUGIN" || { cat "$OUT/plugin.log"; echo "FAIL: the zpaq-std plugin did not build"; exit 1; }
 tail -1 "$OUT/plugin.log"
+# with almost no memory, on threads the plugin has never seen
+if [ "$(uname -s)" = Linux ]; then
+  ${CC:-cc} -O1 pas/plugin/test_lowmem_zs.c -o "$OUT/plugin/test_lowmem_zs" -ldl -pthread
+  step "$OUT/plugin/test_lowmem_zs" "$OUT/plugin/poa.so" tests/ogg/vorbis_click.ogg
+fi
 X32=; case "${CC:-} $FPC" in *-m32*|*i386*) X32=1 ;; esac
 POADEC=
 if [ "$(uname -s)" = Linux ] && [ -z "$X32" ] && command -v python3 > /dev/null; then

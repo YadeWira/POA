@@ -109,7 +109,11 @@ begin
   Result := n + n div 2 + 65536;
 end;
 
-function CodecCompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt; level: LongInt): Int64; cdecl;
+{ The ways in from zpaq-std's threads are the few lines after each Do...:
+  ThreadReady (poalast) before anything that uses the thread's variables, a
+  try, a string or a dynamic array. With no memory for them the run time
+  ends the process }
+function DoCompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt): Int64;
 var
   stream: TBytes;
 begin
@@ -125,7 +129,12 @@ begin
   end;
 end;
 
-function CodecDecompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt; param: LongInt): Int64; cdecl;
+function CodecCompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt; level: LongInt): Int64; cdecl;
+begin
+  if ThreadReady then Result := DoCompress(src, n, dst, cap) else Result := ZS_ERR_MEMORY;
+end;
+
+function DoDecompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt): Int64;
 var
   data: TBytes;
 begin
@@ -141,6 +150,20 @@ begin
   end;
 end;
 
+function CodecDecompress(src: Pointer; n: SizeUInt; dst: Pointer; cap: SizeUInt; param: LongInt): Int64; cdecl;
+begin
+  if ThreadReady then Result := DoDecompress(src, n, dst, cap) else Result := ZS_ERR_MEMORY;
+end;
+
+function QueryArgs(src: Pointer): Int64;
+begin
+  try
+    Result := Poa1Args(AsBytes(src, POA1_HEADER));
+  except
+    Result := -1;
+  end;
+end;
+
 function CodecQuery(what: LongInt; src: Pointer; n: SizeUInt): Int64; cdecl;
 begin
   Result := -1;
@@ -149,8 +172,17 @@ begin
     ZS_QUERY_GROUP_WEIGHT: Result := POA1_GROUP_WEIGHT;
     ZS_QUERY_WEIGHT: Result := n;
     ZS_QUERY_ZPAQL_ARGS:
-      if (src <> nil) and (n >= POA1_HEADER) and (n <= MAX_BLOCK) then
-        Result := Poa1Args(AsBytes(src, POA1_HEADER));
+      if (src <> nil) and (n >= POA1_HEADER) and (n <= MAX_BLOCK) and ThreadReady then
+        Result := QueryArgs(src);
+  end;
+end;
+
+function Takes(src: Pointer; n: SizeUInt): Boolean;
+begin
+  try
+    Result := PoaPluginTakes(AsBytes(src, n)) = 1;
+  except
+    Result := False;
   end;
 end;
 
@@ -165,11 +197,7 @@ begin
   if (p[0] <> Ord('O')) or (p[1] <> Ord('g')) or (p[2] <> Ord('g')) or (p[3] <> Ord('S')) then Exit;
   Result := 2;
   if n > MAX_BLOCK then Exit;
-  try
-    if PoaPluginTakes(AsBytes(src, n)) = 1 then Result := 1;
-  except
-    Result := 2;
-  end;
+  if ThreadReady and Takes(src, n) then Result := 1;
 end;
 
 const
