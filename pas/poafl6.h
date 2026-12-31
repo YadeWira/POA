@@ -538,8 +538,20 @@ static inline __attribute__((always_inline)) void fl6_olsb(Fl6Work *wk, Fl6Group
     /* the unknowns by age: left, right, left... */
     int32_t s2 = sc[0] + sc[1];
     for (i = 0; i < n; i++) {
-      int64_t *p = A[2 * i], *q = A[2 * i + 1];
-      for (j = i; j < n; j++) {
+      int64_t *restrict p = A[2 * i], *restrict q = A[2 * i + 1];
+      if (sc[0] >= 0 && sc[1] >= 0) { /* nearly always: to the left, by less than 64 */
+        const int64_t *restrict u = &CV(g->cv[0], i + 1, 1), *restrict v = &CV(g->cv[2], i + 1, 1),
+                      *restrict x = &CV(g->cv[1], i + 1, 1), *restrict y = &CV(g->cv[2], 1, i + 1);
+        const int32_t a = 2 * sc[0], b = 2 * sc[1];
+        for (j = i; j < n; j++) {
+          p[2 * j] = (int64_t)((uint64_t)u[j] << a);
+          p[2 * j + 1] = (int64_t)((uint64_t)v[j] << s2);
+        }
+        for (j = i; j < n; j++) {
+          q[2 * j] = (int64_t)((uint64_t)y[j * n1] << s2);
+          q[2 * j + 1] = (int64_t)((uint64_t)x[j] << b);
+        }
+      } else for (j = i; j < n; j++) {
         p[2 * j] = shs(CV(g->cv[0], i + 1, j + 1), 2 * sc[0]);
         p[2 * j + 1] = shs(CV(g->cv[2], i + 1, j + 1), s2);
         q[2 * j] = shs(CV(g->cv[2], j + 1, i + 1), s2);
