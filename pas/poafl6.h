@@ -47,7 +47,7 @@
 #define FL6_CL 512
 #define FL6_ID 9
 #define FL6_HB 22 /* frames of samples kept for repeats */
-#define FL6_HMAX (64 << 20) /* their bytes, at most */
+#define FL6_HMAX (64 << 20) /* their bytes at 4 a word, at most */
 #define FL6_HT 19
 #define FL6_HM g->hm /* the buffer grows up to 2^FL6_HB */
 #define FL6_MM 24 /* the samples a repeat is found by */
@@ -136,7 +136,11 @@ typedef struct {
   int64_t in[3]; /* the misses' covariance: 00, 11, 01 */
   int32_t rho; /* Q16 */
   /* repeats: the samples, where the ones hashed were seen, the one followed */
-  int32_t *hist[2]; /* one, of both, when the samples are of 16 bits */
+  /* one, of both channels, when the samples are of 16 bits: 4 bytes a frame, or 2 of a channel alone. Else 3 bytes
+     a sample, and apart what the byte over them differs in from their sign's: a right channel worked out from a side
+     may not fit in 24 bits. Nobody touches that until there is one (far) */
+  uint8_t *hist[2], *top8[2];
+  int32_t far, near[2][32]; /* near: the last ones, when they are of 3 bytes */
   uint32_t *tab, hm, hp, mp, h, top;
   int32_t ml, miss;
   uint16_t mf[2][3][16][4][3];
@@ -1118,21 +1122,29 @@ static inline FL6_T2 void fl6_learna(Fl6Stack *t, const int32_t *xs, int64_t e)
 #endif
 
 /* the repeats' buffer: the bytes it should have for the frame at hand, or 0
-   when it is large enough; then the new one, of zeros, the old one's words
+   when it is large enough; then the new one, of zeros, what the old one had
    kept. Its parts are `apart` bytes in all, or `bytes` if 0: with the most from
    the start (memory not touched is not taken), they grow where they are */
-FL6_IN int64_t poa_fl6_histmost(const Fl6 *s) /* the bytes it may come to have */
+static int32_t fl6_histw(const Fl6 *s) /* a frame's bytes */
 {
-  const int64_t w = 4 * (s->narrow ? s->ngroup : s->nchan);
-  int64_t most = 1 << FL6_HB;
-  while (most * w > FL6_HMAX) most >>= 1;
-  return most * w;
+  int32_t j, w = 0;
+  if (!s->narrow) return 4 * s->nchan;
+  for (j = 0; j < s->ngroup; j++) w += 2 * s->g[j].nc;
+  return w;
 }
+static int64_t fl6_histn(const Fl6 *s) /* the most frames */
+{
+  int64_t most = 1 << FL6_HB;
+  while (most * 4 * (s->narrow ? s->ngroup : s->nchan) > FL6_HMAX) most >>= 1;
+  return most;
+}
+#define FL6_HPAD 256 /* 16 bytes after each part: a word is written whole, 4 bytes, and one part must not reach
+                        the next, which may be moved to a larger buffer yet */
+FL6_IN int64_t poa_fl6_histmost(const Fl6 *s) /* the bytes it may come to have */
+{ return fl6_histn(s) * fl6_histw(s) + FL6_HPAD; }
 FL6_IN int64_t poa_fl6_hist(const Fl6 *s)
 {
-  const int64_t w = 4 * (s->narrow ? s->ngroup : s->nchan);
-  int64_t n = s->g[0].hm ? (int64_t)s->g[0].hm + 1 : 0, m = n ? n : 65536, at = 0,
-          most = fl6_sdiv(poa_fl6_histmost(s), (int32_t)w);
+  int64_t n = s->g[0].hm ? (int64_t)s->g[0].hm + 1 : 0, m = n ? n : 65536, at = 0, most = fl6_histn(s);
   int32_t j;
   for (j = 0; j < s->ngroup; j++)
     if (s->g[j].hp > at) at = s->g[j].hp;
@@ -1140,32 +1152,74 @@ FL6_IN int64_t poa_fl6_hist(const Fl6 *s)
   if (n >= most || at <= n) return 0;
   while (m < at) m *= 2;
   if (m > most) m = most;
-  return m * w;
+  return m * fl6_histw(s) + FL6_HPAD;
 }
-FL6_IN void poa_fl6_sethist(Fl6 *s, int32_t *p, int64_t bytes, int64_t apart)
+/* a part: w bytes a frame; where the next one goes */
+static uint8_t *fl6_histat(uint8_t **h, uint8_t *p, int64_t had, int64_t d, int32_t w)
 {
-  const int32_t w = s->narrow ? s->ngroup : s->nchan;
-  const int64_t n = fl6_sdiv(bytes >> 2, w), d = apart ? fl6_sdiv(apart >> 2, w) : n;
   int64_t i;
+  if (had && *h != p)
+    for (i = 0; i < had * w; i++) p[i] = (*h)[i];
+  *h = p;
+  return p + d * w + 16;
+}
+FL6_IN void poa_fl6_sethist(Fl6 *s, uint8_t *p, int64_t bytes, int64_t apart)
+{
+  const int32_t w = fl6_histw(s);
+  const int64_t n = fl6_sdiv(bytes - FL6_HPAD, w), d = apart ? fl6_sdiv(apart - FL6_HPAD, w) : n,
+                had = s->g[0].hm ? (int64_t)s->g[0].hm + 1 : 0;
   int32_t j, c;
   for (j = 0; j < s->ngroup; j++) {
     Fl6Group *g = &s->g[j];
-    for (c = 0; c < (s->narrow ? 1 : g->nc); c++, p += d) {
-      if (g->hm && g->hist[c] != p)
-        for (i = 0; i <= g->hm; i++) p[i] = g->hist[c][i];
-      g->hist[c] = p;
-    }
+    if (s->narrow) p = fl6_histat(&g->hist[0], p, had, d, 2 * g->nc);
+    else
+      for (c = 0; c < g->nc; c++) p = fl6_histat(&g->hist[c], p, had, d, 3);
+  }
+  for (j = 0; j < s->ngroup; j++) {
+    Fl6Group *g = &s->g[j];
+    if (!s->narrow)
+      for (c = 0; c < g->nc; c++) p = fl6_histat(&g->top8[c], p, g->far ? had : 0, d, 1);
     g->hm = (uint32_t)n - 1;
   }
 }
+/* a frame's word in it, of w bytes; and put there: with the start of the next one, the oldest, which nobody reads */
+static inline int32_t fl6_was(const Fl6Group *g, int32_t c, uint32_t i, const int32_t w, const int32_t far)
+{
+  uint32_t v;
+  uint16_t h;
+  if (w == 2) {
+    __builtin_memcpy(&h, g->hist[0] + (size_t)i * 2, 2);
+    return h;
+  }
+  __builtin_memcpy(&v, g->hist[c] + (size_t)i * (uint32_t)w, 4);
+  if (w == 3) v = (uint32_t)((int32_t)(v << 8) >> 8);
+  if (w == 3 && far) v ^= (uint32_t)g->top8[c][i] << 24;
+  return (int32_t)v;
+}
+static inline void fl6_keep(Fl6Group *g, int32_t c, uint32_t i, const int32_t w, int32_t v)
+{
+  uint8_t *p = g->hist[c] + (size_t)i * (uint32_t)w;
+  if (w == 2) __builtin_memcpy(p, &v, 2); /* each its own: clang calls memcpy for a size it does not know yet */
+  else __builtin_memcpy(p, &v, 4);
+}
+static __attribute__((noinline)) void fl6_far(Fl6Group *g, uint32_t i, int32_t two, const int32_t *D)
+{
+  int32_t c;
+  g->far = 1;
+  for (c = 0; c <= two; c++)
+    g->top8[c][i] = (uint8_t)(((uint32_t)D[c] ^ (uint32_t)((int32_t)((uint32_t)D[c] << 8) >> 8)) >> 24);
+}
 
 /* follows a repeat, or looks for one: D what the channels held. two: two
-   words a frame; else D[0] is both channels */
-static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t *D)
+   words a frame; else D[0] is both channels. w: a word's bytes */
+static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t w, const int32_t *D)
 {
-  uint32_t at = g->hp & FL6_HM, old = (g->hp - FL6_MM) & FL6_HM, h, k;
+#define FL6_WAS(c, i) fl6_was(g, c, (i) & FL6_HM, w, far)
+#define FL6_OLD(c) (w == 3 ? g->near[c][(g->hp - FL6_MM) & 31] : FL6_WAS(c, g->hp - FL6_MM))
+  const int32_t far = w == 3 && __builtin_expect(g->far, 0);
+  uint32_t at = g->hp & FL6_HM, h, k;
   if (g->ml) {
-    int32_t ok = g->hist[0][g->mp & FL6_HM] == D[0] && (!two || g->hist[1][g->mp & FL6_HM] == D[1]);
+    int32_t ok = FL6_WAS(0, g->mp) == D[0] && (!two || FL6_WAS(1, g->mp) == D[1]);
     g->mp++;
     if (ok) {
       if (g->ml < 65535) g->ml++;
@@ -1175,19 +1229,24 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t *D)
       g->miss++;
     }
   }
-  h = g->h * 2654435761u + (uint32_t)D[0] - (uint32_t)g->hist[0][old] * g->top;
-  if (two) h += ((uint32_t)D[1] - (uint32_t)g->hist[1][old] * g->top) * 40503u;
+  h = g->h * 2654435761u + (uint32_t)D[0] - (uint32_t)FL6_OLD(0) * g->top;
+  if (two) h += ((uint32_t)D[1] - (uint32_t)FL6_OLD(1) * g->top) * 40503u;
   g->h = h;
-  g->hist[0][at] = D[0];
-  if (two) g->hist[1][at] = D[1];
+  if (w == 3) {
+    g->near[0][g->hp & 31] = D[0];
+    if (two) g->near[1][g->hp & 31] = D[1];
+  }
+  fl6_keep(g, 0, at, w, D[0]);
+  if (two) fl6_keep(g, 1, at, w, D[1]);
+  if (w == 3 && __builtin_expect(far || (((uint32_t)D[0] + (1u << 23)) | (two ? (uint32_t)D[1] + (1u << 23) : 0)) >> 24, 0))
+    fl6_far(g, at, two, D);
   g->hp++;
   h *= 2246822519u;
   if ((h & FL6_HS) == 0) {
     uint32_t *tp = &g->tab[h >> (32 - FL6_HT)];
     if (!g->ml && *tp && g->hp - *tp < FL6_HM - 64) {
       for (k = 1; k <= 32; k++)
-        if (g->hist[0][(g->hp - k) & FL6_HM] != g->hist[0][(*tp - k) & FL6_HM] ||
-            (two && g->hist[1][(g->hp - k) & FL6_HM] != g->hist[1][(*tp - k) & FL6_HM]))
+        if (FL6_WAS(0, g->hp - k) != FL6_WAS(0, *tp - k) || (two && FL6_WAS(1, g->hp - k) != FL6_WAS(1, *tp - k)))
           break;
       if (k > FL6_MV) {
         g->ml = (int32_t)k - 1;
@@ -1197,6 +1256,8 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t *D)
     }
     *tp = g->hp;
   }
+#undef FL6_WAS
+#undef FL6_OLD
 }
 
 #ifdef FL6_AVX
@@ -1298,7 +1359,8 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       g->rho = clampi(fl6_sdiv(num * 65536, den), 1 << 19);
     }
     if (__builtin_expect(mv, 0)) {
-      int64_t m0 = g->hist[0][g->mp & FL6_HM], m1 = nc == 2 && !nar ? g->hist[1][g->mp & FL6_HM] : 0;
+      int64_t m0 = fl6_was(g, 0, g->mp & FL6_HM, nar ? 2 * nc : 3, g->far),
+              m1 = nc == 2 && !nar ? fl6_was(g, 1, g->mp & FL6_HM, 3, g->far) : 0;
       if (nar) {
         m1 = m0 >> 16;
         m0 = (int16_t)m0;
@@ -1402,12 +1464,12 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
     }
     if (nar) {
       int32_t D = (int32_t)((uint32_t)Y[0] & 0xFFFF) | (nc == 2 ? (int32_t)((uint32_t)Y[1] << 16) : 0);
-      fl6_repeat(g, 0, &D);
+      fl6_repeat(g, 0, 2 * nc, &D);
     } else {
       int32_t D[2];
       D[0] = (int32_t)Y[0];
       D[1] = (int32_t)Y[1];
-      fl6_repeat(g, nc == 2, D);
+      fl6_repeat(g, nc == 2, 3, D);
     }
     if (nc == 2) {
       int64_t e0 = SC(Y[0] * 256 - pc[0]), e1 = SC(Y[1] * 256 - pc[1]);
