@@ -30,7 +30,9 @@ type
   protected
     procedure DoTerminate; override;
   public
-    constructor Create(CreateSuspended: Boolean);
+    { makes the event: nothing may raise in a constructor before TThread's
+      own, whose Destroy would then break every later thread (PJA, 0.9.26) }
+    class function NewInstance: TObject; override;
     destructor Destroy; override;
     { WaitFor without its 100 ms naps; only for a thread that was started }
     procedure Join;
@@ -38,12 +40,20 @@ type
 
 implementation
 
-constructor TJoinThread.Create(CreateSuspended: Boolean);
+class function TJoinThread.NewInstance: TObject;
+var
+  event: PRTLEvent;
 begin
   { before the thread exists: started at once, it may end before the
-    inherited constructor returns }
-  doneEvent := RTLEventCreate;
-  inherited Create(CreateSuspended);
+    constructor returns }
+  event := RTLEventCreate;
+  try
+    Result := inherited NewInstance;
+  except
+    RTLEventDestroy(event);
+    raise;
+  end;
+  TJoinThread(Result).doneEvent := event;
 end;
 
 destructor TJoinThread.Destroy;
@@ -61,8 +71,13 @@ end;
 
 procedure TJoinThread.Join;
 begin
-  { the event stays set once set: a thread already done does not wait }
-  if GetCurrentThreadID = MainThreadID then RTLEventWaitFor(doneEvent);
+  { waiting clears the event: set again, or a second Join (a cleanup after
+    an exception) would wait for ever }
+  if GetCurrentThreadID = MainThreadID then
+  begin
+    RTLEventWaitFor(doneEvent);
+    RTLEventSetEvent(doneEvent);
+  end;
   WaitFor;
 end;
 

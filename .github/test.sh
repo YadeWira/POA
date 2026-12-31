@@ -53,6 +53,7 @@ steps <<'EOS' || exit 1
 "$T/test_side"
 "$T/test_runs"
 "$T/test_big"
+"$T/test_join"
 "$T/test_ogg" tests/ogg/*
 "$T/test_vorbis" tests/ogg/*.og?
 "$T/test_vbmodel" tests/ogg/*.og?
