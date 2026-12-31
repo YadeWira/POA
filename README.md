@@ -38,6 +38,8 @@ comes back byte for byte, and nothing is written unless it verified.
 | [PDA](https://github.com/YadeWira/PDA) | documents (PDF, Office, OpenDocument, EPUB, CHM, ...) | (new) |
 | [PZA](https://github.com/YadeWira/PZA) | deflate streams: zip, gzip, zlib | packZIP |
 | [PEA](https://github.com/YadeWira/PEA) | executables (PE, ELF, Mach-O), UPX-packed or not | (new) |
+| [PTA](https://github.com/YadeWira/PTA) | GPU block-compressed textures (BC1 to BC5, BC7) | (new) |
+| [PM4A](https://github.com/YadeWira/PM4A) | M4A/MP4 audio (ALAC; AAC planned) | (new) |
 
 | Cousin | What it does | Why a cousin |
 |---|---|---|
@@ -77,11 +79,11 @@ file ([details][wHandles]).
 
 ## Install
 
-From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34
-or later), Windows (x64 on 7 and later, x86 on XP and later, checked in
-VMs; 32-bit x86 needs a processor with SSE2) or macOS (Apple silicon: built and tested in CI only, not tried on a
-real Mac); a `.poa` made on one opens on any other ([installing][wInstall], [platforms][wPlat], [the
-manual](doc/CLI.md)).
+From the [latest release][relLink]: Linux (x86-64, x86, arm64; glibc 2.34 or
+later), Windows (x64 on 7 and later, x86 on XP and later, checked in VMs;
+32-bit x86 needs a processor with SSE2) or macOS (Apple silicon: built and
+tested in CI only, not tried on a real Mac); a `.poa` made on one opens on any
+other ([installing][wInstall], [platforms][wPlat], [the manual](doc/CLI.md)).
 
 ```sh
 poa a *.ogg *.opus --output-dir=packed   # compress many
@@ -184,12 +186,11 @@ and
 zpaq-std a music.zpaq music/ -sae:poa:poa1   # -sat: every block also decoded by its ZPAQL
 ```
 
-Its codec, **poa1**, takes Ogg files with Vorbis audio (no Opus, FLAC,
-Speex or Theora: those go as `-m` says) with the Vorbis model of POA's
-format 1, not format 6's. Every
-block carries poa1's decoder in ZPAQL (33 KB), so zpaq-std without the
-plugin, and zpaq 7.15, extract the archive too, at about 65 KB/s. 45 Ogg
-files of the corpus (9.6 MB): 82.7% ([details](doc/ZPAQSTD.md),
+Its codec, **poa1**, takes Ogg files with Vorbis audio (no Opus, FLAC, Speex or
+Theora: those go as `-m` says) with the Vorbis model of POA's format 1, not
+format 6's. Every block carries poa1's decoder in ZPAQL (33 KB), so zpaq-std
+without the plugin, and zpaq 7.15, extract the archive too, at about 65 KB/s.
+45 Ogg files of the corpus (9.6 MB): 82.7% ([details](doc/ZPAQSTD.md),
 [wiki][wPlugin]).
 
 ## Reporting a bug
