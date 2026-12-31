@@ -1,13 +1,13 @@
-PPA 0.9.4 (tag v0.9.4, commit 56db30a), https://github.com/YadeWira/PPA,
-from the vendor tarball ppa-v0.9.4-zpaqstd.tar.gz of its release (sha256
-2b67484d758b5cc2a020f55a14d7576d9a5e6c28c051cc05b32b04d08227b325, as its
+PPA 0.9.5 (tag v0.9.5, commit f73055f), https://github.com/YadeWira/PPA,
+from the vendor tarball ppa-v0.9.5-zpaqstd.tar.gz of its release (sha256
+4c9df97c7d4ea598d33ae617a576d3324b608b160a1523709f14c6776b6f4888, as its
 SHA256SUMS says), copied unmodified, its own vendor/ folder included.
 
 POA uses it for the PNG pictures of Ogg comment headers (cover art in
 METADATA_BLOCK_PICTURE): ppacodec.Compress (verifying) and
 ppacodec.Decompress. Its C part is built by vendor/ppa/pas/build_c.sh
 (its models, vendor/libdeflate, vendor/zopfli and vendor/zlib-ng). PPA
-0.9.4 vendors PJA 0.9.25, as POA does.
+0.9.5 vendors PJA 0.9.26, as POA does.
 
 POA never lets it write a stream newer than version 6
 (PPA_COVER_VERSION in pas/poaformat.pas): the PPA 0.7.3 of POA 0.7.0 to

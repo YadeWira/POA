@@ -11,7 +11,7 @@ PJA (vendor/pja, https://github.com/YadeWira/PJA, 0.9.26, MIT, same
 author) recompresses the JPEG cover art of comment headers; its own
 third-party notes are in vendor/pja/NOTICE.
 
-PPA (vendor/ppa, https://github.com/YadeWira/PPA, 0.9.4, MIT, same
+PPA (vendor/ppa, https://github.com/YadeWira/PPA, 0.9.5, MIT, same
 author) recompresses the PNG cover art; it carries libdeflate (MIT),
 zopfli (Apache-2.0) and zlib-ng (zlib license) in vendor/ppa/vendor, and its own third-party notes are
 in vendor/ppa/NOTICE.
