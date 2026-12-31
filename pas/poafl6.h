@@ -1309,13 +1309,16 @@ static inline __attribute__((always_inline)) void fl6_body(Fl6 *s, ArCore *ac, i
       xs[0] = 0;
       if (has) {
         int64_t d;
-        if (n >= ro[c]) d = FL6_DOT32(rc[c], u->x + n - ro[c], ro[c]);
+        if (enc) d = u->fp[n]; /* poa_fl6_read's */
         else {
-          const int32_t *xp = u->x + n - 1;
-          for (d = 0, i = 0; i < u->order; i++) d += (int64_t)u->coef[i] * xp[-i];
+          if (n >= ro[c]) d = FL6_DOT32(rc[c], u->x + n - ro[c], ro[c]);
+          else {
+            const int32_t *xp = u->x + n - 1;
+            for (d = 0, i = 0; i < u->order; i++) d += (int64_t)u->coef[i] * xp[-i];
+          }
+          d >>= u->shift;
+          u->fp[n] = (int32_t)d;
         }
-        d >>= u->shift;
-        u->fp[n] = (int32_t)d;
         xs[0] = SC((d << (8 + wst)) - base);
       }
       for (j = 0; j < FL6_NL; j++)
@@ -1982,6 +1985,28 @@ static inline uint32_t fl6_get(Fl6Rd *b, int32_t n) /* n <= 32 */
 static inline int32_t fl6_gets(Fl6Rd *b, int32_t n)
 { return n ? (int32_t)(fl6_get(b, n) << (32 - n)) >> (32 - n) : 0; }
 
+/* a subframe's residuals to its samples, and FLAC's prediction of each; 0: one its channel could not hold */
+static inline __attribute__((always_inline)) int32_t fl6_undo(Fl6Sub *u, int32_t bs, int32_t order, int64_t lim)
+{
+  int32_t *x = u->x, *fp = u->fp, i;
+  const int32_t shift = u->shift;
+  for (i = order; i < bs; i++) {
+    int64_t p = 0, v;
+    int32_t j;
+#ifndef __clang__ /* which does it by itself */
+#pragma GCC unroll 12
+#endif
+    for (j = order; j > 0; j--) p += (int64_t)u->coef[j - 1] * x[i - j]; /* the newest last: the next waits for it */
+    p >>= shift;
+    if (p >= 1 << 30 || p < -(1 << 30)) return 0;
+    v = p + x[i];
+    if (v >= lim || v < -lim) return 0;
+    x[i] = (int32_t)v;
+    fp[i] = (int32_t)p;
+  }
+  return 1;
+}
+
 static int32_t fl6_rdsub(Fl6Rd *b, Fl6Sub *u, int32_t bs, int32_t bps)
 {
   static const int8_t fx[5][4] = {{0}, {1}, {2, -1}, {3, -3, 1}, {4, -6, 4, -1}};
@@ -2072,16 +2097,14 @@ static int32_t fl6_rdsub(Fl6Rd *b, Fl6Sub *u, int32_t bs, int32_t bps)
   /* the samples; one its channel could not hold is not for this model */
   for (i = 0; i < order; i++)
     if (x[i] >= lim || x[i] < -lim) return 0;
-  for (; i < bs; i++) {
-    int64_t p = fl6_lpc(u->coef, order, u->shift, x + i - 1), v;
-    if (p >= 1 << 30 || p < -(1 << 30)) return 0;
-    v = p + x[i];
-    if (v >= lim || v < -lim) return 0;
-    x[i] = (int32_t)v;
-    u->fp[i] = (int32_t)p;
-  }
   (void)j;
-  return 1;
+  switch (order) { /* the usual ones, each its own loop */
+#define FL6_UN(n)                                                                                            \
+  case n: return fl6_undo(u, bs, n, lim);
+    FL6_UN(2) FL6_UN(4) FL6_UN(6) FL6_UN(7) FL6_UN(8) FL6_UN(9) FL6_UN(10) FL6_UN(11) FL6_UN(12)
+#undef FL6_UN
+  }
+  return fl6_undo(u, bs, order, lim);
 }
 
 /* the frame at p, of n bytes at most, into s->fr: its size, or 0 when it is
