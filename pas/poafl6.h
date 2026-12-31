@@ -1216,7 +1216,7 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t w, c
 {
 #define FL6_WAS(c, i) fl6_was(g, c, (i) & FL6_HM, w, far)
 #define FL6_OLD(c) (w == 3 ? g->near[c][(g->hp - FL6_MM) & 31] : FL6_WAS(c, g->hp - FL6_MM))
-  const int32_t far = w == 3 && __builtin_expect(g->far, 0);
+  int32_t far = w == 3 && __builtin_expect(g->far, 0);
   uint32_t at = g->hp & FL6_HM, h, k;
   if (g->ml) {
     int32_t ok = FL6_WAS(0, g->mp) == D[0] && (!two || FL6_WAS(1, g->mp) == D[1]);
@@ -1238,8 +1238,10 @@ static inline void fl6_repeat(Fl6Group *g, const int32_t two, const int32_t w, c
   }
   fl6_keep(g, 0, at, w, D[0]);
   if (two) fl6_keep(g, 1, at, w, D[1]);
-  if (w == 3 && __builtin_expect(far || (((uint32_t)D[0] + (1u << 23)) | (two ? (uint32_t)D[1] + (1u << 23) : 0)) >> 24, 0))
+  if (w == 3 && __builtin_expect(far || (((uint32_t)D[0] + (1u << 23)) | (two ? (uint32_t)D[1] + (1u << 23) : 0)) >> 24, 0)) {
     fl6_far(g, at, two, D);
+    far = 1; /* the first one: this very call may look for a repeat and read it back */
+  }
   g->hp++;
   h *= 2246822519u;
   if ((h & FL6_HS) == 0) {
