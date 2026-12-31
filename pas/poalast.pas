@@ -123,6 +123,9 @@ begin
   for i := 0 to BIGS - 1 do
     if InterlockedCompareExchange(BigIs[i].used, 1, 0) = 0 then
     begin
+      { FreePascal's Interlocked... order nothing else on ARM: what the entry's
+        last owner wrote has to be there before what is written now }
+      ReadWriteBarrier;
       n := (size + 4095) and not PtrUInt(4095);
       Result := SysTake(n);
       if Result = nil then
@@ -145,6 +148,7 @@ begin
   Result := BigIs[i].size;
   BigIs[i].p := 0;
   InterlockedDecrement(BigHere);
+  ReadWriteBarrier;
   InterlockedExchange(BigIs[i].used, 0);
   SysRelease(p, Result);
 end;
@@ -272,7 +276,8 @@ begin
     n := BigIs[i].size;
     if size <= n then
     begin
-      BigIs[i].size := SysCut(p, n, size);
+      { not for a little: growing again would copy it all }
+      if n - size >= n div 8 then BigIs[i].size := SysCut(p, n, size);
       Exit(p);
     end;
   end
