@@ -213,8 +213,10 @@ type
 
   { Encode may code a file with FLAC with two formats' models, and its covers'
     images are the same in both: what PJA or PPA made of each, by its hash,
-    for the next time }
+    for the next time. And of a native FLAC file, what its first HEAD_BYTES
+    alone come to in format 6, or a little more; 0: not known }
   TCoverMemo = class
+    HeadMost: SizeInt;
     Items: array of record
       Hash: THash16;
       Size: SizeInt;
@@ -1502,10 +1504,11 @@ end;
 
 const
   OTHER = 'it decodes to other bytes';
+  HEAD_BYTES = 256 * 1024;      { what the older models are tried on (Encode) }
 
 procedure TCoder.CodeStreams;
 var
-  k, i: SizeInt;
+  k, i, left: SizeInt;
   pk: TPacket;
   total: SizeInt;
   cv, pkSum: QWord;
@@ -1550,6 +1553,16 @@ begin
       Step;
       if Ac.Encoding then pk := Packets.Get(Streams[k].Pk[i]) else pk := nil;
       CodePacket(k, pk, i);
+      { the packets the head has whole, coded there as here (but for the
+        older models, FlM: their tables go by the size); the rest of it, cut
+        short, is bytes. Then an allowance: the counts, larger tables }
+      if Native and (Memo <> nil) and (Length(Packets.A) > HEAD_BYTES) then
+      begin
+        left := HEAD_BYTES - Streams[k].Pk[i].Pos - Streams[k].Pk[i].Len;
+        if left >= 0 then
+          if FlM <> nil then Memo.HeadMost := 0
+          else Memo.HeadMost := Ac.BufPos + left + left div 16 + Ac.BufPos div 256 + 512;
+      end;
       if Check then
       begin
         if not Packets.Same(Streams[k].Pk[i], pk) then raise EPoaFormat.Create(OTHER);
@@ -2278,10 +2291,9 @@ end;
   then. Of a longer one with FLAC, when its start comes out smaller so: a sound
   made of steps or of a few shapes repeated can. }
 function Encode(const a: TBytes; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
-const
-  SMALL = 256 * 1024;
 var
   other, head: TBytes;
+  old: SizeInt;
   st5: TPoaStats;
   ver5: Boolean;
   memo: TCoverMemo;
@@ -2293,12 +2305,14 @@ begin
     if Result[5] and FLAG_STORED = 0 then
     begin
       if Result[4] < 6 then Exit;
-      if Length(a) > SMALL then
+      if Length(a) > HEAD_BYTES then
       begin
         if st.FlacFrames = 0 then Exit;
-        head := Copy(a, 0, SMALL);
-        if Length(EncodeAs(head, 5, memo, st5, False, ver5)) >=
-          Length(EncodeAs(head, POA_FORMAT, memo, st5, False, ver5)) then Exit;
+        head := Copy(a, 0, HEAD_BYTES);
+        old := Length(EncodeAs(head, 5, memo, st5, False, ver5));
+        { most often there is no doubt; else both are made and compared }
+        if (memo.HeadMost > 0) and (old >= memo.HeadMost) then Exit;
+        if old >= Length(EncodeAs(head, POA_FORMAT, memo, st5, False, ver5)) then Exit;
       end;
     end;
     other := EncodeAs(a, 5, memo, st5, beside, ver5);
