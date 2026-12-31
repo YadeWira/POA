@@ -222,7 +222,7 @@ end;
 
 procedure OggScan(const a: TBytes; out s: TOggScan);
 var
-  p, gapStart, n: SizeInt;
+  p, gapStart, n, k: SizeInt;
   pg: TOggPage;
 
   procedure AddItem(isPage: Boolean; idx: SizeInt);
@@ -249,7 +249,11 @@ begin
   p := 0;
   gapStart := 0;
   while p < n do
-    if a[p] <> Ord('O') then Inc(p)             { nearly every byte of a file that is not Ogg }
+    if a[p] <> Ord('O') then                    { nearly every byte of a file that is not Ogg }
+    begin
+      k := IndexByte(a[p], n - p, Ord('O'));
+      if k < 0 then p := n else Inc(p, k);
+    end
     else if TryPage(a, p, pg) then
     begin
       FlushGap;
