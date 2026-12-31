@@ -211,6 +211,18 @@ type
     FlPred: TFlPred;            { FLAC, format 4: the residuals' prediction }
   end;
 
+  { Encode may code a file with FLAC with two formats' models, and its covers'
+    images are the same in both: what PJA or PPA made of each, by its hash,
+    for the next time }
+  TCoverMemo = class
+    Items: array of record
+      Hash: THash16;
+      Size: SizeInt;
+      Mode: SizeInt;              { CodeCovers' IMG_ }
+      Stream: TBytes;
+    end;
+  end;
+
   TCoder = class
     Ac: TArith;
     Side: TSideModels;
@@ -236,6 +248,7 @@ type
     Streams: TStreamArray;
     Packets: TPackets;
     Shared: Boolean;              { they are not the coder's to free }
+    Memo: TCoverMemo;             { Encode's, or nil }
     { checking: the file, and its streams as Split has them. What is decoded is
       compared with them and not kept }
     Check: Boolean;
@@ -541,6 +554,10 @@ const
   IMG_BYTES = 0;
   IMG_PJA = 1;
   IMG_PPA = 2;
+  { the newest PPA stream a cover may be: what the PPA in POA 0.7.0 to 0.8.1
+    reads (0.7.3). A newer PPA writes 7 and up, which those releases could
+    not open: format 6 is theirs too }
+  PPA_COVER_VERSION = 6;
 var
   i, m, mode, prevEnd, gap, hl, il: SizeInt;
   hdr, img, st, back: TBytes;
@@ -548,6 +565,39 @@ var
   why: string;
   pst: TCodecStats;
   seen: LongInt;
+
+  { the codecs' answer for this image, if this file was coded before with
+    other models (Encode) }
+  function Known(const image: TBytes; var way: SizeInt; var coded: TBytes): Boolean;
+  var
+    h: THash16;
+    k: SizeInt;
+  begin
+    Result := False;
+    if (Memo = nil) or (Length(Memo.Items) = 0) then Exit;
+    h := Blake3_128(image);
+    for k := 0 to High(Memo.Items) do
+      if (Memo.Items[k].Size = Length(image)) and CompareMem(@Memo.Items[k].Hash, @h, SizeOf(h)) then
+      begin
+        way := Memo.Items[k].Mode;
+        coded := Memo.Items[k].Stream;
+        Exit(True);
+      end;
+  end;
+
+  procedure Keep(const image: TBytes; way: SizeInt; const coded: TBytes);
+  var
+    k: SizeInt;
+  begin
+    if (Memo = nil) or not flac then Exit;
+    k := Length(Memo.Items);
+    SetLength(Memo.Items, k + 1);
+    Memo.Items[k].Hash := Blake3_128(image);
+    Memo.Items[k].Size := Length(image);
+    Memo.Items[k].Mode := way;
+    if way <> IMG_BYTES then Memo.Items[k].Stream := coded;
+  end;
+
 begin
   if Ac.Encoding then
     if flac then c := CoverFindFlac(pk) else c := CoverFind(pk);
@@ -581,18 +631,26 @@ begin
       img := Copy(c[i].Block, c[i].DataPos, Length(c[i].Block) - c[i].DataPos);
       if (Length(img) > 4) and (img[0] = $FF) and (img[1] = $D8) then
       begin
-        r := pjacodec.Compress(img, st, True, 1, False, True, True);
-        { a JPEG that PJA takes as bytes (asBytes) stays bytes here: it seldom shrinks }
-        if r.Ok and not r.asBytes and (Length(st) < Length(img)) then mode := IMG_PJA;
-        CoverHadMemory(seen);
+        if not Known(img, mode, st) then
+        begin
+          r := pjacodec.Compress(img, st, True, 1, False, True, True);
+          { a JPEG that PJA takes as bytes (asBytes) stays bytes here: it seldom shrinks }
+          if r.Ok and not r.asBytes and (Length(st) < Length(img)) then mode := IMG_PJA;
+          CoverHadMemory(seen);
+          Keep(img, mode, st);
+        end;
       end
       else if (Length(img) > 8) and (img[0] = $89) and (img[1] = Ord('P')) and (img[2] = Ord('N')) and
               (img[3] = Ord('G')) then
       begin
         { a PNG through PPA (verified); one PPA does not take or shrink stays bytes }
-        if ppacodec.Compress(img, st, why, pst, True, 1) and (Length(st) < Length(img)) then
-          mode := IMG_PPA;
-        CoverHadMemory(seen);
+        if not Known(img, mode, st) then
+        begin
+          if ppacodec.Compress(img, st, why, pst, True, 1, -1, PPA_COVER_VERSION) and (Length(st) < Length(img)) then
+            mode := IMG_PPA;
+          CoverHadMemory(seen);
+          Keep(img, mode, st);
+        end;
       end;
     end;
     { the image's way: JPEG through PJA, PNG through PPA, or bytes }
@@ -2098,7 +2156,8 @@ begin
 end;
 
 { a as a .poa, in no later a format than `most` }
-function EncodeAs(const a: TBytes; most: Byte; out st: TPoaStats; beside: Boolean; out verified: Boolean): TBytes;
+function EncodeAs(const a: TBytes; most: Byte; memo: TCoverMemo; out st: TPoaStats; beside: Boolean;
+  out verified: Boolean): TBytes;
 var
   cd: TCoder;
   sc: TOggScan;
@@ -2124,6 +2183,7 @@ begin
     cd.Shared := True;
     cd.Packets := pks;
     cd.Format := most;
+    cd.Memo := memo;
     cd.Native := SplitNative(a, cd.Streams, pks);
     if cd.Native then cd.NeedFormat := 5
     else
@@ -2224,24 +2284,31 @@ var
   other, head: TBytes;
   st5: TPoaStats;
   ver5: Boolean;
+  memo: TCoverMemo;
 begin
-  Result := EncodeAs(a, POA_FORMAT, st, beside, verified);
-  if st.FlacFrames + st.SpeexPackets = 0 then Exit;
-  if Result[5] and FLAG_STORED = 0 then
-  begin
-    if Result[4] < 6 then Exit;
-    if Length(a) > SMALL then
+  memo := TCoverMemo.Create;
+  try
+    Result := EncodeAs(a, POA_FORMAT, memo, st, beside, verified);
+    if st.FlacFrames + st.SpeexPackets = 0 then Exit;
+    if Result[5] and FLAG_STORED = 0 then
     begin
-      if st.FlacFrames = 0 then Exit;
-      head := Copy(a, 0, SMALL);
-      if Length(EncodeAs(head, 5, st5, False, ver5)) >= Length(EncodeAs(head, POA_FORMAT, st5, False, ver5)) then Exit;
+      if Result[4] < 6 then Exit;
+      if Length(a) > SMALL then
+      begin
+        if st.FlacFrames = 0 then Exit;
+        head := Copy(a, 0, SMALL);
+        if Length(EncodeAs(head, 5, memo, st5, False, ver5)) >=
+          Length(EncodeAs(head, POA_FORMAT, memo, st5, False, ver5)) then Exit;
+      end;
     end;
+    other := EncodeAs(a, 5, memo, st5, beside, ver5);
+    if Length(other) >= Length(Result) then Exit;
+    Result := other;
+    st := st5;
+    verified := ver5;
+  finally
+    memo.Free;
   end;
-  other := EncodeAs(a, 5, st5, beside, ver5);
-  if Length(other) >= Length(Result) then Exit;
-  Result := other;
-  st := st5;
-  verified := ver5;
 end;
 
 function PoaEncode(const a: TBytes; out st: TPoaStats): TBytes;

@@ -25,7 +25,7 @@ type
   TCodePath = (cpC, cpPascal);
 
 const
-  VERSION = '0.7.3';
+  VERSION = '0.9.4';
   CODE_PATH_NAMES: array[TCodePath] of string = ('c', 'pascal');
   ISSUES_URL = 'https://github.com/YadeWira/PPA/issues';
 
@@ -112,6 +112,7 @@ end;
 function CSimd: string;
 begin
   Result := StrPas(ppasys_simd);
+  if ModelSimd <> '' then Result := Result + ', ' + ModelSimd + ' (the slow model)';
 end;
 
 {$ifdef CPUX86_64}

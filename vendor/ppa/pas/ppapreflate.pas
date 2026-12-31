@@ -39,7 +39,7 @@ unit ppapreflate;
 
 interface
 
-uses SysUtils, ppadeflate, ppazlib, ppacorr, ppaminiz, ppalibdeflate, ppazopfli;
+uses SysUtils, ppadeflate, ppazlib, ppacorr, ppaminiz, ppalibdeflate, ppazopfli, ppazlibng;
 
 const
   { the recipe kinds: 0, zlib's parameters give the stream exactly; 1,
@@ -57,7 +57,10 @@ const
   ENC_LIBDEFLATE = 2;
   { zopfli (ppazopfli: its variant and options; since codec stream version 5) }
   ENC_ZOPFLI = 3;
-  ENC_LAST = ENC_ZOPFLI;
+  { zlib-ng (ppazlibng: its variant, parameters and feed; since codec
+    stream version 7) }
+  ENC_ZLIBNG = 4;
+  ENC_LAST = ENC_ZLIBNG;
   RECIPE_KIND_LAST = RECIPE_CORR;
   { the version of RecipeBytes' format (doc/PREFLATE.md) }
   RECIPE_FORMAT = 2;
@@ -76,10 +79,11 @@ type
     kind: Integer;                   { RECIPE_ZLIB, RECIPE_ZLIB_FLOW, RECIPE_ENCODER, RECIPE_CORR }
     prm: TZlibParams;                { zlib's parameters (kind 1: at the start; kind 3: none) }
     flow: TZlibFlow;                 { kind 1: its flushes and parameter changes }
-    encoder: Integer;                { kind 2: ENC_MINIZ, ENC_LIBDEFLATE }
+    encoder: Integer;                { kind 2: ENC_MINIZ, ENC_LIBDEFLATE, ENC_ZOPFLI, ENC_ZLIBNG }
     mz: TMinizParams;                { kind 2, miniz: its flags and build }
     ldf: TLdfParams;                 { kind 2, libdeflate: its variant and level }
     zop: TZopParams;                 { kind 2, zopfli: its variant and options }
+    zng: TZngParams;                 { kind 2, zlib-ng: its variant, parameters and feed }
     pred: TPredParams;               { kind 3: the predictor's parameters }
     corr: TBytes;                    { kind 3: the corrections (ppacorr), coded }
     { the framing, as ppadeflate.TZStream has it }
@@ -97,7 +101,7 @@ type
 { The stream a -> its blocks, tokens and bytes (ppadeflate.Decode), framed
   as framing says. maxPlain caps the bytes it may hold. Never raises on any
   input. }
-function Parse(const a: TBytes; framing: TDeflFraming; maxPlain: SizeInt; out z: TZStream): TZResult;
+function Parse(const a: TBytes; framing: TDeflFraming; maxPlain: SizeInt; out z: TZStream; expect: SizeInt = 0): TZResult;
 
 { The recipe of a stream already parsed (z, from a), of a kind up to
   maxKind: dsOk when one gives a back bit for bit (checked), dsNotTaken
@@ -107,10 +111,12 @@ function Parse(const a: TBytes; framing: TDeflFraming; maxPlain: SizeInt; out z:
   3 holds miniz's only, 4 libdeflate's too). zopMax: zopfli is tried for
   streams of at most this many bytes (0: never; its search and rebuild
   cost a zopfli run, about 0.2 MB/s). zopVariants: zopfli's variants up to
-  it (codec stream version 5 holds 0, 1.0.3's, only). }
+  it (codec stream version 5 holds 0, 1.0.3's, only). rows: the pieces a
+  program that feeds deflate a row at a time gives it (an image's filtered
+  rows: libpng's, for zlib-ng's search), or none. }
 function FindRecipe(const a: TBytes; const z: TZStream; out recipe: TDeflRecipe;
   maxKind: Integer = RECIPE_KIND_LAST; threads: Integer = 1; maxEncoder: Integer = ENC_LAST;
-  zopMax: SizeInt = 0; zopVariants: Integer = ZOPV_LAST): TDeflStatus;
+  zopMax: SizeInt = 0; zopVariants: Integer = ZOPV_LAST; const rows: TZngRuns = nil): TDeflStatus;
 
 { Parse and FindRecipe: a -> the bytes it holds and its recipe. zopMax:
   FindRecipe's (0 by default: zopfli not tried; AnalyzeZopMax for the
@@ -158,8 +164,8 @@ function ReadRecipe(const b: TBytes; var pos: SizeInt; plainLen: SizeInt; maxTai
 
 { The codec stream version a recipe needs (2: kind 0, zlib's parameters;
   3: kinds 1 to 3 in RecipeBytes; 4: libdeflate; 5: zopfli 1.0.3; 6:
-  zopfli's Rust port). libppa's ppa_deflate_* write it as a recipe's first
-  byte. }
+  zopfli's Rust port; 7: zlib-ng). libppa's ppa_deflate_* write it as a
+  recipe's first byte. }
 function RecipeVersion(const recipe: TDeflRecipe): Integer;
 
 { The flow search (kind 1) alone, for the tools: zlib's parameters and a
@@ -168,7 +174,7 @@ function FindZlibFlow(const z: TZStream; out prm: TZlibParams; out flow: TZlibFl
 
 implementation
 
-function Parse(const a: TBytes; framing: TDeflFraming; maxPlain: SizeInt; out z: TZStream): TZResult;
+function Parse(const a: TBytes; framing: TDeflFraming; maxPlain: SizeInt; out z: TZStream; expect: SizeInt): TZResult;
 var raw: Boolean;
 begin
   case framing of
@@ -176,7 +182,7 @@ begin
     dfZlib: raw := False;
   else raw := not IsZlibHeader(a);
   end;
-  Result := ppadeflate.Decode(a, raw, maxPlain, z);
+  Result := ppadeflate.Decode(a, raw, maxPlain, z, expect);
 end;
 
 { the framing of z into r }
@@ -772,7 +778,7 @@ end;
 { ---------------------------------------------------------------- recipes }
 
 function FindRecipe(const a: TBytes; const z: TZStream; out recipe: TDeflRecipe; maxKind: Integer;
-  threads: Integer; maxEncoder: Integer; zopMax: SizeInt; zopVariants: Integer): TDeflStatus;
+  threads: Integer; maxEncoder: Integer; zopMax: SizeInt; zopVariants: Integer; const rows: TZngRuns): TDeflStatus;
 var e: TZStream; back: TBytes; i: SizeInt; markers: Boolean; memo: TLongMemo;
 begin
   Result := dsNotTaken;
@@ -828,6 +834,25 @@ begin
     PutFraming(recipe, e);
     back := Encode(e);
     if SameBytes(back, a) and Rebuild(z.plain, recipe, back, threads) and SameBytes(back, a) then Exit(dsOk);
+  end;
+  { kind 2's zlib-ng (Fedora's zlib, python-zlib-ng) after kind 1: a stream
+    of zlib without TOO_FAR (kind 1's ZV_NO_TOO_FAR) is often zlib-ng's
+    too at levels 6 to 9, and keeps the recipe (and the older codec stream
+    version) it had before zlib-ng; its parameters and feeds tried where
+    the first blocks' trees are zlib's, each stopped at its first byte
+    unlike the stream's (ppazngc.c) }
+  if (maxKind >= RECIPE_ENCODER) and not markers and (maxEncoder >= ENC_ZLIBNG) then begin
+    recipe.kind := RECIPE_ENCODER;
+    recipe.prm := Default(TZlibParams);
+    recipe.flow := Default(TZlibFlow);
+    recipe.encoder := ENC_ZLIBNG;
+    if FindZngParams(a, z, rows, recipe.zng, e) then begin
+      PutFraming(recipe, e);
+      back := Encode(e);
+      if SameBytes(back, a) and Rebuild(z.plain, recipe, back, threads) and SameBytes(back, a) then Exit(dsOk);
+    end;
+    recipe.zng := Default(TZngParams);
+    recipe.encoder := 0;
   end;
   { kind 2's zopfli (zopflipng, advpng -z4) after kind 1: its search costs
     zopfli runs, and zlib with flushes is the commoner; for streams of at
@@ -885,7 +910,8 @@ begin
   if recipe.kind = RECIPE_ENCODER then
     Exit((((recipe.encoder = ENC_MINIZ) and MinizValid(recipe.mz)) or
           ((recipe.encoder = ENC_LIBDEFLATE) and LdfValid(recipe.ldf)) or
-          ((recipe.encoder = ENC_ZOPFLI) and ZopValid(recipe.zop))) and (Length(recipe.flow.events) = 0));
+          ((recipe.encoder = ENC_ZOPFLI) and ZopValid(recipe.zop)) or
+          ((recipe.encoder = ENC_ZLIBNG) and ZngValid(recipe.zng))) and (Length(recipe.flow.events) = 0));
   if recipe.kind > RECIPE_ZLIB_FLOW then Exit(False);
   with recipe.prm do
     Result := (recipe.kind >= RECIPE_ZLIB) and (recipe.kind <= RECIPE_KIND_LAST) and (level >= 1) and (level <= 9) and
@@ -903,6 +929,7 @@ end;
 function RecipeVersion(const recipe: TDeflRecipe): Integer;
 begin
   if recipe.kind = RECIPE_ZLIB then Result := 2
+  else if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_ZLIBNG) then Result := 7
   else if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_ZOPFLI) and (recipe.zop.variant >= ZOPV_RS08) then
     Result := 6
   else if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_ZOPFLI) then Result := 5
@@ -913,7 +940,7 @@ end;
 
 function Rebuild(const plain: TBytes; const recipe: TDeflRecipe; out stream: TBytes; threads: Integer;
   scratch: PZlibScratch): Boolean;
-var e: TZStream; good: SizeInt;
+var e: TZStream; good: SizeInt; w: TDeflWriter;
 begin
   stream := nil;
   if not RecipeValid(recipe) then Exit(False);
@@ -926,29 +953,41 @@ begin
     if not ZopChoices(plain, recipe.zop, e) then Exit(False);
     PutFraming(recipe, e);
     stream := Encode(e);
-    Exit(True);
+    Exit(stream <> nil);
+  end;
+  if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_ZLIBNG) then begin
+    if not ZngChoices(plain, recipe.zng, recipe.raw, e) then Exit(False);
+    PutFraming(recipe, e);
+    stream := Encode(e);
+    Exit(stream <> nil);
   end;
   if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_LIBDEFLATE) then begin
     if not LdfChoices(plain, recipe.ldf, e) then Exit(False);
     PutFraming(recipe, e);
     stream := Encode(e);
-    Exit(True);
+    Exit(stream <> nil);
   end;
   if recipe.kind = RECIPE_ENCODER then begin
     if not MinizChoices(plain, recipe.mz, nil, not recipe.raw, e) then Exit(False);
     PutFraming(recipe, e);
     stream := Encode(e);
-    Exit(True);
+    Exit(stream <> nil);
   end;
-  if recipe.kind = RECIPE_ZLIB then
-    ZlibChoices(plain, recipe.prm, nil, e, threads, scratch)
-  else begin
-    if not ZlibFlowValid(recipe.flow, recipe.prm, Length(plain)) then Exit(False);
-    ZlibChoicesFlow(plain, recipe.prm, recipe.flow, nil, e, good, threads, scratch);
-  end;
+  { zlib's: each block written as zlib ends it (the header first), so that
+    no more than a block's tokens are held at once }
+  if (recipe.kind <> RECIPE_ZLIB) and not ZlibFlowValid(recipe.flow, recipe.prm, Length(plain)) then Exit(False);
+  e := Default(TZStream);
   PutFraming(recipe, e);
-  stream := Encode(e);
-  Result := True;
+  WriterBegin(w, e);
+  if recipe.kind = RECIPE_ZLIB then
+    ZlibChoices(plain, recipe.prm, nil, e, threads, scratch, @w)
+  else
+    ZlibChoicesFlow(plain, recipe.prm, recipe.flow, nil, e, good, threads, scratch, @w);
+  PutFraming(recipe, e);
+  { endPad must fit in the bits to the byte boundary (Encode's check) }
+  if e.endPad shr WriterEndPadBits(w) <> 0 then Exit(False);
+  stream := WriterFinish(w, e);
+  Result := stream <> nil;
 end;
 
 { ---------------------------------------------------------------- codec stream version 2's fields }
@@ -1015,7 +1054,9 @@ begin
   repeat
     x := Get;
     if not ok then Exit(0);
-    if shift > 56 then begin ok := False; Exit(0); end;
+    { at most 9 bytes, and minimal: a last byte of 0 after another is a
+      longer form of a shorter number, refused (one encoding a number) }
+    if (shift > 56) or ((x = 0) and (shift > 0)) then begin ok := False; Exit(0); end;
     Result := Result or (QWord(x and 127) shl shift);
     Inc(shift, 7);
   until x < 128;
@@ -1027,10 +1068,13 @@ function ReadFramingBytes(var r: TIn; maxTail: QWord; var recipe: TDeflRecipe): 
 var flags: Byte; len: QWord;
 begin
   flags := r.Get;
-  if flags > 3 then Exit(rrBad);
+  { bare deflate has no Adler-32 (flags 3 refused) and no header (its bytes
+    0): what Parse records, one encoding a framing }
+  if flags > 2 then Exit(rrBad);
   recipe.raw := (flags and 1) <> 0;
   recipe.adlerOk := (flags and 2) <> 0;
   recipe.header[0] := r.Get; recipe.header[1] := r.Get; recipe.endPad := r.Get;
+  if recipe.raw and ((recipe.header[0] <> 0) or (recipe.header[1] <> 0)) then Exit(rrBad);
   len := r.GetVar(maxTail);
   if not r.ok or (len > QWord(Length(r.b) - r.pos)) then Exit(rrBad);
   recipe.tail := Copy(r.b, r.pos, len);
@@ -1088,6 +1132,21 @@ begin
     SetLength(o.b, o.n);
     Exit(o.b);
   end;
+  if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_ZLIBNG) then begin
+    Put(o, recipe.encoder);
+    with recipe.zng do begin
+      Put(o, variant);
+      Put(o, level or (strategy shl 4));
+      Put(o, memLevel or (wbits shl 4));
+      Put(o, Ord(finSep) or (outMode shl 1));
+      if outMode in [ZNG_OUT_FIXED, ZNG_OUT_DOUBLE] then PutVar(o, outSize);
+      Put(o, Length(runs));
+      for k := 0 to High(runs) do begin PutVar(o, runs[k].count); PutVar(o, runs[k].size); end;
+    end;
+    PutFramingBytes(o, recipe);
+    SetLength(o.b, o.n);
+    Exit(o.b);
+  end;
   if (recipe.kind = RECIPE_ENCODER) and (recipe.encoder = ENC_LIBDEFLATE) then begin
     Put(o, recipe.encoder);
     Put(o, recipe.ldf.variant);
@@ -1125,7 +1184,7 @@ end;
 
 function ReadRecipe(const b: TBytes; var pos: SizeInt; plainLen: SizeInt; maxTail: QWord;
   out recipe: TDeflRecipe): TRecipeRead;
-var r: TIn; cnt, k: QWord; at: QWord; x, s: Byte;
+var r: TIn; cnt, k: QWord; at: QWord; x, s: Byte; i: SizeInt;
 begin
   r.b := b; r.pos := pos; r.ok := True;
   recipe := Default(TDeflRecipe);
@@ -1157,6 +1216,28 @@ begin
     if recipe.encoder = ENC_LIBDEFLATE then begin
       recipe.ldf.variant := r.Get;
       recipe.ldf.level := r.GetVar(LDF_LEVEL_MAX);
+    end else if recipe.encoder = ENC_ZLIBNG then begin
+      with recipe.zng do begin
+        variant := r.Get;
+        x := r.Get; level := x and 15; strategy := x shr 4;
+        x := r.Get; memLevel := x and 15; wbits := x shr 4;
+        x := r.Get; finSep := (x and 1) <> 0; outMode := x shr 1;
+        if outMode in [ZNG_OUT_FIXED, ZNG_OUT_DOUBLE] then outSize := r.GetVar(ZNG_SIZE_MAX);
+        cnt := r.Get;
+        if r.ok and (cnt <= ZNG_RUNS_MAX) then begin
+          SetLength(runs, cnt);
+          at := 0;
+          for i := 0 to High(runs) do begin
+            runs[i].count := r.GetVar(ZNG_SIZE_MAX);
+            runs[i].size := r.GetVar(ZNG_SIZE_MAX);
+            { (each below 2^31: the product below 2^62; at never past plainLen) }
+            at := at + QWord(runs[i].count) * runs[i].size;
+            if at > QWord(plainLen) then Exit(rrBadParams);
+          end;
+          { the runs, exactly the plain bytes: one feed, one recipe }
+          if r.ok and (cnt > 0) and (at <> QWord(plainLen)) then Exit(rrBadParams);
+        end else if r.ok then Exit(rrBadParams);
+      end;
     end else if recipe.encoder = ENC_ZOPFLI then begin
       recipe.zop.variant := r.Get;
       recipe.zop.iterations := r.GetVar(ZOP_ITER_MAX);

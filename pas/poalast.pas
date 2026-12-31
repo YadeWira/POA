@@ -13,6 +13,12 @@
   only for threads on their way out with an error. The idea and the places
   are ytool's (common/MemLast.pas, MIT).
 
+  A block of BIG bytes or more, if the manager in place is FreePascal's, is
+  the system's own and goes back as soon as it is freed. FreePascal's heap
+  serves later requests out of a large block given back, and one small one
+  in it keeps it all: 136 MB of tables of a PNG cover's model stayed so, and
+  the next cover, or the check, took as many again.
+
   Also a new thread's variables, which the run time takes without
   looking (poasysmem's RoomBegin).
 
@@ -86,6 +92,63 @@ begin
     if Taken[i] = whose then Inc(Result);
 end;
 
+const
+  BIG = PtrUInt(64) shl 20;
+  BIGS = 16;                    { more at once are the manager's }
+
+var
+  BigHere: LongInt = 0;         { how many there are }
+  BigIs: array[0..BIGS - 1] of record
+    used: LongInt;
+    p: PtrUInt;
+    size: PtrUInt;
+  end;
+
+{ which one p is, or -1. Its own thread wrote it before p was anywhere }
+function BigOf(p: Pointer): Integer; inline;
+begin
+  if (BigHere = 0) or (PtrUInt(p) and 4095 <> 0) or (p = nil) then Exit(-1);
+  Result := BIGS - 1;
+  while (Result >= 0) and (BigIs[Result].p <> PtrUInt(p)) do Dec(Result);
+end;
+
+{ size bytes of zeros, or nil: the manager is asked then }
+function BigGet(size: PtrUInt): Pointer;
+var
+  i: Integer;
+  n: PtrUInt;
+begin
+  Result := nil;
+  if not OldIsRtl or (size < BIG) or (size > High(PtrInt) - 4095) then Exit;
+  for i := 0 to BIGS - 1 do
+    if InterlockedCompareExchange(BigIs[i].used, 1, 0) = 0 then
+    begin
+      n := (size + 4095) and not PtrUInt(4095);
+      Result := SysTake(n);
+      if Result = nil then
+      begin
+        InterlockedExchange(BigIs[i].used, 0);
+        Exit;
+      end;
+      BigIs[i].size := n;
+      BigIs[i].p := PtrUInt(Result);
+      InterlockedIncrement(BigHere);
+      Exit;
+    end;
+end;
+
+function BigFree(i: Integer): PtrUInt;
+var
+  p: Pointer;
+begin
+  p := Pointer(BigIs[i].p);
+  Result := BigIs[i].size;
+  BigIs[i].p := 0;
+  InterlockedDecrement(BigHere);
+  InterlockedExchange(BigIs[i].used, 0);
+  SysRelease(p, Result);
+end;
+
 { the manager gave nothing }
 function LastGet(size: PtrUInt): Pointer;
 var
@@ -129,23 +192,41 @@ end;
 
 function MGet(size: PtrUInt): Pointer;
 begin
+  if size >= BIG then
+  begin
+    Result := BigGet(size);
+    if Result <> nil then Exit;
+  end;
   if Quiet <> 0 then QuietWait;
   Result := Old.GetMem(size);
   if Result = nil then Result := LastGet(size);
 end;
 
 function MFree(p: Pointer): PtrUInt;
+var
+  i: Integer;
 begin
+  i := BigOf(p);
+  if i >= 0 then Exit(BigFree(i));
   if IsPlace(p) then Result := LastFree(p) else Result := Old.FreeMem(p);
 end;
 
 function MFreeSize(p: Pointer; size: PtrUInt): PtrUInt;
+var
+  i: Integer;
 begin
+  i := BigOf(p);
+  if i >= 0 then Exit(BigFree(i));
   if IsPlace(p) then Result := LastFree(p) else Result := Old.FreeMemSize(p, size);
 end;
 
 function MAlloc(size: PtrUInt): Pointer;
 begin
+  if size >= BIG then
+  begin
+    Result := BigGet(size);
+    if Result <> nil then Exit;
+  end;
   if Quiet <> 0 then QuietWait;
   Result := Old.AllocMem(size);
   if Result = nil then
@@ -156,7 +237,11 @@ begin
 end;
 
 function MSize(p: Pointer): PtrUInt;
+var
+  i: Integer;
 begin
+  i := BigOf(p);
+  if i >= 0 then Exit(BigIs[i].size);
   if IsPlace(p) then Result := PLACE_SIZE else Result := Old.MemSize(p);
 end;
 
@@ -167,6 +252,7 @@ function MRealloc(var p: Pointer; size: PtrUInt): Pointer;
 var
   n, want: PtrUInt;
   q: Pointer;
+  i: Integer;
 begin
   if size = 0 then
   begin
@@ -180,7 +266,17 @@ begin
     Exit(p);
   end;
   want := size;
-  if IsPlace(p) then
+  i := BigOf(p);
+  if i >= 0 then
+  begin
+    n := BigIs[i].size;
+    if size <= n then
+    begin
+      BigIs[i].size := SysCut(p, n, size);
+      Exit(p);
+    end;
+  end
+  else if IsPlace(p) then
   begin
     n := PLACE_SIZE;
     if size <= n then Exit(p);

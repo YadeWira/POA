@@ -12,7 +12,8 @@
 #include <stdint.h>
 
 #define NCTX 8
-#define NIN (NCTX + 2)   /* the contexts, the match model and a bias */
+#define NIN (NCTX + 2)   /* the contexts, the match model and a bias; then the
+                            expected bytes of version 7 (st[NCTX + 2], [NCTX + 3]) */
 #define NINP 12          /* a weight set's row: NIN and zeros (ppamodel's NINP) */
 
 /* The mixer works on whole rows, NINP lanes, in GCC's and clang's vector
@@ -61,8 +62,22 @@ typedef struct {
   intptr_t mbits;
   intptr_t *mptr, *mlen;
   ctr_t *mm;
-  intptr_t sample16;       /* 16-bit samples: two bytes each, high first */
+  intptr_t sample16;       /* 16-bit samples, two bytes each, high first: 1 the
+                              model of versions up to 6, 2 version 7's, 3
+                              version 8's (blue by green and red) */
   intptr_t bandStart;      /* where the band starts in data: nothing before it is read */
+  /* an Adam7 image coded whole on its canvas (the Adam7 model, MODE_ADAM):
+     the image at full size, written as its bytes are coded, its width and
+     height, this line's pass and row on it, and the pass of each pixel of
+     an 8x8 block; cv NULL: the slow model's contexts, as before */
+  uint8_t *cv;
+  intptr_t cvW, cvH, pass, yy;
+  const uint8_t *passOf;
+  /* the expected bytes of stream version 7: their counters, [24 states][2]
+     (0 to 7 the 16-bit model's, 8 to 15 and 16 to 23 the two of 8-bit
+     samples), and whether an image of 8-bit samples (or fewer) takes them */
+  ctr_t *e16c;
+  intptr_t expect8;
 } rowargs_t;
 
 static inline uint32_t hash3(uint32_t a, uint32_t b, uint32_t c) {
@@ -91,7 +106,42 @@ static inline void ctr_update(ctr_t *c, int target, const int32_t *recip, int nm
 static inline int abs_i(int v) { return v < 0 ? -v : v; }
 static inline int clamp255(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
 
-void ppam_row(rowargs_t *a) {
+/* Whether the canvas's pixel (x, y) is known when (X, Y) of pass p is
+   coded: a pass before p's, or p's before it */
+#define V16(r, i) (((int)(r)[i] << 8) | (r)[(i) + 1])
+static inline int clamp16(int v) { return v < 0 ? 0 : v > 65535 ? 65535 : v; }
+/* a 16-bit sample of the canvas, its high byte at o */
+#define CV16(a, o) (((int)(a)->cv[o] << 8) | (a)->cv[(o) + 1])
+/* the rounded average of the neighbours known */
+static inline int avg4(int l, int r, int u, int d, int hl, int hr, int hu, int hd) {
+  int t = 0, n = 0;
+  if (hl) { t += l; n++; }
+  if (hr) { t += r; n++; }
+  if (hu) { t += u; n++; }
+  if (hd) { t += d; n++; }
+  return n > 0 ? (t + n / 2) / n : 0;
+}
+
+static inline int cv_known(const rowargs_t *a, intptr_t x, intptr_t y, int p, intptr_t X, intptr_t Y) {
+  int q;
+  if (x < 0 || y < 0 || x >= a->cvW || y >= a->cvH) return 0;
+  q = a->passOf[(y & 7) * 8 + (x & 7)];
+  return q < p || (q == p && (y < Y || (y == Y && x < X)));
+}
+
+/* The nearest known pixel from (X, Y) in the direction (dx, dy), up to 8
+   steps: its first byte on the canvas, or -1 */
+static intptr_t cv_near(const rowargs_t *a, int dx, int dy, int p, intptr_t X, intptr_t Y) {
+  for (intptr_t t = 1; t <= 8; t++)
+    if (cv_known(a, X + dx * t, Y + dy * t, p, X, Y)) return ((Y + dy * t) * a->cvW + X + dx * t) * a->bpp;
+  return -1;
+}
+
+/* The line's loop, compiled twice on x86-64 (ppam_row below): SSE2's, and
+   SSE4.1's where the processor has it (one instruction for the mixer's
+   32-bit products, which SSE2 makes of four; the slow model decodes about
+   8% faster). Integer arithmetic only: both give the same bits. */
+static inline __attribute__((always_inline)) void row_k(rowargs_t *a) {
   uint8_t *row = a->row;
   const uint8_t *prior = a->prior;
   const intptr_t rb = a->rb, bpp = a->bpp;
@@ -111,88 +161,299 @@ void ppam_row(rowargs_t *a) {
   const int nmax = limit < 255 ? limit : 255;
   for (int i = 0; i < NCTX; i++) t[i] = a->t[i];
   /* the inputs past NIN stay 0: their lanes add nothing, change no weight */
+  /* the canvas: the pixel's place, its nearest known neighbours (-1: none),
+     the average of each channel's around it */
+  static const int AX0[7] = {0, 4, 0, 2, 0, 1, 0}, ADX[7] = {8, 8, 4, 4, 2, 2, 1};
+  const int cpass = (int)a->pass;
+  intptr_t cX = 0, cself = 0, oL = -1, oR = -1, oU = -1, oD = -1, oUL = -1, oUU = -1, oLL = -1;
+  int a4prev[16];
 
   for (intptr_t xx = 0; xx < rb; xx++) {
     int W, N, NW, NE, grad, avg, res, act;
     uint32_t base[NCTX], bkt[NCTX], idx[NCTX];
     int32_t st[NINP];
+    int e16 = -1, e16b = 0, e2 = -1, e2b = 0;
     for (int i = NIN; i < NINP; i++) st[i] = 0;
     if (++k == bpp) k = 0;
-    W = xx >= bpp ? row[xx - bpp] : 0;
-    N = hasPrior ? prior[xx] : W;
-    NW = (hasPrior && xx >= bpp) ? prior[xx - bpp] : N;
-    NE = (hasPrior && xx + bpp < rb) ? prior[xx + bpp] : N;
-    grad = clamp255(W + N - NW);
-    {
-      int d = abs_i(W - NW) + abs_i(N - NW) + abs_i(N - NE);
-      act = d == 0 ? 0 : d < 4 ? 1 : d < 8 ? 2 : d < 16 ? 3 : d < 32 ? 4 : d < 64 ? 5 : d < 128 ? 6 : 7;
-    }
-    avg = (W + N + 1) >> 1;
-    int dW = 0, dN = 0, res2 = 0;
-    if (k > 1) {
-      /* the channel two before (R for B): its residual over its gradient */
-      intptr_t i = xx - 2;
-      int j = i >= bpp ? row[i - bpp] : 0;
-      int nd = hasPrior ? prior[i] : j;
-      int b = (hasPrior && i >= bpp) ? prior[i - bpp] : nd;
-      res2 = row[i] - clamp255(j + nd - b);
-    }
-    if (k > 0) {
-      intptr_t i = xx - 1;
-      int j, nd, b;
-      res = row[i];
-      j = i >= bpp ? row[i - bpp] : 0;
-      nd = hasPrior ? prior[i] : j;
-      b = (hasPrior && i >= bpp) ? prior[i - bpp] : nd;
-      dW = res - j;             /* the previous channel's change from W */
-      dN = res - nd;            /* and from N */
-      res -= clamp255(j + nd - b);
-    } else res = 0;
-    base[0] = hash3((uint32_t)k, (uint32_t)W, 1);
-    base[1] = hash3((uint32_t)k, (uint32_t)N, 2);
-    base[2] = hash3((uint32_t)k, (uint32_t)clamp255(N + dN), 3);
-    base[3] = hash3((uint32_t)k, (uint32_t)avg + ((uint32_t)clamp255(NE) << 8), 4);
-    base[4] = hash3((uint32_t)k, (uint32_t)clamp255(W + dW), 5);
-    {
-      int NN = (hasPrior && a->prior2) ? a->prior2[xx] : N;
-      int WW = xx >= 2 * bpp ? row[xx - 2 * bpp] : W;
-      base[5] = hash3((uint32_t)k, (uint32_t)clamp255(grad + (k > 1 ? (res + res2) / 2 : res)) | ((uint32_t)(res2 + 256) << 8), 7);
-      base[6] = hash3((uint32_t)k, (uint32_t)clamp255(2 * N - NN) | ((uint32_t)clamp255(2 * W - WW) << 8), 8);
-    }
-    if (a->sample16) {
-      /* 16-bit samples: predicted as 16-bit values. The high byte by the
-         prediction's top bits; the low one by what the prediction leaves
-         once the high byte is known */
-      intptr_t s0 = xx - (k & 1);              /* the sample's high byte */
-      int w16, n16, nw16, g16, a16;
-      w16 = s0 >= bpp ? (row[s0 - bpp] << 8) | row[s0 - bpp + 1] : 0;
-      n16 = hasPrior ? (prior[s0] << 8) | prior[s0 + 1] : w16;
-      nw16 = (hasPrior && s0 >= bpp) ? (prior[s0 - bpp] << 8) | prior[s0 - bpp + 1] : n16;
-      g16 = w16 + n16 - nw16;
-      if (g16 < 0) g16 = 0;
-      if (g16 > 65535) g16 = 65535;
-      a16 = (w16 + n16 + 1) >> 1;
-      if ((k & 1) == 0) {
-        base[5] = hash3((uint32_t)k, (uint32_t)(g16 >> 4), 11);
-        base[6] = hash3((uint32_t)k, (uint32_t)(a16 >> 4), 12);
-      } else {
-        int hi = row[s0] << 8, lg = g16 - hi, la = a16 - hi;
-        if (lg < -1) lg = -1;
-        if (lg > 256) lg = 256;
-        if (la < -1) la = -1;
-        if (la > 256) la = 256;
-        base[5] = hash3((uint32_t)k, (uint32_t)(lg + 1), 13);
-        base[6] = hash3((uint32_t)k, (uint32_t)(la + 1) | ((uint32_t)(lg + 1) << 9), 14);
+    if (a->cv) {
+      const intptr_t Y = a->yy;
+      int L, U, R, D, UL, a2, a3, a4, s4, cp = 0, ip = 0, dL = 0, dU = 0, UU, LL, hR, hD;
+      uint32_t npU = 0, npD = 0, cur = 0;
+      if (k == 0) {
+        /* a new pixel: where it is, where its neighbours are */
+        cX = AX0[cpass] + (xx / bpp) * ADX[cpass];
+        cself = (Y * a->cvW + cX) * bpp;
+        oL = cv_near(a, -1, 0, cpass, cX, Y); oR = cv_near(a, 1, 0, cpass, cX, Y);
+        oU = cv_near(a, 0, -1, cpass, cX, Y); oD = cv_near(a, 0, 1, cpass, cX, Y);
+        oUL = cv_near(a, -1, -1, cpass, cX, Y);
+        oUU = -1; oLL = -1;
+        if (oU >= 0) {
+          intptr_t uy = oU / bpp / a->cvW, y2 = 2 * uy - Y;
+          if (cv_known(a, cX, y2, cpass, cX, Y)) oUU = (y2 * a->cvW + cX) * bpp;
+        }
+        if (oL >= 0) {
+          intptr_t lx = (oL / bpp) % a->cvW, x2 = 2 * lx - cX;
+          if (cv_known(a, x2, Y, cpass, cX, Y)) oLL = (Y * a->cvW + x2) * bpp;
+        }
       }
-    }
-    {
-      /* the whole pixel above (up to 4 bytes), with the bytes of this
-         pixel coded so far */
-      uint32_t np = 0, cur = 0;
-      intptr_t p0 = xx - k, nb = bpp < 4 ? bpp : 4;
-      for (intptr_t i = 0; i < nb; i++) np = (np << 8) | (hasPrior ? prior[p0 + i] : 0);
-      for (intptr_t i = 0; i < k; i++) cur = (cur << 8) | row[p0 + i];
-      base[7] = hash3((uint32_t)k * 0x1000193u ^ cur, np, 10);
+      L = oL >= 0 ? a->cv[oL + k] : (oU >= 0 ? a->cv[oU + k] : 0);
+      U = oU >= 0 ? a->cv[oU + k] : L;
+      R = oR >= 0 ? a->cv[oR + k] : L;
+      D = oD >= 0 ? a->cv[oD + k] : U;
+      UL = oUL >= 0 ? a->cv[oUL + k] : U;
+      UU = oUU >= 0 ? a->cv[oUU + k] : U;
+      LL = oLL >= 0 ? a->cv[oLL + k] : L;
+      hR = oR >= 0; hD = oD >= 0;
+      a2 = hR ? (L + R + 1) >> 1 : clamp255(L + U - UL);
+      a3 = hD ? (U + D + 1) >> 1 : U;
+      s4 = 0; a4 = 0;
+      if (oL >= 0) { a4 += L; s4++; }
+      if (hR) { a4 += R; s4++; }
+      if (oU >= 0) { a4 += U; s4++; }
+      if (hD) { a4 += D; s4++; }
+      a4 = s4 > 0 ? (a4 + s4 / 2) / s4 : 0;
+      if (k > 0) {
+        int q = a->cv[cself + k - 1], i1, j1;
+        cp = q; ip = a4prev[(k - 1) & 15];
+        i1 = oL >= 0 ? a->cv[oL + k - 1] : q;
+        j1 = oU >= 0 ? a->cv[oU + k - 1] : i1;
+        dL = q - i1; dU = q - j1;
+      }
+      a4prev[k & 15] = a4;
+      {
+        int d = abs_i(L - R) * hR + abs_i(U - D) * hD + abs_i(L - U);
+        act = d == 0 ? 0 : d < 4 ? 1 : d < 8 ? 2 : d < 16 ? 3 : d < 32 ? 4 : d < 64 ? 5 : d < 128 ? 6 : 7;
+      }
+      {
+        intptr_t nb = bpp < 4 ? bpp : 4;
+        for (intptr_t i = 0; i < nb; i++) {
+          npU = (npU << 8) | (oU >= 0 ? a->cv[oU + i] : 0);
+          npD = (npD << 8) | (hD ? a->cv[oD + i] : (hR ? a->cv[oR + i] : 0));
+        }
+        for (intptr_t i = 0; i < k; i++) cur = (cur << 8) | a->cv[cself + i];
+      }
+      base[0] = hash3((uint32_t)k, (uint32_t)clamp255(U + dU), 3);
+      base[1] = hash3((uint32_t)k, (uint32_t)clamp255(L + dL), 5);
+      base[2] = hash3((uint32_t)k, (uint32_t)clamp255(2 * U - UU) | ((uint32_t)clamp255(2 * L - LL) << 8), 7);
+      base[3] = hash3((uint32_t)k * 0x1000193u ^ cur, npU, 8);
+      base[4] = hash3((uint32_t)k, (uint32_t)a2 | ((uint32_t)hR << 8), 9);
+      base[5] = hash3((uint32_t)k, (uint32_t)a3 | ((uint32_t)hD << 8), 10);
+      base[6] = hash3((uint32_t)k, (uint32_t)clamp255(a4 + cp - ip) | ((uint32_t)(cp - ip + 256) << 8), 12);
+      base[7] = hash3((uint32_t)k * 0x1000193u ^ cur, npD, (uint32_t)(14 + hD));
+      if (a->sample16 == 2) {
+        /* 16-bit samples on the canvas: the high byte's contexts on whole
+           samples (the neighbours', the channel before's residual over the
+           average of its own); the low byte keeps the byte contexts above
+           (U + dU and L + dL there are the low byte after its high one) but
+           the average's, taken relative to the high byte; and the expected
+           byte, as in the line model */
+        const int lo = k & 1, c = k >> 1, sh = k - lo;
+        int L16 = oL >= 0 ? CV16(a, oL + sh) : (oU >= 0 ? CV16(a, oU + sh) : 0);
+        int U16 = oU >= 0 ? CV16(a, oU + sh) : L16;
+        int R16 = oR >= 0 ? CV16(a, oR + sh) : L16;
+        int D16 = oD >= 0 ? CV16(a, oD + sh) : U16;
+        int UL16 = oUL >= 0 ? CV16(a, oUL + sh) : U16;
+        int UU16 = oUU >= 0 ? CV16(a, oUU + sh) : U16;
+        int LL16 = oLL >= 0 ? CV16(a, oLL + sh) : L16;
+        int b2 = hR ? (L16 + R16 + 1) >> 1 : clamp16(L16 + U16 - UL16);
+        int b3 = hD ? (U16 + D16 + 1) >> 1 : U16;
+        int b4 = avg4(L16, R16, U16, D16, oL >= 0, hR, oU >= 0, hD);
+        int r1 = 0, dL1 = 0, dU1 = 0, d, p6;
+        if (c > 0) {
+          /* the channel before: its value against its own neighbours */
+          const intptr_t s1 = sh - 2;
+          int q = CV16(a, cself + s1);
+          int l1 = oL >= 0 ? CV16(a, oL + s1) : (oU >= 0 ? CV16(a, oU + s1) : 0);
+          int u1 = oU >= 0 ? CV16(a, oU + s1) : l1;
+          int rr1 = oR >= 0 ? CV16(a, oR + s1) : l1;
+          int dd1 = oD >= 0 ? CV16(a, oD + s1) : u1;
+          r1 = q - avg4(l1, rr1, u1, dd1, oL >= 0, hR, oU >= 0, hD);
+          dL1 = q - l1; dU1 = q - u1;
+        }
+        d = abs_i(L16 - R16) * hR + abs_i(U16 - D16) * hD + abs_i(L16 - U16);
+        act = d == 0 ? 0 : d < 16 ? 1 : d < 64 ? 2 : d < 256 ? 3 : d < 1024 ? 4 : d < 4096 ? 5 : d < 16384 ? 6 : 7;
+        p6 = clamp16(b4 + r1);
+        if (!lo) {
+          const uint32_t cl = c > 0 ? (r1 < -255 ? 0 : r1 > 255 ? 2 : 1) : 3;
+          base[0] = hash3((uint32_t)k, (uint32_t)clamp16(U16 + dU1) >> 8, 41);
+          base[1] = hash3((uint32_t)k, (uint32_t)clamp16(L16 + dL1) >> 8, 42);
+          base[2] = hash3((uint32_t)k, ((uint32_t)clamp16(2 * U16 - UU16) >> 8) | ((uint32_t)clamp16(2 * L16 - LL16) >> 8 << 8), 43);
+          base[4] = hash3((uint32_t)k, ((uint32_t)b2 >> 8) | ((uint32_t)hR << 8), 44);
+          base[5] = hash3((uint32_t)k, ((uint32_t)b3 >> 8) | ((uint32_t)hD << 8), 45);
+          base[6] = hash3((uint32_t)k, ((uint32_t)p6 >> 8) | (cl << 8), 46);
+          e16 = p6 >> 8;
+          e16b = 4 + (act > 3 ? 3 : act);
+        } else {
+          const int hb = a->cv[cself + sh];
+          const int fw = oL >= 0 && a->cv[oL + sh] == a->cv[oL + sh + 1];
+          const int fn = oU >= 0 && a->cv[oU + sh] == a->cv[oU + sh + 1];
+          int l6 = p6 - (hb << 8);
+          if (l6 < -1) l6 = -1;
+          if (l6 > 256) l6 = 256;
+          base[6] = hash3((uint32_t)k, (uint32_t)(l6 + 1) | ((uint32_t)act << 9), 56);
+          if (fw && fn) e16 = hb;
+          else e16 = (p6 >> 8) == hb ? (p6 & 255) : (p6 >> 8) > hb ? 255 : 0;
+          e16b = fw + 2 * fn;
+        }
+      }
+    } else {
+      W = xx >= bpp ? row[xx - bpp] : 0;
+      N = hasPrior ? prior[xx] : W;
+      NW = (hasPrior && xx >= bpp) ? prior[xx - bpp] : N;
+      NE = (hasPrior && xx + bpp < rb) ? prior[xx + bpp] : N;
+      grad = clamp255(W + N - NW);
+      {
+        int d = abs_i(W - NW) + abs_i(N - NW) + abs_i(N - NE);
+        act = d == 0 ? 0 : d < 4 ? 1 : d < 8 ? 2 : d < 16 ? 3 : d < 32 ? 4 : d < 64 ? 5 : d < 128 ? 6 : 7;
+      }
+      avg = (W + N + 1) >> 1;
+      int dW = 0, dN = 0, res2 = 0;
+      if (k > 1) {
+        /* the channel two before (R for B): its residual over its gradient */
+        intptr_t i = xx - 2;
+        int j = i >= bpp ? row[i - bpp] : 0;
+        int nd = hasPrior ? prior[i] : j;
+        int b = (hasPrior && i >= bpp) ? prior[i - bpp] : nd;
+        res2 = row[i] - clamp255(j + nd - b);
+      }
+      if (k > 0) {
+        intptr_t i = xx - 1;
+        int j, nd, b;
+        res = row[i];
+        j = i >= bpp ? row[i - bpp] : 0;
+        nd = hasPrior ? prior[i] : j;
+        b = (hasPrior && i >= bpp) ? prior[i - bpp] : nd;
+        dW = res - j;             /* the previous channel's change from W */
+        dN = res - nd;            /* and from N */
+        res -= clamp255(j + nd - b);
+      } else res = 0;
+      base[0] = hash3((uint32_t)k, (uint32_t)W, 1);
+      base[1] = hash3((uint32_t)k, (uint32_t)N, 2);
+      base[2] = hash3((uint32_t)k, (uint32_t)clamp255(N + dN), 3);
+      base[3] = hash3((uint32_t)k, (uint32_t)avg + ((uint32_t)clamp255(NE) << 8), 4);
+      base[4] = hash3((uint32_t)k, (uint32_t)clamp255(W + dW), 5);
+      {
+        int NN = (hasPrior && a->prior2) ? a->prior2[xx] : N;
+        int WW = xx >= 2 * bpp ? row[xx - 2 * bpp] : W;
+        base[5] = hash3((uint32_t)k, (uint32_t)clamp255(grad + (k > 1 ? (res + res2) / 2 : res)) | ((uint32_t)(res2 + 256) << 8), 7);
+        base[6] = hash3((uint32_t)k, (uint32_t)clamp255(2 * N - NN) | ((uint32_t)clamp255(2 * W - WW) << 8), 8);
+      }
+      if (a->expect8) {
+        /* samples of 8 bits or fewer (version 7): two expected bytes, as the
+           match model's: the gradient corrected by the channels before's
+           residuals, and N corrected by the channel before's change from
+           its own N; their counters by the activity */
+        e16 = clamp255(grad + (k > 1 ? (res + res2) / 2 : res)); e16b = 8 + act;
+        e2 = clamp255(N + dN); e2b = 16 + act;
+      }
+      if (a->sample16 == 1) {
+        /* 16-bit samples: predicted as 16-bit values. The high byte by the
+           prediction's top bits; the low one by what the prediction leaves
+           once the high byte is known */
+        intptr_t s0 = xx - (k & 1);              /* the sample's high byte */
+        int w16, n16, nw16, g16, a16;
+        w16 = s0 >= bpp ? (row[s0 - bpp] << 8) | row[s0 - bpp + 1] : 0;
+        n16 = hasPrior ? (prior[s0] << 8) | prior[s0 + 1] : w16;
+        nw16 = (hasPrior && s0 >= bpp) ? (prior[s0 - bpp] << 8) | prior[s0 - bpp + 1] : n16;
+        g16 = w16 + n16 - nw16;
+        if (g16 < 0) g16 = 0;
+        if (g16 > 65535) g16 = 65535;
+        a16 = (w16 + n16 + 1) >> 1;
+        if ((k & 1) == 0) {
+          base[5] = hash3((uint32_t)k, (uint32_t)(g16 >> 4), 11);
+          base[6] = hash3((uint32_t)k, (uint32_t)(a16 >> 4), 12);
+        } else {
+          int hi = row[s0] << 8, lg = g16 - hi, la = a16 - hi;
+          if (lg < -1) lg = -1;
+          if (lg > 256) lg = 256;
+          if (la < -1) la = -1;
+          if (la > 256) la = 256;
+          base[5] = hash3((uint32_t)k, (uint32_t)(lg + 1), 13);
+          base[6] = hash3((uint32_t)k, (uint32_t)(la + 1) | ((uint32_t)(lg + 1) << 9), 14);
+        }
+      }
+      if (a->sample16 >= 2) {
+        /* 16-bit samples (version 7): the contexts on whole samples, a
+           channel two bytes back. The high byte by the predictions' high
+           bytes; the low one by what they leave once the high byte is known,
+           beside the byte contexts above, which see a low byte that follows
+           its high one (a sample of 8 bits times 257). And a byte expected,
+           as the match model's: the high byte of the gradient with the
+           channel before's residual; the low byte the high one where W and N
+           repeat it, else what the gradient leaves */
+        const int lo = k & 1, c = k >> 1;
+        const intptr_t s0 = xx - lo;
+        int w16 = s0 >= bpp ? V16(row, s0 - bpp) : 0;
+        int n16 = hasPrior ? V16(prior, s0) : w16;
+        int nw16 = (hasPrior && s0 >= bpp) ? V16(prior, s0 - bpp) : n16;
+        int ne16 = (hasPrior && s0 + bpp < rb) ? V16(prior, s0 + bpp) : n16;
+        int nn16 = (hasPrior && a->prior2) ? V16(a->prior2, s0) : n16;
+        int ww16 = s0 >= 2 * bpp ? V16(row, s0 - 2 * bpp) : w16;
+        int g16 = clamp16(w16 + n16 - nw16);
+        int d = abs_i(w16 - nw16) + abs_i(n16 - nw16) + abs_i(n16 - ne16);
+        int r1 = 0, dw1 = 0, dn1 = 0, P[8];
+        act = d == 0 ? 0 : d < 16 ? 1 : d < 64 ? 2 : d < 256 ? 3 : d < 1024 ? 4 : d < 4096 ? 5 : d < 16384 ? 6 : 7;
+        if (c > 0) {
+          /* the channel before: its change from W and N, its residual */
+          intptr_t i = s0 - 2;
+          int v = V16(row, i);
+          int j = i >= bpp ? V16(row, i - bpp) : 0;
+          int nd = hasPrior ? V16(prior, i) : j;
+          int b = (hasPrior && i >= bpp) ? V16(prior, i - bpp) : nd;
+          r1 = v - clamp16(j + nd - b); dw1 = v - j; dn1 = v - nd;
+          if (a->sample16 == 3 && c == 2) {
+            /* version 8: blue by green and red, the residual 2 to 1 */
+            i = s0 - 4;
+            v = V16(row, i);
+            j = i >= bpp ? V16(row, i - bpp) : 0;
+            nd = hasPrior ? V16(prior, i) : j;
+            b = (hasPrior && i >= bpp) ? V16(prior, i - bpp) : nd;
+            r1 = (2 * r1 + (v - clamp16(j + nd - b))) / 3;
+            dw1 = (dw1 + (v - j)) / 2; dn1 = (dn1 + (v - nd)) / 2;
+          }
+        }
+        P[0] = w16; P[1] = n16; P[2] = clamp16(n16 + dn1); P[3] = (w16 + n16 + 1) >> 1;
+        P[4] = clamp16(w16 + dw1); P[5] = clamp16(g16 + r1); P[6] = clamp16(2 * n16 - nn16);
+        P[7] = (w16 + ne16 + 1) >> 1;
+        if (!lo) {
+          const uint32_t cl = c > 0 ? (r1 < -255 ? 0 : r1 > 255 ? 2 : 1) : 3;
+          base[0] = hash3((uint32_t)k, (uint32_t)P[0] >> 8, 21);
+          base[1] = hash3((uint32_t)k, (uint32_t)P[1] >> 8, 22);
+          base[2] = hash3((uint32_t)k, (uint32_t)P[2] >> 8, 23);
+          base[3] = hash3((uint32_t)k, ((uint32_t)P[3] >> 8) | ((uint32_t)(ne16 >> 8) << 12), 24);
+          base[4] = hash3((uint32_t)k, (uint32_t)P[4] >> 8, 25);
+          base[5] = hash3((uint32_t)k, ((uint32_t)P[5] >> 8) | (cl << 12), 26);
+          base[6] = hash3((uint32_t)k, ((uint32_t)P[6] >> 8) | ((uint32_t)clamp16(2 * w16 - ww16) >> 8 << 12), 27);
+          e16 = P[5] >> 8;
+          e16b = 4 + (act > 3 ? 3 : act);
+        } else {
+          const int hb = row[s0], fw = s0 >= bpp && row[s0 - bpp] == row[s0 - bpp + 1],
+                    fn = hasPrior && prior[s0] == prior[s0 + 1];
+          int L[8];
+          for (int i = 0; i < 8; i++) {
+            L[i] = P[i] - (hb << 8);
+            if (L[i] < -1) L[i] = -1;
+            if (L[i] > 256) L[i] = 256;
+            L[i]++;
+          }
+          /* base[0], [1], [2] and [4]: the byte contexts */
+          base[3] = hash3((uint32_t)k, (uint32_t)L[3] | ((uint32_t)act << 9), 34);
+          base[5] = hash3((uint32_t)k, (uint32_t)L[5] | ((uint32_t)act << 9), 36);
+          base[6] = hash3((uint32_t)k, (uint32_t)L[6] | ((uint32_t)L[7] << 9), 37);
+          if (fw && fn) e16 = hb;
+          else e16 = (g16 >> 8) == hb ? (g16 & 255) : (g16 >> 8) > hb ? 255 : 0;
+          e16b = fw + 2 * fn;
+        }
+      }
+      {
+        /* the whole pixel above (up to 4 bytes), with the bytes of this
+           pixel coded so far */
+        uint32_t np = 0, cur = 0;
+        intptr_t p0 = xx - k, nb = bpp < 4 ? bpp : 4;
+        for (intptr_t i = 0; i < nb; i++) np = (np << 8) | (hasPrior ? prior[p0 + i] : 0);
+        for (intptr_t i = 0; i < k; i++) cur = (cur << 8) | row[p0 + i];
+        base[7] = hash3((uint32_t)k * 0x1000193u ^ cur, np, 10);
+      }
     }
 
     int value = enc ? row[xx] : 0;
@@ -224,6 +485,18 @@ void ppam_row(rowargs_t *a) {
         st[NCTX] = mexp ? sp : -sp;
       } else st[NCTX] = 0;
       st[NCTX + 1] = 256;
+      /* the expected bytes (version 7), while the bits so far agree */
+      int eexp = -1, eexp2 = -1;
+      if (e2 >= 0 && ((uint32_t)(e2 | 256) >> (j + 1)) == partial) {
+        eexp2 = (e2 >> j) & 1;
+        int sp = stretch[(a->e16c[e2b * 2 + eexp2].q ^ 0x8000) >> 4];
+        st[NCTX + 3] = eexp2 ? sp : -sp;
+      } else st[NCTX + 3] = 0;
+      if (e16 >= 0 && ((uint32_t)(e16 | 256) >> (j + 1)) == partial) {
+        eexp = (e16 >> j) & 1;
+        int sp = stretch[(a->e16c[e16b * 2 + eexp].q ^ 0x8000) >> 4];
+        st[NCTX + 2] = eexp ? sp : -sp;
+      } else st[NCTX + 2] = 0;
       {
         /* two weight sets, by channel and by the area's activity, averaged */
         v4 s1 = {0, 0, 0, 0}, s2 = {0, 0, 0, 0}, sv, wv, pr;
@@ -301,9 +574,12 @@ void ppam_row(rowargs_t *a) {
         ctr_t *c = &a->mm[mbucket * 2 + mexp];
         ctr_update(c, (bit == mexp) ? 65535 : 1, recip, nmax);
       }
+      if (eexp >= 0) ctr_update(&a->e16c[e16b * 2 + eexp], (bit == eexp) ? 65535 : 1, recip, nmax);
+      if (eexp2 >= 0) ctr_update(&a->e16c[e2b * 2 + eexp2], (bit == eexp2) ? 65535 : 1, recip, nmax);
       partial = partial * 2 + (uint32_t)bit;
     }
     if (!enc) row[xx] = (uint8_t)(partial & 0xFF);
+    if (a->cv) a->cv[cself + k] = (uint8_t)(partial & 0xFF);
     {
       /* the match goes on or ends; then the last MINLEN bytes' hash, where
          they were last, and a new match from there when there is none */
@@ -331,6 +607,35 @@ void ppam_row(rowargs_t *a) {
   if (!enc) *a->x = x;
   *a->pos = pos;
 }
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+static void row_base(rowargs_t *a) { row_k(a); }
+__attribute__((target("sse4.1"))) static void row_sse41(rowargs_t *a) { row_k(a); }
+/* -1 not yet asked; then whether row_sse41 runs (cpuid's leaf 1, ecx bit
+   19), unless ppam_set_simd(0) said not (PPA_NOSSE41=1: the tests run
+   both). Set the same by any thread: no lock needed. */
+static volatile int use_sse41 = -1;
+static int cpu_sse41(void) {
+  unsigned ea, eb, ec, ed;
+  if (!__get_cpuid(1, &ea, &eb, &ec, &ed)) return 0;
+  return (ec >> 19) & 1;
+}
+void ppam_row(rowargs_t *a) {
+  int u = use_sse41;
+  if (u < 0) { u = cpu_sse41(); use_sse41 = u; }
+  if (u) row_sse41(a); else row_base(a);
+}
+void ppam_set_simd(intptr_t allow) { use_sse41 = allow ? cpu_sse41() : 0; }
+const char *ppam_simd(void) {
+  if (use_sse41 < 0) use_sse41 = cpu_sse41();
+  return use_sse41 ? "sse4.1" : "";
+}
+#else
+void ppam_row(rowargs_t *a) { row_k(a); }
+void ppam_set_simd(intptr_t allow) { (void)allow; }
+const char *ppam_simd(void) { return ""; }
+#endif
 
 /* ---- ppamodel's byte model (TByteModel, CodeBytes), bit for bit what its
    Pascal reference does: the bytes kept as bytes (the structure, the

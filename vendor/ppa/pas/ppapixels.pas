@@ -69,8 +69,20 @@ function LayoutSize(const info: TImageInfo; out size: SizeInt): Boolean;
 
 { The image's filtered bytes -> px. False if they do not fit the image. }
 function Unfilter(const plain: TBytes; const info: TImageInfo; out px: TPixels): Boolean;
-{ px -> the filtered bytes }
-function Refilter(const px: TPixels): TBytes;
+{ px -> the filtered bytes; a large image's lines on up to threads threads
+  (the same bytes) }
+function Refilter(const px: TPixels; threads: Integer = 1): TBytes;
+
+{ An interlaced image of whole-byte pixels (8 or 16 bits a sample) in
+  raster order (codec stream version 8: an interlaced image's pixels coded
+  as a plain image's): flat is the same image, not interlaced, its pixels
+  where the passes put them, its filters 0, px's tail kept. False for an
+  image not interlaced or of fewer than 8 bits a sample. }
+function Flatten(const px: TPixels; out flat: TPixels): Boolean;
+{ The reverse: flat's pixels into px's passes (px's layout already set,
+  InitLayout of the interlaced image), the passes' filters from filters
+  (one a line of the passes, in order); False if they do not fit. }
+function Reinterlace(const flat: TPixels; const filters: TBytes; var px: TPixels): Boolean;
 
 
 var
@@ -79,6 +91,8 @@ var
   UsePixC: Boolean = True;
 
 implementation
+
+uses ppathreads;
 
 {$L ppapixc.o}
 
@@ -250,6 +264,55 @@ begin
   Result := True;
 end;
 
+{ the passes' pixels and the plain image's: to flat (toFlat) or from it }
+procedure MovePasses(const px: TPixels; pd, fd: PByte; toFlat: Boolean);
+var p, y, x, bpp, frb, src, dst: SizeInt;
+begin
+  bpp := px.bpp;
+  frb := SizeInt(px.info.width) * bpp;
+  for p := 0 to High(px.passes) do
+    with px.passes[p] do
+      for y := 0 to height - 1 do begin
+        src := first + y * rowBytes;
+        dst := (ADAM7_Y0[p] + y * ADAM7_DY[p]) * frb + ADAM7_X0[p] * bpp;
+        for x := 0 to width - 1 do begin
+          if toFlat then Move(pd[src], fd[dst], bpp) else Move(fd[dst], pd[src], bpp);
+          Inc(src, bpp);
+          Inc(dst, ADAM7_DX[p] * bpp);
+        end;
+      end;
+end;
+
+function Flatten(const px: TPixels; out flat: TPixels): Boolean;
+var fi: TImageInfo;
+begin
+  Result := False;
+  flat := Default(TPixels);
+  if (px.info.interlace <> 1) or (px.info.depth < 8) or (Length(px.passes) <> 7) then Exit;
+  fi := px.info;
+  fi.interlace := 0;
+  if not InitLayout(fi, flat) then Exit;
+  if Length(flat.data) <> Length(px.data) then Exit;
+  if Length(px.data) > 0 then MovePasses(px, @px.data[0], @flat.data[0], True);
+  FillChar(flat.filters[0], Length(flat.filters), 0);
+  flat.tail := px.tail;
+  Result := True;
+end;
+
+function Reinterlace(const flat: TPixels; const filters: TBytes; var px: TPixels): Boolean;
+var i: SizeInt;
+begin
+  Result := False;
+  if (px.info.interlace <> 1) or (px.info.depth < 8) or (Length(px.passes) <> 7) or
+     (flat.info.width <> px.info.width) or (flat.info.height <> px.info.height) or (flat.bpp <> px.bpp) or
+     (Length(flat.data) <> Length(px.data)) or (Length(filters) <> Length(px.filters)) then Exit;
+  for i := 0 to High(filters) do
+    if filters[i] > 4 then Exit;
+  if Length(px.data) > 0 then MovePasses(px, @px.data[0], @flat.data[0], False);
+  if Length(filters) > 0 then Move(filters[0], px.filters[0], Length(filters));
+  Result := True;
+end;
+
 function InitLayout(const info: TImageInfo; out px: TPixels): Boolean;
 var ch: Integer; bits: SizeInt;
 begin
@@ -316,28 +379,75 @@ begin
 end;
 
 
-function Refilter(const px: TPixels): TBytes;
-var pi_, y, rb, o, dst: SizeInt; f: Byte; prior: PByte;
-begin
-  Result := nil;
-  SetLength(Result, Length(px.data) + Length(px.filters) + Length(px.tail));
-  o := 0;
-  for pi_ := 0 to High(px.passes) do begin
-    rb := px.passes[pi_].rowBytes;
-    for y := 0 to px.passes[pi_].height - 1 do begin
-      f := px.filters[px.passes[pi_].firstLine + y];
-      Result[o] := f; Inc(o);
-      if rb > 0 then begin
-        dst := px.passes[pi_].first + y * rb;
-        if (dst < 0) or (dst + rb > Length(px.data)) or (o + rb > Length(Result)) then
-          raise ERangeError.Create('Refilter: layout');
-        if y > 0 then prior := @px.data[dst - rb] else prior := nil;
-        FilterLine(f, @px.data[dst], prior, @Result[o], rb, px.bpp);
+const
+  { Refilter on several threads: only an image this large, in pieces of
+    about this many bytes }
+  REFILTER_PAR_MIN = 1 shl 20;
+  REFILTER_PIECE = 256 * 1024;
+
+function Refilter(const px: TPixels; threads: Integer = 1): TBytes;
+var
+  outFirst: array of SizeInt;   { each pass's first byte in Result }
+  pieceFirst: array of SizeInt; { each piece's first line, counting every pass's }
+  res: TBytes;
+  pi_, o, nLines, nPieces, per, k: SizeInt;
+
+  { the lines from line `from` (of all the passes, in order) to upTo - 1 }
+  procedure Lines(from, upTo: SizeInt);
+  var p, y, y0, y1, rb, oo, dst: SizeInt; f: Byte; prior: PByte;
+  begin
+    for p := 0 to High(px.passes) do begin
+      y0 := from - px.passes[p].firstLine; if y0 < 0 then y0 := 0;
+      y1 := upTo - px.passes[p].firstLine; if y1 > px.passes[p].height then y1 := px.passes[p].height;
+      rb := px.passes[p].rowBytes;
+      for y := y0 to y1 - 1 do begin
+        f := px.filters[px.passes[p].firstLine + y];
+        oo := outFirst[p] + y * (rb + 1);
+        res[oo] := f; Inc(oo);
+        if rb > 0 then begin
+          dst := px.passes[p].first + y * rb;
+          if (dst < 0) or (dst + rb > Length(px.data)) or (oo + rb > Length(res)) then
+            raise ERangeError.Create('Refilter: layout');
+          if y > 0 then prior := @px.data[dst - rb] else prior := nil;
+          FilterLine(f, @px.data[dst], prior, @res[oo], rb, px.bpp);
+        end;
       end;
-      Inc(o, rb);
     end;
   end;
-  if Length(px.tail) > 0 then Move(px.tail[0], Result[o], Length(px.tail));
+
+  procedure Piece(i: SizeInt);
+  begin
+    Lines(pieceFirst[i], pieceFirst[i + 1]);
+  end;
+
+begin
+  res := nil;
+  SetLength(res, Length(px.data) + Length(px.filters) + Length(px.tail));
+  outFirst := nil; SetLength(outFirst, Length(px.passes));
+  o := 0; nLines := 0;
+  for pi_ := 0 to High(px.passes) do begin
+    outFirst[pi_] := o;
+    Inc(o, px.passes[pi_].height * (px.passes[pi_].rowBytes + 1));
+    Inc(nLines, px.passes[pi_].height);
+  end;
+  nPieces := 1;
+  if (threads > 1) and (Length(res) >= REFILTER_PAR_MIN) and (nLines > 1) then begin
+    nPieces := Length(res) div REFILTER_PIECE;
+    if nPieces > nLines then nPieces := nLines;
+    if nPieces < 1 then nPieces := 1;
+  end;
+  if nPieces = 1 then Lines(0, nLines)
+  else begin
+    pieceFirst := nil; SetLength(pieceFirst, nPieces + 1);
+    per := (nLines + nPieces - 1) div nPieces;
+    for k := 0 to nPieces do begin
+      pieceFirst[k] := k * per;
+      if pieceFirst[k] > nLines then pieceFirst[k] := nLines;
+    end;
+    ParallelFor(nPieces, threads, @Piece);
+  end;
+  if Length(px.tail) > 0 then Move(px.tail[0], res[o], Length(px.tail));
+  Result := res;
 end;
 
 initialization

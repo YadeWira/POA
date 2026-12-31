@@ -52,6 +52,7 @@ steps <<'EOS' || exit 1
 "$T/test_blake3" pas/tests/kat.txt
 "$T/test_side"
 "$T/test_runs"
+"$T/test_big"
 "$T/test_ogg" tests/ogg/*
 "$T/test_vorbis" tests/ogg/*.og?
 "$T/test_vbmodel" tests/ogg/*.og?

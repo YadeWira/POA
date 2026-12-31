@@ -14,6 +14,11 @@ uses SysUtils;
 { zeros, aligned to a page: what is never touched takes no memory }
 function SysZeros(size: SizeUInt): PByte;
 procedure SysRelease(p: PByte; size: SizeUInt);
+{ as SysZeros, but nil when there is no memory: nothing given back, nothing
+  raised }
+function SysTake(size: SizeUInt): PByte;
+{ the end of one, from `keep` on, back to the system; what it holds now }
+function SysCut(p: PByte; size, keep: SizeUInt): SizeUInt;
 { the same for a model used all over: on Linux in huge pages, where the system
   has them, for far fewer misses of the TLB (one used here and there would
   only take more memory). size: what SysRelease is to be given }
@@ -285,6 +290,24 @@ begin
 {$else}
   Fpmunmap(p, size);
 {$endif}
+end;
+
+function SysTake(size: SizeUInt): PByte;
+begin
+  if Quiet <> 0 then QuietWait;
+  Result := Ask(size);
+end;
+
+function SysCut(p: PByte; size, keep: SizeUInt): SizeUInt;
+begin
+  Result := (keep + 4095) and not SizeUInt(4095);
+{$ifdef windows}
+  if (Result < size) and not VirtualFree(p + Result, size - Result, MEM_DECOMMIT) then Result := size;
+{$else}
+  { a system of larger pages refuses a cut inside one }
+  if (Result < size) and (Fpmunmap(p + Result, size - Result) <> 0) then Result := size;
+{$endif}
+  if Result > size then Result := size;
 end;
 
 type

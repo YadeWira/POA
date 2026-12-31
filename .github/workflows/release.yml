@@ -104,6 +104,7 @@ jobs:
             cp vendor/ppa/NOTICE "$d/NOTICE-PPA"
             cp vendor/ppa/vendor/libdeflate/COPYING "$d/LICENSE-libdeflate"
             cp vendor/ppa/vendor/zopfli/COPYING "$d/LICENSE-zopfli"
+            cp vendor/ppa/vendor/zlib-ng/LICENSE.md "$d/LICENSE-zlib-ng"
           done
           for d in "$CLI" "$LIBP" "$ZSP"; do
             case $P in

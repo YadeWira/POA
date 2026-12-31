@@ -83,9 +83,11 @@ type
     errors: string;
     { the bytes read and written (the summary of --stats and --json) }
     inBytes, outBytes: Int64;
-    { the input's size when the files were ordered (0: not looked at), and
-      the threads it was given for its image streams and bands (Work) }
-    size: Int64;
+    { what the input weighs when the files are ordered (ScheduleJobs: its
+      size, or a .ppa's decoding time; 0: not looked at), and the threads
+      it was given for its image streams and bands (Work): its share of
+      the weight not yet started }
+    weight: Int64;
     threads: Integer;
     { the bands `a` cut its images into (--stats) }
     bands: Integer;
@@ -241,13 +243,16 @@ begin
   Writeln('  -f, --force          replace an existing output (only with something that verified)');
   Writeln('  -th N, --threads=N   threads (default: the processors, up to 8): several');
   Writeln('                       files at once, and spare ones to a large file''s images');
-  Writeln('  -1, --fast           a: the level: no image with the slow model where the fast');
-  Writeln('                       or static one takes it: extracts quicker, a little larger');
-  Writeln('  -2                   a: the default: the slow model too where it gains much');
+  Writeln('  -1 to -5             a: the level (info and bench take one too; x needs none)');
+  Writeln('    -1, --fast         the quickest: the static or the fast model, as a sample');
+  Writeln('                       shows; no slow model where they take the image');
+  Writeln('    -2                 the same on a smaller sample: the fast model more often,');
+  Writeln('                       a little smaller and slower');
+  Writeln('    -3                 the default: the slow model too where it gains much');
   Writeln('                       (drawings)');
-  Writeln('  -3, --max            a: the slow model for every image: smaller still (a tenth on');
-  Writeln('                       photographs, more on drawings), ten to forty times slower to');
-  Writeln('                       extract; x needs no level (info and bench take one too)');
+  Writeln('    -4                 the slow model where it gains less too');
+  Writeln('    -5, --max          the slow model for every image: the smallest, ten to forty');
+  Writeln('                       times slower to extract');
   Writeln('  --no-verify          a: do not decompress the stream to check it before writing:');
   Writeln('                       faster, but a codec bug would only show when extracting');
   Writeln('                       (the hash catches it then)');
@@ -385,9 +390,11 @@ begin
     else if (a = '-n') or (a = '--dry-run') then dryRun := True
     else if (a = '-q') or (a = '--quiet') then quiet := True
     else if a = '--keep-corrupt' then keepCorrupt := True
-    else if (a = '-1') or (a = '--fast') then TakeLevel(LEVEL_FAST)
-    else if a = '-2' then TakeLevel(LEVEL_DEFAULT)
-    else if (a = '-3') or (a = '--max') then TakeLevel(LEVEL_MAX)
+    else if (a = '-1') or (a = '--fast') then TakeLevel(LEVEL_FASTEST)
+    else if a = '-2' then TakeLevel(LEVEL_FAST)
+    else if a = '-3' then TakeLevel(LEVEL_DEFAULT)
+    else if a = '-4' then TakeLevel(LEVEL_HIGH)
+    else if (a = '-5') or (a = '--max') then TakeLevel(LEVEL_MAX)
     else if a = '--no-verify' then noVerify := True
     else if a = '--clean-temps' then cleanTemps := True
     else if a = '--no-sync' then SyncToDisk := False
@@ -524,16 +531,35 @@ begin
   Result.Sorted := True;
 end;
 
-{ Whether a and b are one file (Unix: the same device and inode, through
-  links), when both are there; Windows: only the names (PathKey) }
+{ Whether a and b are one file, when both are there, whatever names lead to
+  it: a link, or on Windows also a directory junction or a short 8.3 name.
+  Unix: the same device and inode; Windows: the same volume and file index
+  (an index of 0, from a file system that has none, says nothing) }
 function SameFileAs(const a, b: string): Boolean;
-{$ifdef UNIX} var sa, sb: Stat; {$endif}
+{$ifdef MSWINDOWS}
+  function Id(const n: string; out what: BY_HANDLE_FILE_INFORMATION): Boolean;
+  var h: THandle;
+  begin
+    { no access asked for: enough for the information, and it does not meet
+      another program's lock; BACKUP_SEMANTICS opens a directory too }
+    h := CreateFileW(PWideChar(UTF8Decode(n)), 0, FILE_SHARE_READ or FILE_SHARE_WRITE or 4 { DELETE },
+      nil, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0);
+    if h = INVALID_HANDLE_VALUE then Exit(False);
+    Result := GetFileInformationByHandle(h, what);
+    CloseHandle(h);
+  end;
+var ia, ib: BY_HANDLE_FILE_INFORMATION;
+{$else}
+var sa, sb: Stat;
+{$endif}
 begin
-  {$ifdef UNIX}
+  {$ifdef MSWINDOWS}
+  Result := Id(a, ia) and Id(b, ib) and (ia.dwVolumeSerialNumber = ib.dwVolumeSerialNumber) and
+            (ia.nFileIndexHigh = ib.nFileIndexHigh) and (ia.nFileIndexLow = ib.nFileIndexLow) and
+            ((ia.nFileIndexHigh <> 0) or (ia.nFileIndexLow <> 0));
+  {$else}
   Result := (fpStat(a, sa) = 0) and (fpStat(b, sb) = 0) and
             (sa.st_dev = sb.st_dev) and (sa.st_ino = sb.st_ino);
-  {$else}
-  Result := False;
   {$endif}
 end;
 
@@ -563,7 +589,7 @@ begin
       Exit;
     end;
     { the same file under another name: a link to the input }
-    if SameFileAs(path, jobs[k].name) then begin Fail(path + ': is the input itself (a link to it)'); Exit; end;
+    if SameFileAs(path, jobs[k].name) then begin Fail(path + ': is the input itself (another name of it)'); Exit; end;
     outKeys.AddObject(key, TObject(PtrInt(k)));
     Result := True;
   finally
@@ -1050,8 +1076,9 @@ end;
 
 { The -th threads as tokens (PJA 0.9.6): a worker holds one while it runs
   a file, and a file may take more of those free when it starts, for its
-  image streams and bands: as many as its share of the bytes not yet
-  started is of -th, at least one. The largest files go first
+  image streams and bands: as many as its share of the weight not yet
+  started (ScheduleJobs: the bytes to compress, the time to decode) is of
+  -th, at least one. The largest files go first
   (ScheduleJobs) and the last ones take what the others left: a large file
   is no longer left alone on one thread at the end. Threads change no
   output. With one worker, the file takes every thread. }
@@ -1059,7 +1086,7 @@ var
   tokLock: TRTLCriticalSection;
   tokFree: Integer;          { tokens no worker holds }
   tokWake: PRTLEvent;        { set when tokens come back }
-  restBytes: Int64;          { the sizes of the files not yet started }
+  restWeight: Int64;          { the weights of the files not yet started }
 
 { one token for this worker, waiting for one if none is free }
 procedure TokenTake;
@@ -1084,6 +1111,22 @@ begin
   RTLEventSetEvent(tokWake);
 end;
 
+{ a file's bands take tokens the others gave back, one at a time, while it
+  has bands left (ppathreads.ParallelForGrow), but not one a file not yet
+  started waits for: only when every file has started }
+function TokenTryTake: Boolean;
+begin
+  EnterCriticalSection(tokLock);
+  Result := (tokFree > 0) and (nextJob >= Length(jobs));
+  if Result then Dec(tokFree);
+  LeaveCriticalSection(tokLock);
+end;
+
+procedure TokenGiveOne;
+begin
+  TokenGive(1);
+end;
+
 { takes the next input until none is left }
 procedure Work;
 var k: LongInt; want, extra: Integer; sz, w64: Int64;
@@ -1094,13 +1137,13 @@ begin
     k := nextJob;
     if k < Length(jobs) then begin
       Inc(nextJob);
-      sz := jobs[order[k]].size;
+      sz := jobs[order[k]].weight;
       { its share of what is left, in threads, rounded up }
-      if (restBytes > 0) and (sz > 0) then begin
-        w64 := (Int64(threads) * sz + restBytes - 1) div restBytes;
+      if (restWeight > 0) and (sz > 0) then begin
+        w64 := (Int64(threads) * sz + restWeight - 1) div restWeight;
         if w64 > threads then w64 := threads;
         want := Integer(w64);
-        restBytes := restBytes - sz;
+        restWeight := restWeight - sz;
       end else want := bandThreads;
       if want < 1 then want := 1;
       extra := want - 1;
@@ -1115,31 +1158,94 @@ begin
   until False;
 end;
 
-{ With several workers the largest files go first (by the size of the
-  input), so that no big file is left for the end while the other threads
-  wait. A file that cannot be read counts as 0 and goes last. The lines
-  still come out in the order of the inputs (nextPrint), and with one
-  worker nothing changes. }
-procedure ScheduleJobs(workers: Integer);
-var i, j, t: Integer; size: array of Int64; sr: TSearchRec;
+{ How long a .ppa takes to decode on threads threads, in about
+  nanoseconds of one of today's cores, from its start alone (ppacodec's
+  DecodeWork): the work in each of its models, at what each takes per byte
+  (fitted on 224 files of the corpus at -1, -3 and -5, 18/12/2026: they
+  follow it at r = 0.997). A file of many bands is its work over the
+  threads; one band, or the bytes the structure keeps, take one thread,
+  however many there are. oneThread: all of it on one thread. -1 if it is not
+  a .ppa of the codec's (stored files and others go by their size). }
+function DecodeCost(const name: string; threads: Integer; out oneThread: Int64): Int64;
+const
+  HEAD_BYTES = 64 * 1024;
+  { per byte: a stream kept as bytes, the slow model, a JNG's JPEG (its
+    PJA stream), the fast model, the static model, the Adam7 model }
+  NS_PER_BYTE: array[MODE_BYTES..MODE_ADAM] of Int64 = (800, 1050, 2750, 200, 90, 1400);
+var f: THandle; b: TBytes; n, pos, i: SizeInt; full, orig, path, total: Int64; w: TDecodeWork; m: Integer;
 begin
-  order := nil; size := nil;
-  SetLength(order, Length(jobs)); SetLength(size, Length(jobs));
-  restBytes := 0;
+  Result := -1; oneThread := -1;
+  f := FileOpen(name, fmOpenRead or fmShareDenyNone);
+  if f = THandle(-1) then Exit;
+  full := FileSeek(f, Int64(0), fsFromEnd);
+  FileSeek(f, 0, fsFromBeginning);
+  b := nil;
+  SetLength(b, HEAD_BYTES);
+  n := FileRead(f, b[0], HEAD_BYTES);
+  FileClose(f);
+  { "PPA\x01", version 1, not stored; the descriptor: 29 bytes and the
+    extension (FORMAT.md), then the codec stream }
+  if (n < 38) or (b[0] <> Ord('P')) or (b[1] <> Ord('P')) or (b[2] <> Ord('A')) or (b[3] <> 1) or
+     (b[4] <> 1) or (b[5] and 1 <> 0) then Exit;
+  orig := 0;
+  for i := 7 downto 0 do orig := (orig shl 8) or b[8 + i];
+  pos := 8 + 8 + 16;
+  pos := pos + 1 + b[pos] + 4;
+  if (pos >= n) or (orig <= 0) or (full <= pos) then Exit;
+  w := Default(TDecodeWork);
+  w.fullLen := full - pos;
+  if not DecodeWork(Copy(b, pos, n - pos), orig, w) then Exit;
+  path := 0; total := 0;
+  for m := MODE_BYTES + 1 to MODE_ADAM do begin
+    if NS_PER_BYTE[m] * w.band[m] > path then path := NS_PER_BYTE[m] * w.band[m];
+    Inc(total, NS_PER_BYTE[m] * w.work[m]);
+  end;
+  if threads < 1 then threads := 1;
+  if total div threads > path then path := total div threads;
+  Result := NS_PER_BYTE[MODE_BYTES] * w.work[MODE_BYTES] + path;
+  oneThread := NS_PER_BYTE[MODE_BYTES] * w.work[MODE_BYTES] + total;
+end;
+
+{ With several workers the files that take longest go first, so that no
+  big file is left for the end while the other threads wait: by the size
+  of the input, and a .ppa (x, t) by how long it takes to decode
+  (DecodeCost: an image of the slow model takes ten times a smaller file's
+  of the static one, and a file of many bands takes more threads as others
+  end), then by its size. A
+  file that cannot be read counts as 0 and goes last. The lines still come
+  out in the order of the inputs (nextPrint), and with one worker nothing
+  changes. }
+procedure ScheduleJobs(workers: Integer);
+var i, j, t: Integer; size, key: array of Int64; sr: TSearchRec; oneThread: Int64;
+
+  function First(a, c: Integer): Boolean;
+  begin
+    if key[a] <> key[c] then Result := key[a] > key[c] else Result := size[a] > size[c];
+  end;
+
+begin
+  order := nil; size := nil; key := nil;
+  SetLength(order, Length(jobs)); SetLength(size, Length(jobs)); SetLength(key, Length(jobs));
+  restWeight := 0;
   for i := 0 to High(jobs) do begin
     order[i] := i; size[i] := 0;
     if (workers > 1) and (FindFirst(jobs[i].name, faAnyFile, sr) = 0) then begin
       size[i] := sr.Size; FindClose(sr);
     end;
     if size[i] < 0 then size[i] := 0;
-    jobs[i].size := size[i];
+    key[i] := size[i]; oneThread := size[i];
+    if (workers > 1) and (command in [cmExtract, cmTest]) then begin
+      key[i] := DecodeCost(jobs[i].name, workers, oneThread);
+      if key[i] < 0 then begin key[i] := size[i]; oneThread := size[i]; end;
+    end;
+    jobs[i].weight := oneThread;
     jobs[i].threads := bandThreads;
-    restBytes := restBytes + size[i];
+    restWeight := restWeight + oneThread;
   end;
-  { stable insertion sort, largest first: the same order every run }
+  { stable insertion sort, longest first: the same order every run }
   for i := 1 to High(order) do begin
     t := order[i]; j := i - 1;
-    while (j >= 0) and (size[order[j]] < size[t]) do begin order[j + 1] := order[j]; Dec(j); end;
+    while (j >= 0) and First(t, order[j]) do begin order[j + 1] := order[j]; Dec(j); end;
     order[j + 1] := t;
   end;
 end;
@@ -1310,6 +1416,8 @@ begin
   InitCriticalSection(tokLock);
   tokWake := RTLEventCreate;
   tokFree := threads;
+  ppathreads.GrowTake := @TokenTryTake;
+  ppathreads.GrowGive := @TokenGiveOne;
   { the writes beside the work: when each is flushed, and --stats does not
     time them }
   if (command in [cmCompress, cmExtract]) and SyncToDisk and not dryRun and not stats and

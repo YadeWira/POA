@@ -31,9 +31,11 @@ unit ppazpaqlargs;
 
 interface
 
-uses SysUtils, ppapng, ppapixels, ppafast, ppaarith, ppamodel;
+uses SysUtils, ppapng, ppapixels, ppafast, ppaarith, ppamodel, pjajpeg, pjacodec, pjazpaqlargs;
 
 {$I ppa1zpaql.inc}
+{$I ppa2zpaql.inc}
+{$I ppa3zpaql.inc}
 
 const
   { the largest H and M a block may ask for: 2^26 words (256 MB), 2^28
@@ -59,9 +61,23 @@ const
     PPA1_MAX_IMAGE_BYTES: at most 8192 images, an APNG of 3000 tiny frames
     would otherwise take seconds to minutes in a 200 KB file. }
   PPA1_IMAGE_COST_BYTES = 8192;
+  { ppa3's: its ZPAQL decodes an image of the fast model slower than the
+    static one (a 6.6 MiB photograph: 6 to 8 s against ppa1's 2.4 to 3.8;
+    the slowest per MiB, an image of zlib level 9 whose rebuild dominates:
+    3.71 s against 3.31), so its files and groups take 7 MiB * 3.31 / 3.71,
+    6 MiB, for ppa1's time; a file past it goes to ppa1 (detect says 0,
+    zpaq-std asks ppa1 next). Measured on 19/12/2026, libzpaq 7.15's JIT. }
+  PPA3_MAX_IMAGE_BYTES = Int64(6) shl 20;
+  PPA3_GROUP_WEIGHT = Int64(6) shl 20;
   { the decoder's stream version, modes and limits (model.zl) }
   PPA1_MODE_BYTES = 0;
   PPA1_MODE_STATIC = 4;
+  PPA2_MODE_JPEG = 2;
+  PPA3_MODE_FAST = 3;
+  { ppa3's image streams of the fast model: fast.zl's lines (three of
+    pixels, two of residuals, 24 of the predictors' errors, each (width + 4)
+    * channels words) }
+  PPA3_FAST_LINES = 29;
   PPA1_BAND_BYTES = 2 * 1024 * 1024;   { ppacodec.BAND_BYTES }
   PPA1_MAX_BANDS = 16;                 { ppacodec.MAX_BANDS }
   { a band's first part: at most the 320 contexts' tables and two words
@@ -77,6 +93,8 @@ type
     plain: Int64;             { the static images' plain bytes, together }
     largest: Int64;           { the largest image's plain bytes }
     widest: Int64;            { the largest 5 * (width + 4) * channels }
+    jpegs: Integer;           { ppa2: a JNG's JPEG streams (mode 2) }
+    jpegWords: Int64;         { ppa2: their words of H in PJA's decoder, together }
   end;
 
 { log2 of n rounded up (0 for n <= 1) }
@@ -92,6 +110,23 @@ function Ppa1Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
 { query(ZS_QUERY_ZPAQL_ARGS): $3 | $4 << 8, or -1 (not ppa1's, or past
   PPA1_MAX_PH / PPA1_MAX_PM) }
 function Ppa1Args(const stream: TBytes): Int64;
+{ The same for ppa2's ZPAQL (ppa2zpaql.inc): also a JNG, or an MNG holding
+  one, and their JPEGs (JDAT, JDAA) as PJA's version 7 stream of model 0,
+  each decoded by PJA's decoder in ppa2's (jngdec.zl): H also takes each
+  one's words (pjazpaqlargs.ZpaqlWords7 less PJA's static ones), M its
+  bytes. }
+function Ppa2Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+function Ppa2Args(const stream: TBytes): Int64;
+{ The same for ppa3's ZPAQL (ppa3zpaql.inc, 0.9.2): ppa1's streams, and
+  image streams of the fast model too (fast.zl): H takes PPA3_FAST_LINES
+  lines for one, M its pixels after its plain bytes (no first part). }
+function Ppa3Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+function Ppa3Args(const stream: TBytes): Int64;
+{ ppacodec.JpegZpaqlTakes for ppa2: PJA's stream of a JPEG that ppa2's
+  ZPAQL decodes (version 7, model 0, 8 bits, Huffman, no DNL, at most
+  ZPAQL_MAX_SCANS scans), with its words of H in jw }
+function Ppa2JpegWords(const stream: TBytes; out jw: Int64): Boolean;
+function Ppa2JpegTakes(const stream: TBytes): Boolean;
 { The detection, before compressing, on the file's bytes: a PNG, an APNG or
   an MNG (no JNG, and no JNG inside an MNG) whose every image the static
   model takes (8-bit gray, gray + alpha, RGB, RGBA, Adam7 or not), within
@@ -101,6 +136,19 @@ function Ppa1Args(const stream: TBytes): Int64;
 function Ppa1Takes(const d: TBytes; out why: string): Boolean;
 { the same, and the file's weight (ZS_QUERY_WEIGHT; 0 when not taken) }
 function Ppa1Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
+{ ppa2's: a JNG, or an MNG holding one (ppa1 takes neither), whose other
+  images ppa1 would take, its JPEGs (JDAT, JDAA) each one ppa2's ZPAQL
+  decodes (8 bits, Huffman, its restarts where its DRI says, no DNL, at
+  most ZPAQL_MAX_SCANS scans: what PJA's pja7 takes), a JNG's alpha in
+  IDAT of 8 bits or kept as bytes; within PPA1_MAX_IMAGE_BYTES, a JPEG
+  weighing its samples (64 a block), and the decoder within PPA1_MAX_PH and
+  PPA1_MAX_PM as if each JPEG went to PJA's stream. }
+function Ppa2Takes(const d: TBytes; out why: string): Boolean;
+function Ppa2Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
+{ ppa3's: what ppa1 takes, its decoder's memory counted for each image
+  going either way (static or fast, which compress() picks) }
+function Ppa3Takes(const d: TBytes; out why: string): Boolean;
+function Ppa3Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
 
 implementation
 
@@ -193,6 +241,7 @@ type
     npass: Integer;
     ph: array[0..6] of Int64;
     filt: Int64;       { filtered bytes: lines and their filter bytes }
+    pix: Int64;        { the pixels' bytes (filt less a byte a line) }
   end;
 
 { the passes of a w x h image of nc 8-bit channels, Adam7 or not, as
@@ -220,6 +269,7 @@ begin
     Inc(lines, L.ph[i]);
   end;
   L.filt := total + lines;
+  L.pix := total;
   Result := True;
 end;
 
@@ -250,7 +300,29 @@ begin
   end;
 end;
 
-function Ppa1Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+function Ppa2JpegWords(const stream: TBytes; out jw: Int64): Boolean;
+var j: TJpeg;
+begin
+  Result := False;
+  jw := 0;
+  try
+    if (Length(stream) < 6) or (stream[0] <> 7) or (stream[1] <> 0) then Exit;
+    if not StreamHeaders(stream, j).Ok or (j.precision <> 8) or j.lossless or j.dnl or j.arithmetic or
+       (Length(j.scans) > ZPAQL_MAX_SCANS) then Exit;
+    jw := ZpaqlWords7(j) - ZPAQL7_STATIC_WORDS;
+    Result := (jw > 0) and (Log2Up(jw) <= PPA1_MAX_PH);
+  except
+    Result := False;
+  end;
+end;
+
+function Ppa2JpegTakes(const stream: TBytes): Boolean;
+var jw: Int64;
+begin
+  Result := Ppa2JpegWords(stream, jw);
+end;
+
+function NeedsOf(const stream: TBytes; jng, fast: Boolean; out nd: TPpa1Needs): Boolean;
 type
   TCh = record typ: LongWord; len, flags, stream, data: Int64; end;
   TSt = record kind, header, frame, mode, ml, wb, pxTail, len: Int64; end;
@@ -293,9 +365,9 @@ begin
     CodeBytes(bm, meta, 0, metaLen, nil, @dec);
     r := Default(TRd);
     r.b := meta; r.pos := 0; r.stop := metaLen;
-    { the kind: a PNG or an MNG, never a JNG }
+    { the kind: a PNG or an MNG, for ppa2 also a JNG }
     i := r.Get;
-    if i > 1 then Exit;
+    if (i > 2) or ((i = 2) and not jng) then Exit;
     nd.nChunks := r.GetVarMax(MAX_CHUNKS);
     chunks := nil; SetLength(chunks, nd.nChunks);
     for i := 0 to nd.nChunks - 1 do begin
@@ -303,9 +375,9 @@ begin
       chunks[i].len := r.GetVar;
       chunks[i].flags := r.Get;
       if chunks[i].flags > 3 then Exit;
-      { no JNG inside an MNG }
-      if (chunks[i].typ = CT_JHDR) or (chunks[i].typ = CT_JDAT) or (chunks[i].typ = CT_JDAA) or
-         (chunks[i].typ = CT_JSEP) or (chunks[i].typ = CT_JDAA_DELTA) then Exit;
+      { no JNG inside an MNG (ppa1) }
+      if not jng and ((chunks[i].typ = CT_JHDR) or (chunks[i].typ = CT_JDAT) or (chunks[i].typ = CT_JDAA) or
+         (chunks[i].typ = CT_JSEP) or (chunks[i].typ = CT_JDAA_DELTA)) then Exit;
       if chunks[i].flags and 1 = 0 then r.GetBe32;
       chunks[i].stream := -1;
       if chunks[i].flags and 2 <> 0 then begin
@@ -341,12 +413,15 @@ begin
     for i := 0 to nd.nStreams - 1 do begin
       sts[i].kind := r.Get;
       { IDAT and fdAT only: a JNG's JDAT and JDAA are not ppa1's }
-      if sts[i].kind > 1 then Exit;
+      if (sts[i].kind > 3) or ((sts[i].kind > 1) and not jng) then Exit;
       sts[i].header := r.GetVarMax(nd.nChunks) - 1;
       sts[i].frame := r.GetVarMax(nd.nChunks) - 1;
       sts[i].mode := r.Get;
-      if (sts[i].mode <> PPA1_MODE_BYTES) and (sts[i].mode <> PPA1_MODE_STATIC) then Exit;
-      if sts[i].mode = PPA1_MODE_STATIC then begin
+      if (sts[i].mode <> PPA1_MODE_BYTES) and (sts[i].mode <> PPA1_MODE_STATIC) and
+         not (jng and (sts[i].mode = PPA2_MODE_JPEG) and (sts[i].kind >= 2)) and
+         not (fast and (sts[i].mode = PPA3_MODE_FAST)) then Exit;
+      if ((sts[i].mode = PPA1_MODE_STATIC) or (sts[i].mode = PPA3_MODE_FAST)) and (sts[i].kind > 1) then Exit;
+      if (sts[i].mode = PPA1_MODE_STATIC) or (sts[i].mode = PPA3_MODE_FAST) then begin
         v := r.Get;                             { level 1 .. 9 }
         if (v < 1) or (v > 9) then Exit;
         if r.Get > 4 then Exit;                 { strategy }
@@ -370,6 +445,12 @@ begin
     hx := 0; mxImg := 0;
     nBands := 0;
     for i := 0 to nd.nStreams - 1 do begin
+      if sts[i].mode = PPA2_MODE_JPEG then begin
+        { its JPEG, in M; its substream after the bands, below }
+        Inc(mx, sts[i].len);
+        Inc(nd.jpegs);
+        Continue;
+      end;
       if sts[i].mode = PPA1_MODE_BYTES then begin
         Inc(mx, sts[i].len);
         Inc(nd.byteStreams);
@@ -378,13 +459,21 @@ begin
       { layout(): its header chunk, an IHDR of the meta; an fdAT's size
         from its fcTL }
       c := sts[i].header;
-      if (c < 0) or (c >= nd.nChunks) or (chunks[c].typ <> CT_IHDR) or (chunks[c].len < 13) or
-         (chunks[c].flags and 2 <> 0) then Exit;
-      w := Be32At(meta, chunks[c].data);
-      h := Be32At(meta, chunks[c].data + 4);
-      depth := meta[chunks[c].data + 8];
-      ct := meta[chunks[c].data + 9];
-      lace := meta[chunks[c].data + 12];
+      if (c < 0) or (c >= nd.nChunks) or (chunks[c].flags and 2 <> 0) then Exit;
+      if (chunks[c].typ = CT_IHDR) and (chunks[c].len >= 13) then begin
+        w := Be32At(meta, chunks[c].data);
+        h := Be32At(meta, chunks[c].data + 4);
+        depth := meta[chunks[c].data + 8];
+        ct := meta[chunks[c].data + 9];
+        lace := meta[chunks[c].data + 12];
+      end else if jng and (chunks[c].typ = CT_JHDR) and (chunks[c].len >= 16) then begin
+        { a JNG's alpha (model.zl's layout): gray of the alpha's depth }
+        w := Be32At(meta, chunks[c].data);
+        h := Be32At(meta, chunks[c].data + 4);
+        depth := meta[chunks[c].data + 12];
+        ct := 0;
+        lace := meta[chunks[c].data + 15];
+      end else Exit;
       if sts[i].kind = 1 then begin
         c := sts[i].frame;
         if (c < 0) or (c >= nd.nChunks) or (chunks[c].len < 12) or (chunks[c].flags and 2 <> 0) then Exit;
@@ -408,6 +497,22 @@ begin
       if nd.plain > 2147483647 then Exit;
       Inc(nd.images);
       Inc(mx, sts[i].len);
+      if sts[i].mode = PPA3_MODE_FAST then begin
+        { fast.zl: its lines, or deflate's scratch; M: the plain bytes, then
+          the pixels; its bands, one substream each }
+        v := PPA3_FAST_LINES * (L.w + 4) * L.nc;
+        if v > nd.widest then nd.widest := v;
+        if v > hx then hx := v;
+        v := ZWords(sts[i].ml, sts[i].wb);
+        if v > hx then hx := v;
+        rows := BandRowsOf(L);
+        nb := (L.ph[0] + rows - 1) div rows;
+        if nb < 1 then nb := 1;
+        if 1 + nBands + nb > nd.nSubs then Exit;
+        Inc(nBands, nb);
+        if sz + L.pix > mxImg then mxImg := sz + L.pix;
+        Continue;
+      end;
       { H: the lines, or deflate's scratch }
       v := 5 * (L.w + 4) * L.nc;
       if v > nd.widest then nd.widest := v;
@@ -440,9 +545,25 @@ begin
       Inc(nBands, nb);
       if sz + maxMn > mxImg then mxImg := sz + maxMn;
     end;
-    if nBands <> nd.nSubs - 1 then Exit;
-    nd.hWords := PPA1_ZPAQL_STATIC_WORDS + PPA1_ZPAQL_SUB_WORDS * nd.nSubs + PPA1_ZPAQL_CHUNK_WORDS * nd.nChunks +
-                 PPA1_ZPAQL_STREAM_WORDS * nd.nStreams + hx;
+    if nBands + nd.jpegs <> nd.nSubs - 1 then Exit;
+    { each JPEG's substream, in the streams' order after the bands: PJA's
+      words of H for it (jngdec.zl: none given back) }
+    sub := 1 + nBands;
+    for i := 0 to nd.nStreams - 1 do
+      if sts[i].mode = PPA2_MODE_JPEG then begin
+        if not Ppa2JpegWords(Copy(stream, subPos[sub], subLen[sub]), v) then Exit;
+        Inc(nd.jpegWords, v);
+        Inc(sub);
+      end;
+    if fast then
+      nd.hWords := PPA3_ZPAQL_STATIC_WORDS + PPA3_ZPAQL_SUB_WORDS * nd.nSubs + PPA3_ZPAQL_CHUNK_WORDS * nd.nChunks +
+                   PPA3_ZPAQL_STREAM_WORDS * nd.nStreams + hx
+    else if jng then
+      nd.hWords := PPA2_ZPAQL_STATIC_WORDS + PPA2_ZPAQL_SUB_WORDS * nd.nSubs + PPA2_ZPAQL_CHUNK_WORDS * nd.nChunks +
+                   PPA2_ZPAQL_STREAM_WORDS * nd.nStreams + nd.jpegWords + hx
+    else
+      nd.hWords := PPA1_ZPAQL_STATIC_WORDS + PPA1_ZPAQL_SUB_WORDS * nd.nSubs + PPA1_ZPAQL_CHUNK_WORDS * nd.nChunks +
+                   PPA1_ZPAQL_STREAM_WORDS * nd.nStreams + hx;
     nd.mBytes := 4 + Int64(Length(stream)) + mx + mxImg;
     nd.ph := Log2Up(nd.hWords);
     nd.pm := Log2Up(nd.mBytes);
@@ -452,11 +573,44 @@ begin
   end;
 end;
 
+function Ppa1Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+begin
+  Result := NeedsOf(stream, False, False, nd);
+end;
+
+function Ppa2Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+begin
+  Result := NeedsOf(stream, True, False, nd);
+end;
+
+function Ppa3Needs(const stream: TBytes; out nd: TPpa1Needs): Boolean;
+begin
+  Result := NeedsOf(stream, False, True, nd);
+end;
+
 function Ppa1Args(const stream: TBytes): Int64;
 var nd: TPpa1Needs;
 begin
   Result := -1;
   if not Ppa1Needs(stream, nd) then Exit;
+  if (nd.ph > PPA1_MAX_PH) or (nd.pm > PPA1_MAX_PM) then Exit;
+  Result := nd.ph or (nd.pm shl 8);
+end;
+
+function Ppa2Args(const stream: TBytes): Int64;
+var nd: TPpa1Needs;
+begin
+  Result := -1;
+  if not Ppa2Needs(stream, nd) then Exit;
+  if (nd.ph > PPA1_MAX_PH) or (nd.pm > PPA1_MAX_PM) then Exit;
+  Result := nd.ph or (nd.pm shl 8);
+end;
+
+function Ppa3Args(const stream: TBytes): Int64;
+var nd: TPpa1Needs;
+begin
+  Result := -1;
+  if not Ppa3Needs(stream, nd) then Exit;
   if (nd.ph > PPA1_MAX_PH) or (nd.pm > PPA1_MAX_PM) then Exit;
   Result := nd.ph or (nd.pm shl 8);
 end;
@@ -469,14 +623,35 @@ begin
   Result := Ppa1Takes(d, why, weight);
 end;
 
+function TakesOf(const d: TBytes; fast: Boolean; out why: string; out weight: Int64): Boolean; forward;
+
 function Ppa1Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
-var
-  p: TPng; s, i: SizeInt; info: TImageInfo; L: TLay; nc, plain, hx, mx, mxImg, bands, rows, nb, j: Int64;
 begin
+  Result := TakesOf(d, False, why, weight);
+end;
+
+function Ppa3Takes(const d: TBytes; out why: string): Boolean;
+var weight: Int64;
+begin
+  Result := TakesOf(d, True, why, weight);
+end;
+
+function Ppa3Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
+begin
+  Result := TakesOf(d, True, why, weight);
+end;
+
+function TakesOf(const d: TBytes; fast: Boolean; out why: string; out weight: Int64): Boolean;
+var
+  p: TPng; s, i: SizeInt; info: TImageInfo; L: TLay; nc, plain, hx, mx, mxImg, bands, rows, nb, j, sw: Int64;
+  who: string; cap: Int64;
+begin
+  if fast then begin who := 'ppa3'; cap := PPA3_MAX_IMAGE_BYTES; end
+  else begin who := 'ppa1'; cap := PPA1_MAX_IMAGE_BYTES; end;
   Result := False;
   why := '';
   weight := 0;
-  if not Decompose(d, p).Ok then begin why := 'not a PNG, APNG or MNG file'; Exit; end;
+  if not ppapng.Decompose(d, p).Ok then begin why := 'not a PNG, APNG or MNG file'; Exit; end;
   if p.kind = pkJng then begin why := 'a JNG'; Exit; end;
   for i := 0 to High(p.chunks) do
     case p.chunks[i].typ of
@@ -500,10 +675,16 @@ begin
     nc := Channels(info.colorType, info.depth);
     if not Layout(info.width, info.height, nc, info.interlace, L) then begin why := 'an image of a size not taken'; Exit; end;
     Inc(plain, L.filt + PPA1_IMAGE_COST_BYTES);
-    if plain > PPA1_MAX_IMAGE_BYTES then begin why := 'images larger (or more) than ppa1 takes'; Exit; end;
+    if plain > cap then begin why := 'images larger (or more) than ' + who + ' takes'; Exit; end;
     { as if static, with memLevel 9 and a window of 2^15 (the largest) }
     j := 5 * (L.w + 4) * L.nc;
     if j > hx then hx := j;
+    { ppa3: or fast, its lines, its pixels after the plain bytes }
+    if fast then begin
+      j := PPA3_FAST_LINES * (L.w + 4) * L.nc;
+      if j > hx then hx := j;
+      if L.filt + L.pix > mxImg then mxImg := L.filt + L.pix;
+    end;
     if ZWords(9, 15) > hx then hx := ZWords(9, 15);
     Inc(mx, Length(p.streams[s].data));
     rows := BandRowsOf(L);
@@ -513,14 +694,90 @@ begin
     { the band's first part: the tables and a byte a line }
     if L.filt + PPA1_MAX_TABLE_BYTES + L.h > mxImg then mxImg := L.filt + PPA1_MAX_TABLE_BYTES + L.h;
   end;
-  if Log2Up(PPA1_ZPAQL_STATIC_WORDS + PPA1_ZPAQL_SUB_WORDS * (1 + bands) + PPA1_ZPAQL_CHUNK_WORDS * Length(p.chunks) +
+  if fast then sw := PPA3_ZPAQL_STATIC_WORDS else sw := PPA1_ZPAQL_STATIC_WORDS;
+  if Log2Up(sw + PPA1_ZPAQL_SUB_WORDS * (1 + bands) + PPA1_ZPAQL_CHUNK_WORDS * Length(p.chunks) +
             PPA1_ZPAQL_STREAM_WORDS * Length(p.streams) + hx) > PPA1_MAX_PH then begin
-    why := 'its decoder would need more H than ppa1 asks for'; Exit;
+    why := 'its decoder would need more H than ' + who + ' asks for'; Exit;
   end;
   { M: the segment as long as the file, the meta and the streams no longer
     than the file either }
   if Log2Up(4 + Int64(Length(d)) + Int64(Length(d)) + mx + mxImg) > PPA1_MAX_PM then begin
-    why := 'its decoder would need more M than ppa1 asks for'; Exit;
+    why := 'its decoder would need more M than ' + who + ' asks for'; Exit;
+  end;
+  weight := plain;
+  Result := True;
+end;
+
+function Ppa2Takes(const d: TBytes; out why: string): Boolean;
+var weight: Int64;
+begin
+  Result := Ppa2Takes(d, why, weight);
+end;
+
+function Ppa2Takes(const d: TBytes; out why: string; out weight: Int64): Boolean;
+var
+  p: TPng; s, i, c: SizeInt; info: TImageInfo; L: TLay; nc, plain, hx, mx, mxImg, bands, rows, nb, jw, jwords: Int64;
+  jng: Boolean; j: TJpeg; hdr: LongWord;
+begin
+  Result := False;
+  why := '';
+  weight := 0;
+  if not ppapng.Decompose(d, p).Ok then begin why := 'not a PNG, APNG, MNG or JNG file'; Exit; end;
+  jng := p.kind = pkJng;
+  for i := 0 to High(p.chunks) do
+    case p.chunks[i].typ of
+      CT_JHDR: jng := True;
+      CT_JSEP, CT_JDAA_DELTA: begin why := 'a JNG with JSEP or JdAA'; Exit; end;
+      CT_IHDR:
+        if (Length(p.chunks[i].data) < 13) or (p.chunks[i].data[8] <> 8) or
+           not (p.chunks[i].data[9] in [0, 2, 4, 6]) or (p.chunks[i].data[12] > 1) then begin
+          why := 'an image the static model does not take (palette, 1/2/4/16 bits)'; Exit;
+        end;
+    end;
+  if not jng then begin why := 'no JNG (ppa1''s, if anyone''s)'; Exit; end;
+  if Length(p.streams) = 0 then begin why := 'no image'; Exit; end;
+  plain := 0; hx := 0; mxImg := 0; bands := 0; mx := 0; jwords := 0;
+  for s := 0 to High(p.streams) do begin
+    Inc(mx, Length(p.streams[s].data));
+    if p.streams[s].kind in [skJdat, skJdaa] then begin
+      { what PJA's pja7 takes; its words as PJA's stream will need them }
+      if not VerifyRoundTrip(p.streams[s].data, j).Ok or (j.precision <> 8) or j.lossless or j.dnl or
+         j.arithmetic or HasIgnoredRestarts(j) or HasCorrectionLimits(j) or (Length(j.scans) > ZPAQL_MAX_SCANS) then begin
+        why := 'a JPEG ppa2''s decoder does not take (12 bits, arithmetic, DNL, its restarts)'; Exit;
+      end;
+      jw := ZpaqlWords7(j) - ZPAQL7_STATIC_WORDS;
+      Inc(jwords, jw);
+      for c := 0 to High(j.comp) do Inc(plain, Int64(j.comp[c].bw) * j.comp[c].bh * 64);
+      Inc(plain, PPA1_IMAGE_COST_BYTES);
+      if plain > PPA1_MAX_IMAGE_BYTES then begin why := 'images larger (or more) than ppa2 takes'; Exit; end;
+      Continue;
+    end;
+    hdr := p.chunks[p.streams[s].header].typ;
+    if not StreamImage(p, s, info) or not ((hdr = CT_IHDR) or (hdr = CT_JHDR)) or not FastEligible(info) then begin
+      { a JNG's alpha of 1, 2, 4 or 16 bits: as bytes; anything else is not ppa2's }
+      if hdr = CT_JHDR then Continue;
+      why := 'image data the static model does not take'; Exit;
+    end;
+    nc := Channels(info.colorType, info.depth);
+    if not Layout(info.width, info.height, nc, info.interlace, L) then begin why := 'an image of a size not taken'; Exit; end;
+    Inc(plain, L.filt + PPA1_IMAGE_COST_BYTES);
+    if plain > PPA1_MAX_IMAGE_BYTES then begin why := 'images larger (or more) than ppa2 takes'; Exit; end;
+    i := 5 * (L.w + 4) * L.nc;
+    if i > hx then hx := i;
+    if ZWords(9, 15) > hx then hx := ZWords(9, 15);
+    rows := BandRowsOf(L);
+    nb := (L.ph[0] + rows - 1) div rows;
+    if nb < 1 then nb := 1;
+    Inc(bands, nb);
+    if L.filt + PPA1_MAX_TABLE_BYTES + L.h > mxImg then mxImg := L.filt + PPA1_MAX_TABLE_BYTES + L.h;
+  end;
+  if Log2Up(PPA2_ZPAQL_STATIC_WORDS + PPA2_ZPAQL_SUB_WORDS * (1 + bands + Length(p.streams)) +
+            PPA2_ZPAQL_CHUNK_WORDS * Length(p.chunks) + PPA2_ZPAQL_STREAM_WORDS * Length(p.streams) +
+            jwords + hx) > PPA1_MAX_PH then begin
+    why := 'its decoder would need more H than ppa2 asks for'; Exit;
+  end;
+  if Log2Up(4 + Int64(Length(d)) + Int64(Length(d)) + mx + mxImg) > PPA1_MAX_PM then begin
+    why := 'its decoder would need more M than ppa2 asks for'; Exit;
   end;
   weight := plain;
   Result := True;
