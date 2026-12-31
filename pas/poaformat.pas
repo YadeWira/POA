@@ -282,7 +282,7 @@ type
     constructor Create(size: QWord; aPlugin: Boolean = False);
     destructor Destroy; override;
     procedure CodeStreams;
-    procedure DropModels;
+    procedure DropModels(size: QWord = 0);
     procedure Step;
     procedure CodePacket(k: Integer; var pk: TPacket; idx: SizeInt);
     procedure CodePacketBody(k: Integer; var pk: TPacket; idx: SizeInt);
@@ -451,8 +451,8 @@ begin
 end;
 
 { what only the packets need: before the pages, which take the output's
-  memory }
-procedure TCoder.DropModels;
+  memory; size: the file's }
+procedure TCoder.DropModels(size: QWord);
 var k: SizeInt;
 begin
   FreeAndNil(Tc);
@@ -477,6 +477,8 @@ begin
   FreeAndNil(Om);
   FreeAndNil(Oc);
   FreeAndNil(OcCheck);
+  { Vorbis's is kept for the next file, which only short ones are quicker for }
+  if size >= 1 shl 22 then Vb6Trim(0);
 end;
 
 destructor TCoder.Destroy;
@@ -2047,7 +2049,7 @@ begin
     else cd.Ac.InitDecode(src, first);
     cd.Native := flags = FLAG_NATIVE;
     cd.CodeStreams;
-    cd.DropModels;
+    cd.DropModels(pre);
     if orig = nil then
     begin
       Result := RawBytes(pre);
@@ -2226,7 +2228,7 @@ begin
     { the header in front, so that this is the .poa }
     cd.Ac.InitEncode(Length(a), POA_HEADER);
     cd.CodeStreams;
-    cd.DropModels;
+    cd.DropModels(Length(a));
     dummy := nil;
     dl := 0;
     if not cd.Native then CodePages(cd, a, sc, ps, dummy, dl);
@@ -2459,7 +2461,7 @@ begin
     cd.Packets := TPackets.Create;
     cd.Ac.InitDecode(body, 0);
     cd.CodeStreams;
-    cd.DropModels;
+    cd.DropModels(size);
     Result := RawBytes(size);
     cd.Packets.Giving := True;
     CodePages(cd, nil, sc, ps, Result, outLen);

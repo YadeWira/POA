@@ -23,7 +23,7 @@ static int32_t t6_obit(T6Model *m, ArCore *a, int32_t bit, int16_t *st, uint32_t
   cs[2] = T6S_OTHER + ((kind & 7) * 64 + (c3 & 15) * 4 + (node & 3));
   cs[3] = cs[0];
   st[T6_NC] = 256;
-  return t6_bit(m, a, bit, st, ln, node, cs, 8 + (kind & 7));
+  return T6_BITM(m, a, bit, st, ln, node, cs, 8 + (kind & 7));
 }
 
 static void t6_flags(T6 *t, ArCore *a)
@@ -442,14 +442,13 @@ static inline void t6_quot(uint16_t *o, const int16_t *F, const uint16_t *qn)
   }
 #endif
 }
-/* magnitudes around: A = |l| + |u|, B = 2 A + |ul| + |ur|, V = |v|; the sums of A and V */
+/* magnitudes around: A = |l| + |u|, B = 2 A + |ul| + |ur|, V = |v| */
 static inline void t6_around(uint16_t *A, uint16_t *B, uint8_t *V, const int8_t *l, const int8_t *u,
-                             const int8_t *ul, const int8_t *ur, const int8_t *v, int32_t *sa, int32_t *sv)
+                             const int8_t *ul, const int8_t *ur, const int8_t *v)
 {
   int32_t i;
 #if POA_SSE2
   const __m128i z = _mm_setzero_si128();
-  __m128i s1 = z, s2 = z;
 #define T6ABS(p)                                                                                             \
   ({                                                                                                         \
     __m128i x_ = _mm_loadu_si128((const __m128i *)((p) + i)), g_ = _mm_cmpgt_epi8(z, x_);                    \
@@ -458,8 +457,6 @@ static inline void t6_around(uint16_t *A, uint16_t *B, uint8_t *V, const int8_t 
   for (i = 0; i < 64; i += 16) {
     __m128i a = T6ABS(l), b = T6ABS(u), c = T6ABS(ul), d = T6ABS(ur), e = T6ABS(v), h;
     a = _mm_add_epi8(a, b);
-    s1 = _mm_add_epi32(s1, _mm_sad_epu8(a, z));
-    s2 = _mm_add_epi32(s2, _mm_sad_epu8(e, z));
     c = _mm_add_epi8(c, d);
     _mm_storeu_si128((__m128i *)(V + i), e);
     h = _mm_unpacklo_epi8(a, z);
@@ -469,15 +466,11 @@ static inline void t6_around(uint16_t *A, uint16_t *B, uint8_t *V, const int8_t 
     _mm_storeu_si128((__m128i *)(A + i + 8), h);
     _mm_storeu_si128((__m128i *)(B + i + 8), _mm_add_epi16(_mm_slli_epi16(h, 1), _mm_unpackhi_epi8(c, z)));
   }
-  *sa = _mm_cvtsi128_si32(_mm_add_epi32(s1, _mm_srli_si128(s1, 8)));
-  *sv = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_srli_si128(s2, 8)));
 #else
-  for (i = 0, *sa = *sv = 0; i < 64; i++) {
+  for (i = 0; i < 64; i++) {
     A[i] = (uint16_t)(iabs(l[i]) + iabs(u[i]));
     B[i] = (uint16_t)(2 * A[i] + iabs(ul[i]) + iabs(ur[i]));
     V[i] = (uint8_t)iabs(v[i]);
-    *sa += A[i];
-    *sv += V[i];
   }
 #endif
 }
@@ -487,6 +480,60 @@ static inline int32_t t6_edge(int32_t v, int32_t r, int32_t c0)
 {
   v = (int32_t)(((int64_t)v * r) >> 16);
   return v + ((v >> 1) & (c0 - 1) >> 3); /* c0 < 8: the shift, only of 0 */
+}
+
+/* the bits of a value past its class */
+static T6_INL int32_t t6_more(T6Model *m, ArCore *a, int32_t v, int32_t kb, int32_t lE)
+{
+  int32_t n = T6_VX[kb], n1 = n > 3 ? 3 : n, x2 = v - T6_VB[kb], hi = lE < 192 ? 0 : (lE - 192) >> 5;
+  if (!n) return T6_VB[kb];
+  hi = t6_dirs(m, a, x2 >> (n - n1), n1, T6D_VX + ((kb - 6) * 16 + (hi > 15 ? 15 : hi)) * 8, 5);
+  for (n -= n1; n > 0; n--) hi = hi * 2 + t6_dir(m, a, (x2 >> (n - 1)) & 1, T6D_VX + 768 + kb * 16 + n, 5);
+  v = T6_VB[kb] + hi;
+  return v > 580 ? 580 : v;
+}
+/* the token at tk: the zeros before its value (or before the next one's), that value and its sign */
+static T6_INL int32_t t6_next(const uint16_t *tk, int32_t *r, int32_t *v, int32_t *neg)
+{
+  const int32_t tok = tk[0];
+  if (tok != T6_EOB) {
+    const int32_t k = t6_span(tok & 31, tok >> 5);
+    int32_t x;
+    if ((tok & 31) < 9) {
+      *r = k;
+      x = t6_val(tk[k] & 31, tk[k] >> 5);
+    } else {
+      *r = k - 1;
+      x = t6_val(tok & 31, tok >> 5);
+    }
+    *neg = x < 0;
+    *v = iabs(x);
+  }
+  return tok;
+}
+/* how a run and the value after it were put into tokens; sg, its sign */
+static T6_INL void t6_tok(T6Model *m, ArCore *a, uint16_t *tk, int32_t z, int32_t run, int32_t v, int32_t sg)
+{
+  int32_t z0 = z - run, comb = run && ((v == 1 && run < 18) || (v < 4 && run < 4 && v > 1)), sp = 0;
+  if (comb) sp = t6_dir(m, a, a->enc ? (tk[z0] & 31) < 9 : 0, T6D_SPLIT + run * 4 + v, 6);
+  if (!a->enc) {
+    if (v < 7) tk[z] = T6_VT[v * 2 + sg];
+    else {
+      int32_t T = 17;
+      while (v >= T6_VB[T - 17 + 7]) T++;
+      tk[z] = (uint16_t)(T | ((v - T6_VB[T - 11]) + (sg << (T6_EXTRA[T] - 1))) << 5);
+    }
+    if (run) { /* with the value in one, what was put at z is not read */
+      int32_t T = (run < 9 ? 7 : 8) | (run - 1) << 5;
+      if (comb && !sp) {
+        T = v > 1 ? run == 1 ? 30 | (v - 2 + sg * 2) << 5 : 31 | (run - 2 + (v - 2) * 2 + sg * 4) << 5
+            : run < 6 ? (22 + run) | sg << 5
+            : run < 10 ? 28 | (run - 6 + sg * 4) << 5
+                       : 29 | (run - 10 + sg * 8) << 5;
+      }
+      tk[z0] = (uint16_t)T;
+    }
+  }
 }
 
 static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int32_t y, const uint8_t *P,
@@ -503,9 +550,9 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
   int8_t *me = m->pm + (int64_t)f * 64;
   const int8_t *l, *u, *ul, *ur, *uv = pl == 2 ? me - (int64_t)w * t->nvf[2] * 64 : T6Z0;
   int8_t old[64];
-  uint16_t *tk = t->tk + (int64_t)f * 64, A[66], B[64], PQ[64], GQ[64];
+  uint16_t *tk = t->tk + (int64_t)f * 64, A[66], B[64], PQ[65], GQ[64];
   uint8_t pv[66];
-  int32_t z = 0, k, i, nz = 0, eL, eU, eP, dcq = dcp, lastv = 0, lastr = 0, sa, sv;
+  int32_t z = 0, k, i, nz = 0, eL, eU, eP, dcq = dcp, lastv = 0, lastr = 0;
   int16_t st[T6_NI] __attribute__((aligned(64))), PF[64], GF[64], ED[32], AV[100];
   int32_t SL[8], ST[8], SR[8], SB[8];
   uint32_t *ln[T6_NC];
@@ -528,9 +575,10 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
   eL = l != T6Z0 ? m->eob[f - 1] : 0;
   eU = u != T6Z0 ? m->eob[f - w] : 0;
   eP = m->eob[f];
-  t6_around(A, B, pv, l, u, ul, ur, old, &sa, &sv);
+  t6_around(A, B, pv, l, u, ul, ur, old);
   A[64] = A[65] = 0;
   pv[64] = pv[65] = 0;
+  PQ[64] = 0;
   /* the prediction's DCT, and the edges' */
   {
     tv r[8];
@@ -578,23 +626,10 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
   st[T6_NC] = 256;
   for (;;) {
     /* at position z; no run going */
-    int32_t r, tok, v, neg, zz, uu, vv, el, et, nbm, own, q, qv, est, er, eb, lE, lp, ln2, lo2, le, lpv,
+    int32_t r = 0, tok, v = 0, neg = 0, zz, uu, vv, el, et, nbm, own, q, qv, est, er, eb, lE, lp, ln2, lo2, le, lpv,
         run = 0;
     const int16_t *g;
-    tok = enc ? tk[z] : 0;
-    r = 0;
-    v = 0;
-    neg = 0;
-    if (enc && tok != T6_EOB) {
-      v = t6_val(tok & 31, tok >> 5);
-      k = t6_span(tok & 31, tok >> 5);
-      if ((tok & 31) < 9) {
-        r = k;
-        v = t6_val(tk[z + r] & 31, tk[z + r] >> 5);
-      } else r = k - 1;
-      neg = v < 0;
-      v = iabs(v);
-    }
+    tok = enc ? t6_next(tk + z, &r, &v, &neg) : 0;
     for (;;) {
       zz = T6_ZZ[z];
       uu = zz & 7;
@@ -659,7 +694,7 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
       st[17] = (int16_t)(nz * 26 - 208);
       T6IS(18, A[z + 1] * 4, 208);
       T6IS(19, (pv[z + 1] + pv[z + 2]) * 4, 208);
-      T6IN(20, z < 63 ? PQ[T6_ZZ[z + 1]] : 0, 312);
+      T6IN(20, PQ[T6_ZZ[z + 1]], 312);
       T6IS(21, iabs(er), 208);
       T6IS(22, iabs(eb), 208);
       T6IN(23, GQ[zz], 208);
@@ -702,15 +737,7 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
           break;
         kb++;
       }
-      if (T6_VX[kb]) {
-        int32_t n = T6_VX[kb], x2 = enc ? v - T6_VB[kb] : 0, n1 = n > 3 ? 3 : n,
-                hi = lE < 192 ? 0 : (lE - 192) >> 5;
-        hi = t6_dirs(m, a, x2 >> (n - n1), n1, T6D_VX + ((kb - 6) * 16 + (hi > 15 ? 15 : hi)) * 8, 5);
-        for (n -= n1; n > 0; n--)
-          hi = hi * 2 + t6_dir(m, a, (x2 >> (n - 1)) & 1, T6D_VX + 768 + kb * 16 + n, 5);
-        v = T6_VB[kb] + hi;
-        if (v > 580) v = 580;
-      } else v = T6_VB[kb];
+      v = t6_more(m, a, enc ? v : 0, kb, lE);
     }
     /* its sign */
     {
@@ -772,30 +799,7 @@ static int32_t t6_block(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int3
       v8train(w1, ss, ((p2 - p1) >> 1) * 20 >> 8, 16);
       v8train(w2, ss, ((p2 - p3) >> 1) * 12 >> 8, 16);
     }
-    /* how the run and the value were put into tokens */
-    {
-      int32_t z0 = z - run, comb = run && ((v == 1 && run < 18) || (v < 4 && run < 4 && v > 1)), sp = 0,
-              sg = neg;
-      if (comb) sp = t6_dir(m, a, enc ? (tk[z0] & 31) < 9 : 0, T6D_SPLIT + run * 4 + v, 6);
-      if (!enc) {
-        if (v < 7) tk[z] = T6_VT[v * 2 + sg];
-        else {
-          int32_t T = 17;
-          while (v >= T6_VB[T - 17 + 7]) T++;
-          tk[z] = (uint16_t)(T | ((v - T6_VB[T - 11]) + (sg << (T6_EXTRA[T] - 1))) << 5);
-        }
-        if (run) { /* with the value in one, what was put at z is not read */
-          int32_t T = (run < 9 ? 7 : 8) | (run - 1) << 5;
-          if (comb && !sp) {
-            T = v > 1 ? run == 1 ? 30 | (v - 2 + sg * 2) << 5 : 31 | (run - 2 + (v - 2) * 2 + sg * 4) << 5
-                : run < 6 ? (22 + run) | sg << 5
-                : run < 10 ? 28 | (run - 6 + sg * 4) << 5
-                           : 29 | (run - 10 + sg * 8) << 5;
-          }
-          tk[z0] = (uint16_t)T;
-        }
-      }
-    }
+    t6_tok(m, a, tk, z, run, v, neg);
     i = neg ? -v : v;
     me[z] = (int8_t)t6_cl(i, 127);
     AV[T6_G[z]] = (int16_t)v;
@@ -824,7 +828,10 @@ done:
   return z;
 }
 
-static void t6_blocks(T6 *t, ArCore *a)
+/* a picture's blocks; code: t6_block */
+typedef int32_t T6Code(T6 *t, ArCore *a, int32_t pl, int32_t f, int32_t x, int32_t y, const uint8_t *P,
+                       int32_t inter, int32_t rf, int32_t md, int32_t dcp, int16_t *F, int32_t *odc);
+static T6_INL void t6_all(T6 *t, ArCore *a, T6Code *code)
 {
   static const uint8_t RF[8] = {1, 0, 1, 1, 1, 2, 2, 1}; /* the picture each mode predicts from */
   T6Model *m = t->m;
@@ -917,7 +924,7 @@ static void t6_blocks(T6 *t, ArCore *a)
           a->bad = 1;
           return;
         }
-        z = t6_block(t, a, p, f, x, y, P, r > 0, r, md, pd, F, &d0);
+        z = code(t, a, p, f, x, y, P, r > 0, r, md, pd, F, &d0);
         if (a->bad) return;
         d0 = (int16_t)d0;
         last[r] = d0;
@@ -942,6 +949,11 @@ static void t6_blocks(T6 *t, ArCore *a)
       }
   }
 }
+static void t6_blocks(T6 *t, ArCore *a) { t6_all(t, a, t6_block); }
+#ifdef POA_AVX2
+#include "poath6v.h"
+static T6_AVX void t6_blocks_a2(T6 *t, ArCore *a) { t6_all(t, a, t6_block_a2); }
+#endif
 
 /* one frame's symbols: coded, or decoded into t; its picture becomes the
    previous one of the next. a->bad: damaged */
@@ -1000,7 +1012,7 @@ void th6_code(T6 *t, ArCore *a)
       t->brk[i] = t->brk[i] * 2 + ar_code(a, (p >> k) & 1, 32768);
   t->tail = (uint8_t)t6_dirs(m, a, t->tail, 7, 860, 4);
   t6_qiis(t, a);
-  t6_blocks(t, a);
+  T6_BEST(t6_blocks)(t, a);
   if (a->bad) return;
   t6_loop(t);
   for (p = 0; p < 3; p++) t6_border(t->pic[0][p], t->st[p], t->nhf[p] * 8, t->nvf[p] * 8);
