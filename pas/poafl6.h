@@ -803,17 +803,7 @@ static inline uint32_t fl6_raw(ArCore *a, uint32_t v, int32_t n)
       }
       a->x1 += b * r;
       if (b != (1u << m) - 1) a->x2 = a->x1 + r - 1;
-      while (((a->x1 ^ a->x2) & 0xFF000000u) == 0) {
-        if (a->enc) {
-          CHK(a->pos < a->len);
-          a->buf[a->pos++] = (uint8_t)(a->x2 >> 24);
-        } else {
-          a->x = a->x << 8 | (a->pos < a->len ? a->buf[a->pos] : 0);
-          if (++a->pos > a->len + 8) a->bad = 1;
-        }
-        a->x1 <<= 8;
-        a->x2 = (a->x2 << 8) | 255;
-      }
+      ar_shift(a);
     }
     out = out << m | b;
     n -= m;
@@ -829,6 +819,21 @@ static inline int32_t fl6_ad(ArCore *a, uint16_t *p, int32_t bit, int32_t r)
   bit = ar_code(a, bit, q);
   if (bit) *p = (uint16_t)(*p + ((65535 - *p) >> r));
   else *p = (uint16_t)(*p - (*p >> r));
+  return bit;
+}
+
+/* the same, for bits near even: no branch on them */
+static inline int32_t fl6_adb(ArCore *a, uint16_t *p, int32_t bit, int32_t r)
+{
+  const uint32_t v = *p, q = v < 48 ? 48 : v > 65488 ? 65488 : v,
+                 mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * q) >> 16);
+  uint32_t m;
+  if (!a->enc) bit = a->x <= mid;
+  m = 0u - (uint32_t)bit;
+  a->x2 = (mid & m) | (a->x2 & ~m);
+  a->x1 = (a->x1 & m) | ((mid + 1) & ~m);
+  ar_shift(a);
+  *p = (uint16_t)(v + (((v ^ (m & 65535)) >> r ^ ~m) - ~m)); /* towards 65535, or 0 */
   return bit;
 }
 
@@ -894,8 +899,8 @@ static inline int32_t fl6_sample(Fl6 *s, ArCore *a, int32_t ch, int64_t p, int32
     up = x > pi;
     d = up ? (uint32_t)x - (uint32_t)pi - 1 : (uint32_t)pi - (uint32_t)x;
   } else up = 0;
-  if (k >= 3) up = fl6_ad(a, &s->sgn[2][s->ls[ch]], up, 9);
-  else up = fl6_ad(a, &s->sgn[k > 1][(k > 1 ? 0 : k * 32) + (fr >> 5) * 4 + (clamp3(l2 >> 2, 1) + 1)], up, 6);
+  if (k >= 3) up = fl6_adb(a, &s->sgn[2][s->ls[ch]], up, 9);
+  else up = fl6_adb(a, &s->sgn[k > 1][(k > 1 ? 0 : k * 32) + (fr >> 5) * 4 + (clamp3(l2 >> 2, 1) + 1)], up, 6);
   s->ls[ch] = 1 + up;
   set = k >= 2 ? 0 : 1 + k * 4 + (up ? fr >> 6 : 3 - (fr >> 6));
   t1 = s->t1 + ((set * 32 + r2) * 32 + r1) * 16;
@@ -919,7 +924,7 @@ static inline int32_t fl6_sample(Fl6 *s, ArCore *a, int32_t ch, int64_t p, int32
     sub = (l2 + 31) & 7;
     for (i = 0; i < 1; i++) {
       m--;
-      b = fl6_ad(a, &s->mant[j < 15 ? j : 15][sub][pref], enc ? (int32_t)(rem >> m) & 1 : 0, 7);
+      b = fl6_adb(a, &s->mant[j < 15 ? j : 15][sub][pref], enc ? (int32_t)(rem >> m) & 1 : 0, 7);
       pref = pref * 2 + b;
       if (!enc) t += (uint32_t)b << m;
     }
@@ -928,7 +933,7 @@ static inline int32_t fl6_sample(Fl6 *s, ArCore *a, int32_t ch, int64_t p, int32
       if (!enc) t += w;
     }
   }
-  if (!enc) x = (int32_t)(up ? (uint32_t)pi + 1 + t : (uint32_t)pi - t);
+  if (!enc) x = (int32_t)((uint32_t)pi + (uint32_t)up + ((t ^ (0u - (uint32_t)up ^ ~0u)) + 1u - (uint32_t)up)); /* + 1 + t, or - t */
   fl6_size(s, ch, p, x);
   return x;
 }
