@@ -5,6 +5,8 @@
    block, the prediction's own DCT, and what the pixels next to the block
    ask for at its left and upper edges. */
 
+#define T6_INL inline __attribute__((always_inline))
+
 /* ---- eight 16-bit lanes ---- */
 #if POA_SSE2
 typedef __m128i tv;
@@ -16,25 +18,21 @@ typedef __m128i tv;
 #define tv_ld(p) _mm_loadu_si128((const __m128i *)(p))
 #define tv_st(p, v) _mm_storeu_si128((__m128i *)(p), v)
 #define tv_set _mm_set1_epi16
-static inline void tv_tr(tv *r)
-{
-  tv a0 = _mm_unpacklo_epi16(r[0], r[4]), a1 = _mm_unpackhi_epi16(r[0], r[4]),
-     a2 = _mm_unpacklo_epi16(r[1], r[5]), a3 = _mm_unpackhi_epi16(r[1], r[5]);
-  tv a4 = _mm_unpacklo_epi16(r[2], r[6]), a5 = _mm_unpackhi_epi16(r[2], r[6]),
-     a6 = _mm_unpacklo_epi16(r[3], r[7]), a7 = _mm_unpackhi_epi16(r[3], r[7]);
-  tv b0 = _mm_unpacklo_epi16(a0, a4), b1 = _mm_unpackhi_epi16(a0, a4), b2 = _mm_unpacklo_epi16(a1, a5),
-     b3 = _mm_unpackhi_epi16(a1, a5);
-  tv b4 = _mm_unpacklo_epi16(a2, a6), b5 = _mm_unpackhi_epi16(a2, a6), b6 = _mm_unpacklo_epi16(a3, a7),
-     b7 = _mm_unpackhi_epi16(a3, a7);
-  r[0] = _mm_unpacklo_epi16(b0, b4);
-  r[1] = _mm_unpackhi_epi16(b0, b4);
-  r[2] = _mm_unpacklo_epi16(b1, b5);
-  r[3] = _mm_unpackhi_epi16(b1, b5);
-  r[4] = _mm_unpacklo_epi16(b2, b6);
-  r[5] = _mm_unpackhi_epi16(b2, b6);
-  r[6] = _mm_unpacklo_epi16(b3, b7);
-  r[7] = _mm_unpackhi_epi16(b3, b7);
-}
+/* eight rows and columns changed over: V, the vector; LO16.. its unpacks (AVX2: two blocks side by side) */
+#define T6_TRANS(V, LO16, HI16)                                                                              \
+  V a0 = LO16(r[0], r[4]), a1 = HI16(r[0], r[4]), a2 = LO16(r[1], r[5]), a3 = HI16(r[1], r[5]);              \
+  V a4 = LO16(r[2], r[6]), a5 = HI16(r[2], r[6]), a6 = LO16(r[3], r[7]), a7 = HI16(r[3], r[7]);              \
+  V b0 = LO16(a0, a4), b1 = HI16(a0, a4), b2 = LO16(a1, a5), b3 = HI16(a1, a5);                              \
+  V b4 = LO16(a2, a6), b5 = HI16(a2, a6), b6 = LO16(a3, a7), b7 = HI16(a3, a7);                              \
+  r[0] = LO16(b0, b4);                                                                                       \
+  r[1] = HI16(b0, b4);                                                                                       \
+  r[2] = LO16(b1, b5);                                                                                       \
+  r[3] = HI16(b1, b5);                                                                                       \
+  r[4] = LO16(b2, b6);                                                                                       \
+  r[5] = HI16(b2, b6);                                                                                       \
+  r[6] = LO16(b3, b7);                                                                                       \
+  r[7] = HI16(b3, b7);
+static inline void tv_tr(tv *r) { T6_TRANS(tv, _mm_unpacklo_epi16, _mm_unpackhi_epi16) }
 static inline tv tv_ld8(const uint8_t *p)
 { return _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i *)p), _mm_setzero_si128()); }
 static inline void tv_st8(uint8_t *p, tv v) { _mm_storel_epi64((__m128i *)p, _mm_packus_epi16(v, v)); }
@@ -85,7 +83,8 @@ static inline tv tv_ld8(const uint8_t *p) TV1(p[i]) static inline void tv_st8(ui
 #define C5 36410
 #define C6 25080
 #define C7 12785
-#define MU(a, c) tv_add(tv_mul(a, (c) - 65536), a) /* c > 32767 */
+#define T6_MU(a, c, ADD, MUL) ADD(MUL(a, (c) - 65536), a) /* c > 32767 */
+#define MU(a, c) T6_MU(a, c, tv_add, tv_mul)
 
 /* the specification's inverse DCT, one way on the eight lanes */
 static inline void t6_idct1(tv *x)
@@ -129,22 +128,25 @@ static inline void t6_idct1(tv *x)
 }
 /* its transpose: the coefficients of eight values, so that two ways of it
    give the scale of the stream's coefficients */
-static inline void t6_fdct1(tv *x)
-{
-  tv s0 = tv_add(x[0], x[7]), s1 = tv_add(x[1], x[6]), s2 = tv_add(x[2], x[5]), s3 = tv_add(x[3], x[4]);
-  tv d0 = tv_sub(x[0], x[7]), d1 = tv_sub(x[1], x[6]), d2 = tv_sub(x[2], x[5]), d3 = tv_sub(x[3], x[4]);
-  tv a = tv_add(s0, s3), b = tv_add(s1, s2), c = tv_sub(s0, s3), d = tv_sub(s1, s2), e;
-  e = tv_add(a, b);
-  x[0] = MU(e, C4);
-  e = tv_sub(a, b);
-  x[4] = MU(e, C4);
-  x[2] = tv_add(MU(c, C2), tv_mul(d, C6));
-  x[6] = tv_sub(tv_mul(c, C6), MU(d, C2));
-  x[1] = tv_add(tv_add(MU(d0, C1), MU(d1, C3)), tv_add(MU(d2, C5), tv_mul(d3, C7)));
-  x[3] = tv_sub(tv_sub(MU(d0, C3), tv_mul(d1, C7)), tv_add(MU(d2, C1), MU(d3, C5)));
-  x[5] = tv_add(tv_sub(MU(d0, C5), MU(d1, C1)), tv_add(tv_mul(d2, C7), MU(d3, C3)));
-  x[7] = tv_add(tv_sub(tv_mul(d0, C7), MU(d1, C5)), tv_sub(MU(d2, C3), MU(d3, C1)));
-}
+#define T6_FDCT(V, ADD, SUB, MUL)                                                                            \
+  V s0 = ADD(x[0], x[7]), s1 = ADD(x[1], x[6]), s2 = ADD(x[2], x[5]), s3 = ADD(x[3], x[4]);                  \
+  V d0 = SUB(x[0], x[7]), d1 = SUB(x[1], x[6]), d2 = SUB(x[2], x[5]), d3 = SUB(x[3], x[4]);                  \
+  V a = ADD(s0, s3), b = ADD(s1, s2), c = SUB(s0, s3), d = SUB(s1, s2), e;                                   \
+  e = ADD(a, b);                                                                                             \
+  x[0] = T6_MU(e, C4, ADD, MUL);                                                                             \
+  e = SUB(a, b);                                                                                             \
+  x[4] = T6_MU(e, C4, ADD, MUL);                                                                             \
+  x[2] = ADD(T6_MU(c, C2, ADD, MUL), MUL(d, C6));                                                            \
+  x[6] = SUB(MUL(c, C6), T6_MU(d, C2, ADD, MUL));                                                            \
+  x[1] = ADD(ADD(T6_MU(d0, C1, ADD, MUL), T6_MU(d1, C3, ADD, MUL)),                                          \
+             ADD(T6_MU(d2, C5, ADD, MUL), MUL(d3, C7)));                                                     \
+  x[3] = SUB(SUB(T6_MU(d0, C3, ADD, MUL), MUL(d1, C7)),                                                      \
+             ADD(T6_MU(d2, C1, ADD, MUL), T6_MU(d3, C5, ADD, MUL)));                                         \
+  x[5] = ADD(SUB(T6_MU(d0, C5, ADD, MUL), T6_MU(d1, C1, ADD, MUL)),                                          \
+             ADD(MUL(d2, C7), T6_MU(d3, C3, ADD, MUL)));                                                     \
+  x[7] = ADD(SUB(MUL(d0, C7), T6_MU(d1, C5, ADD, MUL)),                                                      \
+             SUB(T6_MU(d2, C3, ADD, MUL), T6_MU(d3, C1, ADD, MUL)));
+static inline void t6_fdct1(tv *x) { T6_FDCT(tv, tv_add, tv_sub, tv_mul) }
 
 /* ---- pictures ---- */
 static void t6_border(uint8_t *p, int32_t st, int32_t w, int32_t h)
@@ -463,7 +465,7 @@ static inline void t6_upd(const T6Model *m, uint32_t *s, int32_t bit, uint32_t l
 }
 /* ar_code, always in place (a call would put t6_bit's vectors away); p in 1..65535 */
 static __attribute__((noinline)) void t6_shift(ArCore *a) { ar_shift(a); }
-static inline __attribute__((always_inline)) int32_t t6_ac(ArCore *a, int32_t bit, int32_t p)
+static T6_INL int32_t t6_ac(ArCore *a, int32_t bit, int32_t p)
 {
   const uint32_t mid = a->x1 + (uint32_t)(((uint64_t)(a->x2 - a->x1) * (uint32_t)p) >> 16);
   if (!a->enc) bit = a->x <= mid;
@@ -652,6 +654,146 @@ static int32_t t6_bit(T6Model *m, ArCore *a, int32_t bit, int16_t *st, uint32_t 
 #endif
   return bit;
 }
+#ifdef POA_AVX2
+#define T6_AVX __attribute__((target("avx2")))
+/* a decision's inputs that the caller sets: lanes 6 and 7 of the first eight, the other sixteen as they are and
+   for the weights' learning */
+typedef struct {
+  __m128i a;
+  __m256i s, t;
+} T6In;
+/* x * 16, 16 bits, less its last factor of 4: the rest of the product's shift is vpmulhrsw's */
+#define T6_X4(x) _mm256_srai_epi16(_mm256_slli_epi16(x, 4), 2)
+#define T6_2D(a, b) _mm_insert_epi32(_mm_cvtsi32_si128((int)(a)), (int)(b), 1)
+#define T6_4D(a, b, c, d) _mm_unpacklo_epi64(T6_2D(a, b), T6_2D(c, d))
+#define T6_YMM(a, b) _mm256_inserti128_si256(_mm256_castsi128_si256(a), b, 1)
+/* t6_bit's numbers in two halves: the counters and the four sets' sums, which decisions of other nodes and
+   other sets do not change, so that the next one's can be on their way while a bit is coded; then the rest */
+typedef struct {
+  __m256i v, n; /* the six counters; how many times each was seen */
+  __m128i s0, s; /* the first eight inputs; the sums, and 256 */
+} T6Sum;
+static T6_INL T6_AVX void t6_sum_a2(const T6Model *m, T6Sum *o, const T6In *in, uint32_t *const *ln,
+                                    int32_t node, const int32_t *cs)
+{
+  const uint32_t *const c0 = ln[0] + node, *const c1 = ln[1] + node, *const c2 = ln[2] + node,
+                  *const c3 = ln[3] + node, *const c4 = ln[4] + node, *const c5 = ln[5] + node;
+  const int16_t *const w0 = m->w[0] + (intptr_t)cs[0] * T6_NI, *const w1 = m->w[1] + (intptr_t)cs[1] * T6_NI,
+                 *const w2 = m->w[2] + (intptr_t)cs[2] * T6_NI, *const w3 = m->w[3] + (intptr_t)cs[3] * T6_NI;
+  const __m256i v = T6_YMM(T6_4D(*c0, *c1, *c2, *c3), T6_2D(*c4, *c5)),
+                n = _mm256_and_si256(v, _mm256_set1_epi32(65535));
+  __m256i y0, y1, y2, y3;
+  __m128i s0, s;
+#define T6_ST(c) m->st16[*(c) >> 20]
+#define T6_2W(a, b) _mm_insert_epi16(_mm_cvtsi32_si128((uint16_t)(a)), b, 1)
+  s0 = _mm_unpacklo_epi64(_mm_unpacklo_epi32(T6_2W(T6_ST(c0), T6_ST(c1)), T6_2W(T6_ST(c2), T6_ST(c3))),
+                          T6_2W(T6_ST(c4), T6_ST(c5)));
+  s = _mm_packs_epi32(_mm256_castsi256_si128(n), _mm256_extracti128_si256(n, 1));
+  s0 = _mm_srai_epi16(_mm_mullo_epi16(s0, _mm_min_epi16(s, _mm_set1_epi16(4))), 2); /* less from the new */
+  s0 = _mm_blend_epi16(s0, in->a, 0xC0);
+#define T6_D(w)                                                                                              \
+  _mm256_add_epi32(_mm256_madd_epi16(in->s, _mm256_loadu_si256((const __m256i *)((w) + 8))),                 \
+                   _mm256_zextsi128_si256(_mm_madd_epi16(s0, *(const __m128i *)(w))))
+  y0 = T6_D(w0);
+  y1 = T6_D(w1);
+  y2 = T6_D(w2);
+  y3 = T6_D(w3);
+#undef T6_D
+  y0 = _mm256_hadd_epi32(_mm256_hadd_epi32(y0, y1), _mm256_hadd_epi32(y2, y3));
+  s = _mm_srai_epi32(_mm_add_epi32(_mm256_castsi256_si128(y0), _mm256_extracti128_si256(y0, 1)), 14);
+  s = _mm_max_epi16(_mm_min_epi16(_mm_packs_epi32(s, _mm_cvtsi32_si128(256)), _mm_set1_epi16(2047)),
+                    _mm_set1_epi16(-2047));
+  o->v = v;
+  o->n = n;
+  o->s0 = s0;
+  o->s = s;
+}
+static T6_INL T6_AVX int32_t t6_end_a2(T6Model *m, ArCore *a, int32_t bit, const T6Sum *u, const T6In *in,
+                                      uint32_t *const *ln, int32_t node, const int32_t *cs, int32_t cf)
+{
+  uint32_t *const c0 = ln[0] + node, *const c1 = ln[1] + node, *const c2 = ln[2] + node,
+                  *const c3 = ln[3] + node, *const c4 = ln[4] + node, *const c5 = ln[5] + node;
+  __m128i *const wf = (__m128i *)m->mf[cf];
+  int16_t *const w0 = m->w[0] + (intptr_t)cs[0] * T6_NI, *const w1 = m->w[1] + (intptr_t)cs[1] * T6_NI,
+                 *const w2 = m->w[2] + (intptr_t)cs[2] * T6_NI, *const w3 = m->w[3] + (intptr_t)cs[3] * T6_NI;
+  const __m256i v = u->v, n = u->n;
+  const __m128i s0 = u->s0, s = u->s;
+  __m256i y0, r, o;
+  __m128i p, d, f;
+  int32_t fs, pr, q;
+  intptr_t i1;
+  f = *wf;
+  d = _mm_madd_epi16(s, f);
+  d = _mm_add_epi32(d, _mm_shuffle_epi32(d, 0x4E));
+  d = _mm_add_epi32(d, _mm_shuffle_epi32(d, 0xB1));
+  fs = t6_cl(_mm_cvtsi128_si32(d) >> 14, 2047);
+  pr = T6SQ(fs);
+  p = _mm_add_epi16(s, _mm_set1_epi16(2048));
+  p = _mm_insert_epi16(_mm_insert_epi16(_mm_insert_epi16(_mm_cvtsi32_si128(m->sq16[_mm_extract_epi16(p, 0)]),
+                                                         m->sq16[_mm_extract_epi16(p, 1)], 1),
+                                        m->sq16[_mm_extract_epi16(p, 2)], 2),
+                       m->sq16[_mm_extract_epi16(p, 3)], 3);
+  q = (pr + t6_apm(m->ap, fs, cs[0], &i1)) >> 1;
+  q = q < 32 ? 32 : q > 65504 ? 65504 : q;
+  bit = t6_ac(a, bit, q);
+  /* the counters: t6_upd, six at once. rec is 131072 / (2 n + 3), which a float holds well enough to be cut
+     the same */
+  r = _mm256_cvttps_epi32(_mm256_div_ps(
+      _mm256_set1_ps(131072),
+      _mm256_cvtepi32_ps(_mm256_add_epi32(_mm256_add_epi32(n, n), _mm256_set1_epi32(3)))));
+  o = _mm256_set1_epi32((int32_t)((uint32_t)-bit << 16));
+  y0 = _mm256_xor_si256(v, o);
+  y0 = _mm256_xor_si256(_mm256_sub_epi16(y0, _mm256_mulhi_epu16(y0, _mm256_slli_epi32(r, 16))), o);
+  y0 = _mm256_sub_epi32(y0, _mm256_cmpgt_epi32(_mm256_set1_epi32(250), n));
+  d = _mm256_castsi256_si128(y0);
+  *c0 = (uint32_t)_mm_cvtsi128_si32(d);
+  *c1 = (uint32_t)_mm_extract_epi32(d, 1);
+  *c2 = (uint32_t)_mm_extract_epi32(d, 2);
+  *c3 = (uint32_t)_mm_extract_epi32(d, 3);
+  d = _mm256_extracti128_si256(y0, 1);
+  *c4 = (uint32_t)_mm_cvtsi128_si32(d);
+  *c5 = (uint32_t)_mm_extract_epi32(d, 1);
+  /* half the errors: (65535 or 0 - p) >> 1, signed */
+  {
+    const __m128i b = _mm_set1_epi16((int16_t)-bit), z = _mm_xor_si128(b, _mm_set1_epi16(-1));
+    p = _mm_srli_epi16(_mm_xor_si128(p, b), 1);
+    p = _mm_sub_epi16(_mm_xor_si128(p, z), z);
+  }
+  if (_mm_movemask_epi8(_mm_cmpgt_epi16(_mm_abs_epi16(p), _mm_set1_epi16(2000))) & 255) {
+    const __m128i x0 = _mm_srai_epi16(_mm_slli_epi16(s0, 4), 2);
+    d = _mm_mulhi_epi16(p, _mm_set1_epi16((int16_t)11520));
+#define T6_L(w, k)                                                                                           \
+  {                                                                                                          \
+    const __m256i e_ = _mm256_broadcastw_epi16(_mm_srli_si128(d, 2 * (k)));                                  \
+    __m256i *const u_ = (__m256i *)((w) + 8);                                                                \
+    *(__m128i *)(w) = _mm_adds_epi16(*(__m128i *)(w), _mm_mulhrs_epi16(x0, _mm256_castsi256_si128(e_)));     \
+    _mm256_storeu_si256(u_, _mm256_adds_epi16(_mm256_loadu_si256(u_), _mm256_mulhrs_epi16(in->t, e_)));      \
+  }
+    T6_L(w0, 0) T6_L(w1, 1) T6_L(w2, 2) T6_L(w3, 3)
+#undef T6_L
+  }
+  *wf = _mm_adds_epi16(f, _mm_mulhrs_epi16(s, _mm_set1_epi16((int16_t)(((-bit & 65535) - pr) >> 4))));
+  m->ap[i1] = (uint16_t)(m->ap[i1] + (((-bit & 65535) - m->ap[i1]) >> 6));
+  return bit;
+}
+/* the same, called with the inputs in memory */
+static T6_AVX int32_t t6_bitm_a2(T6Model *m, ArCore *a, int32_t bit, const int16_t *st, uint32_t *const *ln,
+                                 int32_t node, const int32_t *cs, int32_t cf)
+{
+  T6In in;
+  T6Sum u;
+  in.a = _mm_load_si128((const __m128i *)st);
+  in.s = _mm256_loadu_si256((const __m256i *)(st + 8));
+  in.t = T6_X4(in.s);
+  t6_sum_a2(m, &u, &in, ln, node, cs);
+  return t6_end_a2(m, a, bit, &u, &in, ln, node, cs, cf);
+}
+#define T6_BEST(f) (poa_avx2 ? f##_a2 : f)
+#define T6_BITM(...) (poa_avx2 ? t6_bitm_a2(__VA_ARGS__) : t6_bit(__VA_ARGS__))
+#else
+#define T6_BEST(f) f
+#define T6_BITM t6_bit
+#endif
 static inline uint32_t *t6_line(T6Model *m, int32_t i, uint32_t a, uint32_t b)
 {
   uint32_t *p = m->tb[i] + ((uintptr_t)(h8(a, b) >> (32 - m->bits)) << 3);
@@ -681,6 +823,7 @@ int64_t poa_t6_setup(uint8_t *head, const uint8_t *id, int32_t idn, const uint8_
                      int32_t bits)
 {
   T6 *t = (T6 *)head;
+  poa_cpu();
   if (!th6_ident(t, id, idn) || !th6_setup(t, su, sun, head + sizeof(T6))) return 0;
   return ((th6_layout(t, 0) + 63) & ~(int64_t)63) + th6_model_size(t, bits);
 }

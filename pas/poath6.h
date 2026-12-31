@@ -53,11 +53,11 @@ typedef struct {
   struct T6Model *m;
 } T6;
 
-static const uint8_t T6_ZZ[64] = {/* zigzag -> row * 8 + column */
+static const uint8_t T6_ZZ[65] = {/* zigzag -> row * 8 + column; 64, past the end */
                                   0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,
                                   12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6,  7,  14, 21, 28,
                                   35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
-                                  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
+                                  58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 64};
 static const uint8_t T6_EXTRA[32] = {0, 0, 0, 2, 3, 4, 12, 3, 6, 0, 0, 0, 0, 1, 1, 1,
                                      1, 2, 3, 4, 5, 6, 10, 1, 1, 1, 1, 1, 3, 4, 2, 3};
 static const uint8_t T6_ALPHA[7][8] = {
@@ -74,6 +74,9 @@ typedef struct {
 typedef struct {
   uint64_t v;
 } __attribute__((packed, may_alias)) T6U;
+typedef struct {
+  uint16_t v;
+} __attribute__((packed, may_alias)) T6H;
 static inline void t6_fill(T6B *b)
 {
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
