@@ -51,7 +51,7 @@ unit poaformat;
 
 interface
 
-uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poasysmem, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
+uses SysUtils, Classes, Math, poathread, poapipe, poaogg, poabits, poacm, poaside, poavorbis, poavbmodel, poaopus, poasilk, poaopmodel, poatheora, poathmodel, poath6, poavb6, poaop6, poaspeex, poasxmodel, poasx6, poaflac, poaflnat, poaflmodel, poaflpred, poafl6, poasysmem, pjablake3, poablake3, poacover, pjacodec, pjav7, pjamodel, ppacodec;
 
 const
   { the format written, and the oldest one read: format 1 (0.1.0) kept
@@ -2514,6 +2514,8 @@ begin
 end;
 
 initialization
+  { PJA's C, several chunks at once (pjav7 sets it for PJA's own unit) }
+  poablake3.Blake3Chunks := pjablake3.Blake3Chunks;
   { PPA (PNG covers) reads test settings from the environment when it
     starts (PPA_TEST_BAND_BYTES, PPA_TEST_MODEL...): they change the bytes
     it writes, and PPA_TEST_BAND_BYTES makes streams others cannot read.

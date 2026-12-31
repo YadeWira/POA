@@ -1,10 +1,10 @@
 { poablake3 against the vectors of the official implementation (kat.txt, the
   "b3" lines): every size there, whole, split into two ranges, and fed in
   pieces of several sizes, which have to give the same hash. (Taken from
-  PJA; POA has no C chunk compressor yet, so only the Pascal pass runs.) A range outside the buffer has to be refused. }
+  PJA, whose C chunk compressor POA uses as well.) A range outside the buffer has to be refused. }
 program test_blake3;
 {$I ../poa.inc}
-uses SysUtils, Classes, poablake3;
+uses SysUtils, Classes, pjablake3, pjav7, poablake3;
 var cells, failures: Integer;
 procedure Check(ok: Boolean; const what: string);
 begin Inc(cells); if ok then Writeln('  ', what:58, '  ok') else begin Inc(failures); Writeln('  ', what:58, '  FAIL'); end; end;
@@ -39,8 +39,8 @@ const STEPS: array[0..5] of Integer = (1, 7, 63, 64, 65, 1024);
 begin
   cells := 0; failures := 0; nb3 := 0;
   kat := TStringList.Create; kat.LoadFromFile(ParamStr(1));
-  chunks := nil;
-  for pass := 1 to 1 do begin
+  chunks := pjablake3.Blake3Chunks;
+  for pass := 0 to 1 do begin
   if pass = 0 then begin Blake3Chunks := chunks; how := ' (C)'; end
   else begin Blake3Chunks := nil; how := ' (Pascal)'; end;
   for l in kat do begin
