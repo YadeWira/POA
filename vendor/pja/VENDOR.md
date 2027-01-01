@@ -1,8 +1,22 @@
-# PJA 0.9.26: the zpaq-std plugin, vendored
+# PJA 0.9.27: the zpaq-std plugin, vendored
 
-PJA (https://github.com/YadeWira/PJA), tag `v0.9.26`, commit `888e108780019c162b5e722476fdbed5def64d9e`:
+PJA (https://github.com/YadeWira/PJA), tag `v0.9.27`, commit `63b2386af39ba6f4cd6bff7e8766a54425f7ee71`:
 only the sources the zpaq-std plugin is built from. MIT (`LICENSE`);
 `NOTICE` has the third-party notes.
+
+## What is new in 0.9.27
+
+Not urgent: a damaged block is refused sooner. The 31 codecs write and
+read the same streams with the same ZPAQL, and take what 0.9.26's took. No
+new files. Changed in files of this directory: `pjamodel`, `pjav7c.c`,
+`pjacodec` (the version).
+
+- a damaged stream of some 500 bytes could say it holds tens of MB of raw
+  bytes, and was decoded for 9 to 50 s; now the decoder stops where its
+  input ends (0.1 s);
+- the bytes left are zeros, not an error: decompress may return a wrong
+  file where it gave an error, and the archive's own hash finds it, as it
+  did for other damage.
 
 ## What is new in 0.9.26
 
@@ -461,7 +475,7 @@ target. The C first (`pas/build_c.sh <dir> [flags]`: `-O3 -fwrapv
 `{$L pjasysc.o}` and `{$L b3chunks.o}` find the objects. From this directory:
 
 ```sh
-export PJA_COMMIT=888e108780019c162b5e722476fdbed5def64d9e
+export PJA_COMMIT=63b2386af39ba6f4cd6bff7e8766a54425f7ee71
 ```
 
 Linux x86_64 (position-independent C, `-fPIC`, and `-Cg`):

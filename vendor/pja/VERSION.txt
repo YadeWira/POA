@@ -1,8 +1,9 @@
-PJA 0.9.26 (tag v0.9.26, commit 888e108), https://github.com/YadeWira/PJA,
-from the vendor tarball pja-0.9.26-zpaqstd.tar.gz of its release (sha256
-428892343254e15a87c9da16c674ca1988b7793014a2cc451df0b05e9b061a82, as its
-SHA256SUMS says), copied unmodified. Before it, PJA 0.9.25 (POA
-0.8.2) and 0.9.15 (up to 0.8.1): the same streams, byte for byte.
+PJA 0.9.27 (tag v0.9.27, commit 63b2386), https://github.com/YadeWira/PJA,
+from the vendor tarball pja-0.9.27-zpaqstd.tar.gz of its release (sha256
+579eade41ba73b8ab1a050b186254f5f9574ea1601c0e8628395a60405e7683d, as its
+SHA256SUMS says), copied unmodified. Before it, PJA 0.9.26 (POA
+0.8.3), 0.9.25 (0.8.2) and 0.9.15 (up to 0.8.1): the same streams,
+byte for byte.
 
 POA uses it for the JPEG pictures of Ogg comment headers (cover art in
 METADATA_BLOCK_PICTURE): pjacodec.Compress with version 7's model and
