@@ -117,6 +117,8 @@ function PoaDecodeData(const c: TBytes; cap: QWord): TBytes;
 { A setup header of POA's dictionary by its CRC32 (zlib's, over the whole
   packet): the key FMOD's FSB5 files give for each sound. }
 function PoaDictSetup(crc: LongWord; out setup: TBytes): Boolean;
+{ the whole dictionary (poasetups) }
+function PoaDictBytes: TBytes;
 
 { The zpaq-std plugin's codec, poa1: the stream its ZPAQL decoder reads
   (pas/plugin/zpaql/). PoaPluginTakes: 1 if the file is Ogg with a Vorbis
@@ -1925,6 +1927,13 @@ begin
   Result := not c;
 end;
 {$pop}
+
+function PoaDictBytes: TBytes;
+begin
+  Result := nil;
+  SetLength(Result, Length(VORBIS_DICT));
+  Move(VORBIS_DICT[0], Result[0], Length(VORBIS_DICT));
+end;
 
 { The setups are the dictionary's last part, one after another: each runs
   to the next one's signature. }

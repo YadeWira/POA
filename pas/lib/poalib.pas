@@ -20,7 +20,7 @@ library poa;
 
 uses
   {$ifdef unix}cthreads,{$endif}{$ifdef windows}poaheap,{$endif}
-  poalast, Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poavb6, poaima;
+  poalast, Classes, SysUtils, poathread, poacpu, poaformat, poacm, poaflnat, poasysinfo, pjamodel, poaogg, poavpk, poasetups, poavb6, poaima;
 
 {$L poafilter.o}
 {$L poa7z.o}
@@ -477,7 +477,7 @@ begin
     try
       if setupSize > 0 then
         su := InBytes(setup, setupSize)
-      else if not PoaDictSetup(setupCrc, su) then
+      else if not PoaSetupByCrc(setupCrc, su) then
         Exit(POA_E_NOT_TAKEN);
       if count = 0 then Exit(POA_E_NOT_TAKEN);
       total := 0;

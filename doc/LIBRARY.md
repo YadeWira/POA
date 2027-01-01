@@ -55,9 +55,14 @@ with by its CRC32. `poa_vorbis_compress` takes one sound that way:
 - the packets one after another, and their sizes;
 - the channels and the rate (FSB5's sample header);
 - the setup: its bytes, or, with `setup_size` 0, its CRC32 (zlib's, over
-  the whole packet, as in FSB5's `VORBISDATA` chunk), looked up in POA's
-  dictionary of the setups libvorbis writes. A CRC32 it does not know is
-  `POA_E_NOT_TAKEN`: the caller keeps the sound as it is;
+  the whole packet, as in FSB5's `VORBISDATA` chunk), looked up in the 171
+  setups POA knows: the 54 of its dictionary, which cost a sound almost
+  nothing, and, since 0.8.4, 117 more of FMOD's (`pas/poasetups.pas`; the
+  24 kHz mono of Unity games is one). Those are not in the dictionary,
+  which is part of the format and does not change, so each sound's `.poa`
+  holds its setup, about 2 KB: a sound under some 22 KB is rarely made
+  smaller. A CRC32 it does not know is `POA_E_NOT_TAKEN`: the caller keeps
+  the sound as it is;
 - the block sizes, 0 for FMOD's (256 and 2048).
 
 Inside, the packets go in an Ogg Vorbis stream (`pas/poavpk.pas`: an

@@ -86,9 +86,11 @@ void POA_CALL poa_free(void *p);
 
    poa_vorbis_compress: count packets, one after another in packets, their
    sizes in sizes -> a .poa. The setup header: setup (setup_size bytes, the
-   whole packet), or, when setup_size is 0, the one of POA's dictionary
-   whose CRC32 (zlib's, over the whole packet) is setup_crc32: the setups
-   libvorbis writes, FMOD's among them. block0 and block1: the stream's
+   whole packet), or, when setup_size is 0, the one POA knows whose CRC32
+   (zlib's, over the whole packet) is setup_crc32: 171 setups of libvorbis
+   and FMOD (54 before 0.8.4; the 117 new ones cost about 2 KB a sound, as
+   one given in setup does, and every release since 0.7.0 reads what comes
+   out). block0 and block1: the stream's
    block sizes, 0 for FMOD's (256 and 2048). POA_E_NOT_TAKEN: a setup POA
    does not know or read, or packets it does not make smaller (keep them
    as they are). The .poa is checked before it is given: decoded back, the

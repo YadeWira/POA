@@ -52,6 +52,11 @@ speex_callbacks.c). libspeex is Copyright 2002-2008 Xiph.org Foundation,
 Jean-Marc Valin, Copyright 2005-2007 Analog Devices Inc., distributed under
 the BSD license in doc/speex-COPYING.
 
+The setup headers of pas/poasetups.inc (made by scripts/mksetups.py) were
+collected by python-fsb5 (https://github.com/HearthSim/python-fsb5,
+fsb5/vorbis_headers.py), Copyright (c) 2016 Simon Pinfold, under the MIT
+License, whose terms are those of LICENSE.
+
 The Vorbis header dictionary (pas/poadict.inc, made by scripts/mkdict.py)
 holds setup headers written by libvorbis 1.3.7 (through ffmpeg), which is
 distributed under this license:
